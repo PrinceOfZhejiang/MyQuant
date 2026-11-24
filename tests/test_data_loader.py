@@ -88,17 +88,18 @@ class TestMarketDataPipeline(unittest.TestCase):
         fetch_yfinance_history("BRK.B", start, end, "1d")
         mock_ticker_cls.assert_called_once_with("BRK-B")
 
-    @patch("myquant.data_loader.ak.stock_zh_a_hist_tx")
-    def test_fetch_akshare_history_adapts_symbol_and_dates(self, mock_tx: MagicMock) -> None:
-        mock_tx.return_value = pd.DataFrame()
+    @patch("myquant.data_loader.ak.stock_zh_a_hist_sina")
+    def test_fetch_akshare_history_adapts_symbol_and_dates(self, mock_sina: MagicMock) -> None:
+        mock_sina.return_value = pd.DataFrame()
         fetch_akshare_history(
             "600519.SH",
             ensure_utc("2010-01-01"),
             ensure_utc("2024-01-10"),
             "1d",
         )
-        mock_tx.assert_called_once_with(
+        mock_sina.assert_called_once_with(
             symbol="sh600519",
+            period="daily",
             start_date="20100101",
             end_date="20240109",
             adjust="qfq",

@@ -102,24 +102,35 @@ def _to_akshare_tx_symbol(symbol: str) -> str:
     return f"sz{s}"
 
 
+_AKSHARE_PERIOD_MAP = {
+    "1d": "daily",
+    "1wk": "weekly",
+    "1mo": "monthly",
+}
+
+
 def fetch_akshare_history(
     symbol: str,
     start: datetime,
     end: datetime,
     granularity: str = "1d",
 ) -> pd.DataFrame:
-    """Fetch forward-adjusted daily A-share OHLCV bars via AkShare (Tencent endpoint)."""
-    if granularity != "1d":
-        raise ValueError(f"AkShare adapter only supports '1d' granularity, got {granularity!r}")
+    """Fetch proportional forward-adjusted A-share OHLCV bars via AkShare (Sina endpoint)."""
+    period = _AKSHARE_PERIOD_MAP.get(granularity)
+    if period is None:
+        raise ValueError(
+            f"AkShare adapter supports {sorted(_AKSHARE_PERIOD_MAP)}, got {granularity!r}"
+        )
 
-    tx_symbol = _to_akshare_tx_symbol(symbol)
+    sina_symbol = _to_akshare_tx_symbol(symbol)
     start_str = start.strftime("%Y%m%d")
-    # Subtract 1 day because Tencent's end_date is inclusive while pipeline uses [start, end).
+    # Subtract 1 day because Sina's end_date is inclusive while pipeline uses [start, end).
     inclusive_end = max(start, end - timedelta(days=1))
     end_str = inclusive_end.strftime("%Y%m%d")
 
-    return ak.stock_zh_a_hist_tx(
-        symbol=tx_symbol,
+    return ak.stock_zh_a_hist_sina(
+        symbol=sina_symbol,
+        period=period,
         start_date=start_str,
         end_date=end_str,
         adjust="qfq",
