@@ -1,0 +1,294 @@
+"""Generic OHLCV market data ingestion, normalization, and caching pipeline."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import akshare as ak
+import pandas as pd
+import yfinance as yf
+
+from myquant.utils import (
+    DEFAULT_DATA_DIR,
+    compute_merged_range,
+    ensure_utc,
+    get_cache_dir,
+    get_symbol_path,
+    is_range_covered,
+    load_metadata,
+    load_parquet,
+    save_metadata,
+    save_parquet,
+    slice_by_range,
+)
+
+STANDARD_COLUMNS = ["open", "high", "low", "close", "volume"]
+HistoryFetcher = Callable[[str, datetime, datetime, str], pd.DataFrame]
+
+
+def _empty_ohlcv_df() -> pd.DataFrame:
+    """Return an empty OHLCV DataFrame with standard columns and UTC index."""
+    index = pd.DatetimeIndex([], tz="UTC", name="datetime")
+    return pd.DataFrame(columns=STANDARD_COLUMNS, index=index, dtype="float64")
+
+
+def normalize_ohlcv(raw_df: pd.DataFrame | None) -> pd.DataFrame:
+    """Normalize raw market data into a deduplicated, UTC-indexed OHLCV DataFrame."""
+    if raw_df is None or raw_df.empty:
+        return _empty_ohlcv_df()
+
+    df = raw_df.copy()
+    df.columns = [str(col).strip().lower() for col in df.columns]
+
+    if not isinstance(df.index, pd.DatetimeIndex):
+        if "datetime" in df.columns:
+            df = df.set_index("datetime")
+        elif "date" in df.columns:
+            df = df.set_index("date")
+        df.index = pd.to_datetime(df.index)
+
+    missing_cols = [col for col in STANDARD_COLUMNS if col not in df.columns]
+    if missing_cols:
+        raise ValueError(f"Missing required OHLCV columns: {missing_cols}")
+
+    df.index = (
+        df.index.tz_localize("UTC")
+        if df.index.tz is None
+        else df.index.tz_convert("UTC")
+    )
+    df.index.name = "datetime"
+
+    df = df[STANDARD_COLUMNS]
+    # Keep the latest bar on duplicate timestamps and enforce ascending order.
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    for col in STANDARD_COLUMNS:
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+    return df
+
+
+def fetch_yfinance_history(
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    granularity: str = "1d",
+) -> pd.DataFrame:
+    """Fetch split/dividend-adjusted OHLCV bars from Yahoo Finance."""
+    # Yahoo Finance uses '-' instead of '.' for US share classes (e.g., BRK.B -> BRK-B).
+    yf_symbol = symbol.replace(".", "-")
+    return yf.Ticker(yf_symbol).history(
+        start=start,
+        end=end,
+        interval=granularity,
+        auto_adjust=True,
+    )
+
+
+def _to_akshare_tx_symbol(symbol: str) -> str:
+    """Convert canonical symbol (e.g., 600519.SH) to AkShare prefix format (sh600519)."""
+    s = symbol.strip()
+    if "." in s:
+        code, exch = s.split(".", 1)
+        return f"{exch.lower()}{code}"
+    if len(s) > 2 and s[:2].lower() in {"sh", "sz", "bj"}:
+        return s.lower()
+    if s.startswith(("6", "9")):
+        return f"sh{s}"
+    if s.startswith(("4", "8")):
+        return f"bj{s}"
+    return f"sz{s}"
+
+
+def fetch_akshare_history(
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    granularity: str = "1d",
+) -> pd.DataFrame:
+    """Fetch forward-adjusted daily A-share OHLCV bars via AkShare (Tencent endpoint)."""
+    if granularity != "1d":
+        raise ValueError(f"AkShare adapter only supports '1d' granularity, got {granularity!r}")
+
+    tx_symbol = _to_akshare_tx_symbol(symbol)
+    start_str = start.strftime("%Y%m%d")
+    # Subtract 1 day because Tencent's end_date is inclusive while pipeline uses [start, end).
+    inclusive_end = max(start, end - timedelta(days=1))
+    end_str = inclusive_end.strftime("%Y%m%d")
+
+    return ak.stock_zh_a_hist_tx(
+        symbol=tx_symbol,
+        start_date=start_str,
+        end_date=end_str,
+        adjust="qfq",
+    )
+
+
+SOURCE_FETCHERS: dict[str, HistoryFetcher] = {
+    "yfinance": fetch_yfinance_history,
+    "akshare": fetch_akshare_history,
+}
+
+
+def get_history(
+    symbol: str,
+    period_start: datetime | str,
+    period_end: datetime | str,
+    granularity: str = "1d",
+    *,
+    fetcher: HistoryFetcher = fetch_yfinance_history,
+    max_retries: int = 3,
+    retry_backoff: float = 0.5,
+) -> pd.DataFrame:
+    """Fetch and normalize historical OHLCV data for a single symbol with retries."""
+    start_utc = ensure_utc(period_start)
+    end_utc = ensure_utc(period_end)
+    if start_utc >= end_utc:
+        raise ValueError(f"period_start ({start_utc}) must precede period_end ({end_utc})")
+
+    for attempt in range(max_retries):
+        try:
+            raw_df = fetcher(symbol, start_utc, end_utc, granularity)
+            return normalize_ohlcv(raw_df)
+        except Exception:
+            if attempt == max_retries - 1:
+                return _empty_ohlcv_df()
+            time.sleep(retry_backoff * (2**attempt))
+
+    return _empty_ohlcv_df()
+
+
+def get_histories(
+    symbols: Sequence[str],
+    period_starts: Sequence[datetime | str],
+    period_ends: Sequence[datetime | str],
+    granularity: str = "1d",
+    *,
+    fetcher: HistoryFetcher = fetch_yfinance_history,
+    max_workers: int = 8,
+) -> tuple[list[str], list[pd.DataFrame]]:
+    """Concurrently fetch OHLCV data for multiple symbols, dropping empty results."""
+    if not (len(symbols) == len(period_starts) == len(period_ends)):
+        raise ValueError("symbols, period_starts, and period_ends must have the same length")
+    if not symbols:
+        return [], []
+
+    results: list[pd.DataFrame | None] = [None] * len(symbols)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_idx = {
+            executor.submit(
+                get_history,
+                symbol,
+                start,
+                end,
+                granularity,
+                fetcher=fetcher,
+            ): idx
+            for idx, (symbol, start, end) in enumerate(zip(symbols, period_starts, period_ends))
+        }
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            try:
+                results[idx] = future.result()
+            except Exception:
+                results[idx] = _empty_ohlcv_df()
+
+    valid_symbols: list[str] = []
+    valid_dfs: list[pd.DataFrame] = []
+    for symbol, df in zip(symbols, results):
+        if df is not None and not df.empty:
+            valid_symbols.append(symbol)
+            valid_dfs.append(df)
+    return valid_symbols, valid_dfs
+
+
+def get_ticker_dfs(
+    symbols: Sequence[str],
+    start: datetime | str,
+    end: datetime | str,
+    granularity: str = "1d",
+    *,
+    source: str = "yfinance",
+    fetcher: HistoryFetcher | None = None,
+    data_dir: Path | str = DEFAULT_DATA_DIR,
+    force_refresh: bool = False,
+    max_workers: int = 8,
+) -> dict[str, pd.DataFrame]:
+    """Load OHLCV data for symbols over [start, end), using local cache when covered.
+
+    Uncovered symbols are re-fetched over the merged range to preserve adjustment consistency.
+    """
+    start_utc = ensure_utc(start)
+    end_utc = ensure_utc(end)
+    if start_utc >= end_utc:
+        raise ValueError(f"start ({start_utc}) must precede end ({end_utc})")
+
+    resolved_fetcher = fetcher or SOURCE_FETCHERS.get(source)
+    if resolved_fetcher is None:
+        raise ValueError(f"Unknown source {source!r}; provide a custom fetcher")
+
+    target_symbols = list(dict.fromkeys(symbols))
+    if not target_symbols:
+        return {}
+
+    cache_dir = get_cache_dir(data_dir, granularity, source=source)
+    metadata = load_metadata(cache_dir)
+
+    result_dfs: dict[str, pd.DataFrame] = {}
+    missing_symbols: list[str] = []
+    fetch_starts: list[datetime] = []
+    fetch_ends: list[datetime] = []
+
+    for symbol in target_symbols:
+        symbol_path = get_symbol_path(cache_dir, symbol)
+        meta_entry = metadata.get(symbol)
+
+        if not force_refresh and is_range_covered(meta_entry, symbol_path, start_utc, end_utc):
+            cached_df = load_parquet(symbol_path)
+            sliced_df = slice_by_range(cached_df, start_utc, end_utc)
+            if not sliced_df.empty:
+                result_dfs[symbol] = sliced_df
+            continue
+
+        merged_start, merged_end = (
+            (start_utc, end_utc)
+            if force_refresh
+            else compute_merged_range(meta_entry, start_utc, end_utc)
+        )
+        missing_symbols.append(symbol)
+        fetch_starts.append(merged_start)
+        fetch_ends.append(merged_end)
+
+    if missing_symbols:
+        fetched_symbols, fetched_dfs = get_histories(
+            missing_symbols,
+            fetch_starts,
+            fetch_ends,
+            granularity=granularity,
+            fetcher=resolved_fetcher,
+            max_workers=max_workers,
+        )
+        range_lookup = dict(zip(missing_symbols, zip(fetch_starts, fetch_ends)))
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for symbol, full_df in zip(fetched_symbols, fetched_dfs):
+            symbol_path = get_symbol_path(cache_dir, symbol)
+            save_parquet(full_df, symbol_path)
+
+            req_start, req_end = range_lookup[symbol]
+            metadata[symbol] = {
+                "requested_start": req_start.isoformat(),
+                "requested_end": req_end.isoformat(),
+                "rows": len(full_df),
+                "updated_at": now_iso,
+            }
+
+            sliced_df = slice_by_range(full_df, start_utc, end_utc)
+            if not sliced_df.empty:
+                result_dfs[symbol] = sliced_df
+
+        save_metadata(cache_dir, metadata)
+
+    return {s: result_dfs[s] for s in target_symbols if s in result_dfs}
