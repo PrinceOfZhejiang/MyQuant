@@ -1,0 +1,23 @@
+# 敏感凭据与虚拟环境
+.env
+.venv/
+
+# Python / Notebook / 工具缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# 本地数据与导出产物
+data/
+outputs/
+*.csv
+*.parquet
+*.db
+*.sqlite
+
+# 系统与编辑器杂项
+.vscode/
+.DS_Store
+Thumbs.db
