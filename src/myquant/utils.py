@@ -2,17 +2,37 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 import pandas as pd
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "raw" / "ohlcv"
 METADATA_FILENAME = "_metadata.json"
+
+
+def timer(func: Callable[P, R]) -> Callable[P, R]:
+    """Decorator that prints elapsed wall-clock time for a function call."""
+
+    @functools.wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        t0 = time.perf_counter()
+        result = func(*args, **kwargs)
+        elapsed = time.perf_counter() - t0
+        print(f"[timer] {func.__qualname__}: {elapsed:.3f}s")
+        return result
+
+    return wrapper
 
 
 def ensure_utc(dt: datetime | str | pd.Timestamp) -> datetime:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -146,8 +147,112 @@ def _assign_tier(
     return "micro_other"
 
 
-def build_a_share_catalog(output_dir: Path | str = DEFAULT_UNIVERSE_DIR) -> pd.DataFrame:
-    """Build and persist an A-share classification catalog (board, index tier, ST status)."""
+def get_a_share_listing_dates() -> dict[str, str]:
+    """Fetch official IPO listing dates across SH Main, SH STAR, SZ, and BJ exchanges."""
+    dates_map: dict[str, str] = {}
+
+    for board_name in ("主板A股", "科创板"):
+        df_sh = ak.stock_info_sh_name_code(symbol=board_name)
+        if df_sh is not None and not df_sh.empty:
+            for code, ldate in zip(df_sh["证券代码"].astype(str), df_sh["上市日期"].astype(str)):
+                dates_map[f"{code.strip()}.SH"] = ldate.strip()
+
+    df_sz = ak.stock_info_sz_name_code(symbol="A股列表")
+    if df_sz is not None and not df_sz.empty:
+        for code, ldate in zip(df_sz["A股代码"].astype(str), df_sz["A股上市日期"].astype(str)):
+            dates_map[f"{code.strip().zfill(6)}.SZ"] = ldate.strip()
+
+    df_bj = ak.stock_info_bj_name_code()
+    if df_bj is not None and not df_bj.empty:
+        for code, ldate in zip(df_bj["证券代码"].astype(str), df_bj["上市日期"].astype(str)):
+            dates_map[f"{code.strip()}.BJ"] = ldate.strip()
+
+    return dates_map
+
+
+def get_sw_industry_map(*, max_workers: int = 4) -> dict[str, tuple[str, str]]:
+    """Fetch Shenwan Level-1 industry mapping {symbol: (sw_code, sw_name)}."""
+    sw_first = ak.index_first_info_sw()
+    if sw_first is None or sw_first.empty:
+        raise ValueError("Failed to fetch Shenwan Level-1 industry list")
+
+    industries = [
+        (str(code).strip().split(".")[0], str(name).strip())
+        for code, name in zip(sw_first["行业代码"], sw_first["行业名称"])
+    ]
+    industry_map: dict[str, tuple[str, str]] = {}
+
+    def _fetch_one(ind_code: str, ind_name: str) -> tuple[str, str, list[str]]:
+        comp = ak.index_component_sw(symbol=ind_code)
+        if comp is None or comp.empty or "证券代码" not in comp.columns:
+            return ind_code, ind_name, []
+        syms = [format_a_share_symbol(str(c)) for c in comp["证券代码"]]
+        return ind_code, ind_name, syms
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_fetch_one, c, n) for c, n in industries]
+        for fut in as_completed(futures):
+            try:
+                ind_code, ind_name, syms = fut.result()
+                for sym in syms:
+                    industry_map[sym] = (ind_code, ind_name)
+            except Exception:
+                continue
+    return industry_map
+
+
+def build_a_share_delisted(output_dir: Path | str = DEFAULT_UNIVERSE_DIR) -> pd.DataFrame:
+    """Fetch and persist historical SH and SZ delisted A-share registry."""
+    rows: list[dict[str, str]] = []
+
+    df_sh = ak.stock_info_sh_delist(symbol="全部")
+    if df_sh is not None and not df_sh.empty:
+        for _, r in df_sh.iterrows():
+            code = str(r["公司代码"]).strip()
+            rows.append(
+                {
+                    "symbol": f"{code}.SH",
+                    "code": code,
+                    "name": str(r["公司简称"]).strip(),
+                    "exchange": "SH",
+                    "list_date": str(r["上市日期"]).strip(),
+                    "delist_date": str(r["暂停上市日期"]).strip(),
+                }
+            )
+
+    df_sz = ak.stock_info_sz_delist(symbol="终止上市公司")
+    if df_sz is not None and not df_sz.empty:
+        for _, r in df_sz.iterrows():
+            code = str(r["证券代码"]).strip().zfill(6)
+            rows.append(
+                {
+                    "symbol": f"{code}.SZ",
+                    "code": code,
+                    "name": str(r["证券简称"]).strip(),
+                    "exchange": "SZ",
+                    "list_date": str(r["上市日期"]).strip(),
+                    "delist_date": str(r["终止上市日期"]).strip(),
+                }
+            )
+
+    delist_df = pd.DataFrame(rows).drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_parquet(delist_df, out_dir / "a_share_delisted.parquet")
+
+    tmp_csv = out_dir / "a_share_delisted.csv.tmp"
+    delist_df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
+    os.replace(tmp_csv, out_dir / "a_share_delisted.csv")
+    return delist_df
+
+
+def build_a_share_catalog(
+    output_dir: Path | str = DEFAULT_UNIVERSE_DIR,
+    *,
+    include_list_date: bool = False,
+    include_sw_industry: bool = False,
+) -> pd.DataFrame:
+    """Build and persist an A-share classification catalog (board, index tier, ST, optional IPO/industry)."""
     base_df = ak.stock_info_a_code_name()
     if base_df is None or base_df.empty:
         raise ValueError("Failed to fetch base A-share list from AkShare")
@@ -156,6 +261,8 @@ def build_a_share_catalog(output_dir: Path | str = DEFAULT_UNIVERSE_DIR) -> pd.D
     s500 = set(get_csi500_tickers())
     s1000 = set(get_csi1000_tickers())
     s2000 = set(get_csi2000_tickers())
+    list_dates = get_a_share_listing_dates() if include_list_date else {}
+    sw_map = get_sw_industry_map() if include_sw_industry else {}
     now_iso = datetime.now(timezone.utc).isoformat()
 
     records: list[dict[str, object]] = []
@@ -168,22 +275,27 @@ def build_a_share_catalog(output_dir: Path | str = DEFAULT_UNIVERSE_DIR) -> pd.D
             continue
         seen.add(symbol)
 
-        records.append(
-            {
-                "symbol": symbol,
-                "code": code,
-                "name": name,
-                "exchange": infer_a_share_exchange(code),
-                "board": classify_a_share_board(code),
-                "tier": _assign_tier(symbol, s300, s500, s1000, s2000),
-                "is_st": "ST" in name.upper(),
-                "in_csi300": symbol in s300,
-                "in_csi500": symbol in s500,
-                "in_csi1000": symbol in s1000,
-                "in_csi2000": symbol in s2000,
-                "updated_at": now_iso,
-            }
-        )
+        sw_code, sw_name = sw_map.get(symbol, ("", ""))
+        rec: dict[str, object] = {
+            "symbol": symbol,
+            "code": code,
+            "name": name,
+            "exchange": infer_a_share_exchange(code),
+            "board": classify_a_share_board(code),
+            "tier": _assign_tier(symbol, s300, s500, s1000, s2000),
+            "is_st": "ST" in name.upper(),
+            "in_csi300": symbol in s300,
+            "in_csi500": symbol in s500,
+            "in_csi1000": symbol in s1000,
+            "in_csi2000": symbol in s2000,
+            "updated_at": now_iso,
+        }
+        if include_list_date:
+            rec["list_date"] = list_dates.get(symbol, "")
+        if include_sw_industry:
+            rec["sw_l1_code"] = sw_code
+            rec["sw_l1_name"] = sw_name
+        records.append(rec)
 
     catalog_df = pd.DataFrame(records)
     out_dir = Path(output_dir)

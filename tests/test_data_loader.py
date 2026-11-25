@@ -11,6 +11,14 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pyarrow.parquet as pq
 
+from myquant.a_share_data import (
+    fetch_a_share_index_history,
+    fetch_adj_factors,
+    fetch_akshare_minute,
+    fetch_financial_report,
+    fetch_market_margin,
+    fetch_valuation_daily,
+)
 from myquant.data_loader import (
     STANDARD_COLUMNS,
     fetch_akshare_history,
@@ -271,6 +279,85 @@ class TestMarketDataPipeline(unittest.TestCase):
             self.assertEqual(list(df["is_st"]), [False, False, True])
             self.assertTrue((Path(tmpdir) / "a_share_catalog.parquet").exists())
             self.assertTrue((Path(tmpdir) / "a_share_catalog.csv").exists())
+
+    @patch("myquant.a_share_data.ak.stock_value_em")
+    def test_fetch_valuation_daily_normalizes_columns(self, mock_val: MagicMock) -> None:
+        mock_val.return_value = pd.DataFrame(
+            {
+                "数据日期": ["2024-01-02"],
+                "当日收盘价": [1500.0],
+                "总市值": [1.8e12],
+                "流通市值": [1.8e12],
+                "PE(TTM)": [22.5],
+                "市净率": [6.8],
+            }
+        )
+        df = fetch_valuation_daily("600519.SH")
+        self.assertEqual(str(df.index.tz), "UTC")
+        self.assertIn("circ_mv", df.columns)
+        self.assertIn("pe_ttm", df.columns)
+        self.assertAlmostEqual(float(df["pb"].iloc[0]), 6.8)
+
+    @patch("myquant.a_share_data.ak.stock_financial_report_sina")
+    def test_fetch_financial_report_preserves_announce_date(self, mock_fin: MagicMock) -> None:
+        mock_fin.return_value = pd.DataFrame(
+            {"报告日": ["20240331"], "公告日期": ["20240428"], "营业收入": [450e8]}
+        )
+        df = fetch_financial_report("600519.SH", "income")
+        mock_fin.assert_called_once_with(symbol="sh600519", indicator="利润表")
+        self.assertIn("announce_date", df.columns)
+        self.assertEqual(df["announce_date"].iloc[0].strftime("%Y-%m-%d"), "2024-04-28")
+
+    @patch("myquant.a_share_data.ak.index_hist_csindex")
+    def test_fetch_a_share_index_csindex(self, mock_ci: MagicMock) -> None:
+        mock_ci.return_value = pd.DataFrame(
+            {
+                "日期": ["2024-01-02"],
+                "开盘": [2000.0],
+                "最高": [2020.0],
+                "最低": [1990.0],
+                "收盘": [2010.0],
+                "成交量": [1e8],
+                "成交金额": [2e11],
+            }
+        )
+        df = fetch_a_share_index_history(
+            "932000.CSI", ensure_utc("2024-01-01"), ensure_utc("2024-01-10")
+        )
+        self.assertEqual(len(df), 1)
+        self.assertIn("amount", df.columns)
+
+    @patch("myquant.a_share_data.ak.stock_zh_a_hist_sina")
+    @patch("myquant.a_share_data.ak.stock_zh_a_hist_min_sina")
+    @patch("myquant.a_share_data.ak.stock_margin_account_info")
+    def test_adj_minute_and_margin_connectors(
+        self,
+        mock_margin: MagicMock,
+        mock_min: MagicMock,
+        mock_adj: MagicMock,
+    ) -> None:
+        mock_adj.return_value = pd.DataFrame({"date": ["2024-01-02"], "hfq_factor": [8.5]})
+        adj_df = fetch_adj_factors("600519.SH")
+        self.assertAlmostEqual(float(adj_df["hfq_factor"].iloc[0]), 8.5)
+
+        mock_min.return_value = pd.DataFrame(
+            {
+                "day": ["2024-01-02 09:35:00"],
+                "open": [10.0],
+                "high": [10.2],
+                "low": [9.9],
+                "close": [10.1],
+                "volume": [1000.0],
+                "amount": [10100.0],
+            }
+        )
+        min_df = fetch_akshare_minute("600519.SH", period="5")
+        self.assertEqual(str(min_df.index.tz), "UTC")
+        self.assertEqual(min_df.index[0].hour, 1)  # 09:35 UTC+8 -> 01:35 UTC
+
+        mock_margin.return_value = pd.DataFrame({"日期": ["2024-01-02"], "融资余额": [1.5e12], "融券余额": [5e10]})
+        m_df = fetch_market_margin(save_local=False)
+        self.assertIn("margin_balance", m_df.columns)
 
 
 if __name__ == "__main__":

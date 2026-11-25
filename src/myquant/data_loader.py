@@ -27,6 +27,7 @@ from myquant.utils import (
 )
 
 STANDARD_COLUMNS = ["open", "high", "low", "close", "volume"]
+OPTIONAL_COLUMNS = ["amount", "outstanding_share", "turnover"]
 HistoryFetcher = Callable[[str, datetime, datetime, str], pd.DataFrame]
 ProgressCallback = Callable[[int, int, int], None]
 
@@ -63,10 +64,11 @@ def normalize_ohlcv(raw_df: pd.DataFrame | None) -> pd.DataFrame:
     )
     df.index.name = "datetime"
 
-    df = df[STANDARD_COLUMNS]
+    keep_cols = STANDARD_COLUMNS + [col for col in OPTIONAL_COLUMNS if col in df.columns]
+    df = df[keep_cols]
     # Keep the latest bar on duplicate timestamps and enforce ascending order.
     df = df[~df.index.duplicated(keep="last")].sort_index()
-    for col in STANDARD_COLUMNS:
+    for col in keep_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
     return df
 
