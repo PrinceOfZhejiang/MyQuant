@@ -28,6 +28,7 @@ from myquant.utils import (
 
 STANDARD_COLUMNS = ["open", "high", "low", "close", "volume"]
 HistoryFetcher = Callable[[str, datetime, datetime, str], pd.DataFrame]
+ProgressCallback = Callable[[int, int, int], None]
 
 
 def _empty_ohlcv_df() -> pd.DataFrame:
@@ -88,17 +89,17 @@ def fetch_yfinance_history(
 
 
 def _to_akshare_tx_symbol(symbol: str) -> str:
-    """Convert canonical symbol (e.g., 600519.SH) to AkShare prefix format (sh600519)."""
+    """Convert canonical symbol (e.g., 600519.SH, 920001.BJ) to prefix format (sh600519)."""
     s = symbol.strip()
     if "." in s:
         code, exch = s.split(".", 1)
         return f"{exch.lower()}{code}"
     if len(s) > 2 and s[:2].lower() in {"sh", "sz", "bj"}:
         return s.lower()
-    if s.startswith(("6", "9")):
-        return f"sh{s}"
-    if s.startswith(("4", "8")):
+    if s.startswith(("4", "8", "92")):
         return f"bj{s}"
+    if s.startswith(("6", "90")):
+        return f"sh{s}"
     return f"sz{s}"
 
 
@@ -151,7 +152,7 @@ def get_history(
     *,
     fetcher: HistoryFetcher = fetch_yfinance_history,
     max_retries: int = 3,
-    retry_backoff: float = 0.5,
+    retry_backoff: float = 1.0,
 ) -> pd.DataFrame:
     """Fetch and normalize historical OHLCV data for a single symbol with retries."""
     start_utc = ensure_utc(period_start)
@@ -226,15 +227,19 @@ def get_ticker_dfs(
     data_dir: Path | str = DEFAULT_DATA_DIR,
     force_refresh: bool = False,
     max_workers: int = 8,
+    batch_size: int = 50,
+    progress_callback: ProgressCallback | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Load OHLCV data for symbols over [start, end), using local cache when covered.
 
-    Uncovered symbols are re-fetched over the merged range to preserve adjustment consistency.
+    Uncovered symbols are fetched in batches and persisted incrementally for crash recovery.
     """
     start_utc = ensure_utc(start)
     end_utc = ensure_utc(end)
     if start_utc >= end_utc:
         raise ValueError(f"start ({start_utc}) must precede end ({end_utc})")
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
 
     resolved_fetcher = fetcher or SOURCE_FETCHERS.get(source)
     if resolved_fetcher is None:
@@ -272,16 +277,21 @@ def get_ticker_dfs(
         fetch_starts.append(merged_start)
         fetch_ends.append(merged_end)
 
-    if missing_symbols:
+    total_missing = len(missing_symbols)
+    for offset in range(0, total_missing, batch_size):
+        batch_syms = missing_symbols[offset : offset + batch_size]
+        batch_starts = fetch_starts[offset : offset + batch_size]
+        batch_ends = fetch_ends[offset : offset + batch_size]
+
         fetched_symbols, fetched_dfs = get_histories(
-            missing_symbols,
-            fetch_starts,
-            fetch_ends,
+            batch_syms,
+            batch_starts,
+            batch_ends,
             granularity=granularity,
             fetcher=resolved_fetcher,
             max_workers=max_workers,
         )
-        range_lookup = dict(zip(missing_symbols, zip(fetch_starts, fetch_ends)))
+        range_lookup = dict(zip(batch_syms, zip(batch_starts, batch_ends)))
         now_iso = datetime.now(timezone.utc).isoformat()
 
         for symbol, full_df in zip(fetched_symbols, fetched_dfs):
@@ -301,5 +311,8 @@ def get_ticker_dfs(
                 result_dfs[symbol] = sliced_df
 
         save_metadata(cache_dir, metadata)
+        if progress_callback is not None:
+            done_count = min(offset + len(batch_syms), total_missing)
+            progress_callback(done_count, total_missing, len(fetched_symbols))
 
     return {s: result_dfs[s] for s in target_symbols if s in result_dfs}

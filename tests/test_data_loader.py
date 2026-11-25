@@ -1,4 +1,4 @@
-"""Unit tests for OHLCV ingestion, normalization, and uncompressed Parquet caching."""
+"""Unit tests for OHLCV ingestion, normalization, universe catalog, and caching."""
 
 from __future__ import annotations
 
@@ -20,7 +20,13 @@ from myquant.data_loader import (
     get_ticker_dfs,
     normalize_ohlcv,
 )
-from myquant.universe import get_csi300_tickers, get_sp500_tickers
+from myquant.universe import (
+    build_a_share_catalog,
+    classify_a_share_board,
+    format_a_share_symbol,
+    get_csi300_tickers,
+    get_sp500_tickers,
+)
 from myquant.utils import ensure_utc
 
 
@@ -97,8 +103,21 @@ class TestMarketDataPipeline(unittest.TestCase):
             ensure_utc("2024-01-10"),
             "1d",
         )
-        mock_sina.assert_called_once_with(
+        fetch_akshare_history(
+            "920001",
+            ensure_utc("2010-01-01"),
+            ensure_utc("2024-01-10"),
+            "1d",
+        )
+        mock_sina.assert_any_call(
             symbol="sh600519",
+            period="daily",
+            start_date="20100101",
+            end_date="20240109",
+            adjust="qfq",
+        )
+        mock_sina.assert_any_call(
+            symbol="bj920001",
             period="daily",
             start_date="20100101",
             end_date="20240109",
@@ -141,7 +160,7 @@ class TestMarketDataPipeline(unittest.TestCase):
         self.assertEqual(symbols, ["AAPL"])
         self.assertEqual(len(dfs), 1)
 
-    def test_cache_hit_and_refetch_on_uncovered_range(self) -> None:
+    def test_cache_hit_and_checkpoint_batching(self) -> None:
         fetch_calls: list[tuple[str, datetime, datetime]] = []
 
         def stub_fetcher(symbol: str, start: datetime, end: datetime, granularity: str) -> pd.DataFrame:
@@ -150,19 +169,22 @@ class TestMarketDataPipeline(unittest.TestCase):
                 return _make_raw_df(["2024-01-02", "2024-01-05", "2024-01-08"], tz="UTC")
             return _make_raw_df(["2024-01-02", "2024-01-05", "2024-01-08", "2024-01-12"], tz="UTC")
 
+        progress_events: list[tuple[int, int, int]] = []
         with tempfile.TemporaryDirectory() as tmpdir:
             data_dir = Path(tmpdir)
 
             res1 = get_ticker_dfs(
-                ["AAPL"],
+                ["AAPL", "MSFT", "NVDA"],
                 "2024-01-01",
                 "2024-01-10",
                 source="custom",
                 fetcher=stub_fetcher,
                 data_dir=data_dir,
+                batch_size=2,
+                progress_callback=lambda d, t, b: progress_events.append((d, t, b)),
             )
-            self.assertEqual(len(res1["AAPL"]), 3)
-            self.assertEqual(len(fetch_calls), 1)
+            self.assertEqual(len(res1), 3)
+            self.assertEqual(progress_events, [(2, 3, 2), (3, 3, 1)])
 
             parquet_path = data_dir / "custom" / "1d" / "AAPL.parquet"
             self.assertTrue(parquet_path.exists())
@@ -178,7 +200,7 @@ class TestMarketDataPipeline(unittest.TestCase):
                 fetcher=stub_fetcher,
                 data_dir=data_dir,
             )
-            self.assertEqual(len(fetch_calls), 1)
+            self.assertEqual(len(fetch_calls), 3)
             self.assertEqual(len(res2["AAPL"]), 2)
 
             # Uncovered end date should trigger re-fetch over the merged range.
@@ -190,7 +212,7 @@ class TestMarketDataPipeline(unittest.TestCase):
                 fetcher=stub_fetcher,
                 data_dir=data_dir,
             )
-            self.assertEqual(len(fetch_calls), 2)
+            self.assertEqual(len(fetch_calls), 4)
             self.assertEqual(len(res3["AAPL"]), 4)
 
     @patch("myquant.universe.requests.get")
@@ -214,6 +236,41 @@ class TestMarketDataPipeline(unittest.TestCase):
     def test_get_csi300_tickers_formats_canonical_symbol(self, mock_sina: MagicMock) -> None:
         mock_sina.return_value = pd.DataFrame({"symbol": ["sh600519", "sz000001"]})
         self.assertEqual(get_csi300_tickers(), ["600519.SH", "000001.SZ"])
+
+    def test_a_share_symbol_and_board_classification(self) -> None:
+        self.assertEqual(format_a_share_symbol("920001"), "920001.BJ")
+        self.assertEqual(format_a_share_symbol("688981"), "688981.SH")
+        self.assertEqual(classify_a_share_board("600519"), "main")
+        self.assertEqual(classify_a_share_board("300750"), "chinext")
+        self.assertEqual(classify_a_share_board("688981"), "star")
+        self.assertEqual(classify_a_share_board("920001"), "bse")
+
+    @patch("myquant.universe.get_csi2000_tickers", return_value=["002001.SZ"])
+    @patch("myquant.universe.get_csi1000_tickers", return_value=["300750.SZ"])
+    @patch("myquant.universe.get_csi500_tickers", return_value=["000001.SZ"])
+    @patch("myquant.universe.get_csi300_tickers", return_value=["600519.SH"])
+    @patch("myquant.universe.ak.stock_info_a_code_name")
+    def test_build_a_share_catalog(
+        self,
+        mock_all: MagicMock,
+        _m300: MagicMock,
+        _m500: MagicMock,
+        _m1000: MagicMock,
+        _m2000: MagicMock,
+    ) -> None:
+        mock_all.return_value = pd.DataFrame(
+            {
+                "code": ["600519", "300750", "920001"],
+                "name": ["贵州茅台", "宁德时代", "*ST测试"],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            df = build_a_share_catalog(output_dir=tmpdir)
+            self.assertEqual(list(df["tier"]), ["csi300", "csi1000", "micro_other"])
+            self.assertEqual(list(df["board"]), ["main", "chinext", "bse"])
+            self.assertEqual(list(df["is_st"]), [False, False, True])
+            self.assertTrue((Path(tmpdir) / "a_share_catalog.parquet").exists())
+            self.assertTrue((Path(tmpdir) / "a_share_catalog.csv").exists())
 
 
 if __name__ == "__main__":

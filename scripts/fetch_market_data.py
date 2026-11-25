@@ -7,16 +7,32 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from myquant.data_loader import SOURCE_FETCHERS, get_ticker_dfs
-from myquant.universe import get_csi300_tickers, get_sp500_tickers
+from myquant.universe import (
+    build_a_share_catalog,
+    get_all_a_tickers,
+    get_csi1000_tickers,
+    get_csi2000_tickers,
+    get_csi300_tickers,
+    get_csi500_tickers,
+    get_sp500_tickers,
+)
 
 UNIVERSE_BUILDERS = {
     "sp500": get_sp500_tickers,
     "csi300": get_csi300_tickers,
+    "csi500": get_csi500_tickers,
+    "csi1000": get_csi1000_tickers,
+    "csi2000": get_csi2000_tickers,
+    "all_a": get_all_a_tickers,
 }
 
 UNIVERSE_DEFAULT_SOURCES = {
     "sp500": "yfinance",
     "csi300": "akshare",
+    "csi500": "akshare",
+    "csi1000": "akshare",
+    "csi2000": "akshare",
+    "all_a": "akshare",
 }
 
 
@@ -41,11 +57,17 @@ def parse_args() -> argparse.Namespace:
         "--source",
         choices=sorted(SOURCE_FETCHERS),
         default=None,
-        help="Data source adapter (defaults to akshare for csi300, yfinance otherwise)",
+        help="Data source adapter (defaults to akshare for A-share universes, yfinance otherwise)",
     )
     parser.add_argument("--max-workers", type=int, default=8, help="Thread pool size, default 8")
+    parser.add_argument("--batch-size", type=int, default=50, help="Checkpoint batch size, default 50")
     parser.add_argument("--limit", type=int, default=None, help="Limit to the first N symbols")
     parser.add_argument("--force-refresh", action="store_true", help="Bypass cache and re-fetch")
+    parser.add_argument(
+        "--build-catalog",
+        action="store_true",
+        help="Build and save the A-share classification catalog before fetching",
+    )
     return parser.parse_args()
 
 
@@ -53,7 +75,19 @@ def resolve_symbols(args: argparse.Namespace) -> list[str]:
     if args.symbols:
         symbols = args.symbols
     elif args.universe:
-        symbols = UNIVERSE_BUILDERS[args.universe]()
+        if args.universe == "all_a" or args.build_catalog:
+            catalog_df = build_a_share_catalog()
+            print("Built A-share catalog tier breakdown:")
+            print(catalog_df["tier"].value_counts().to_string())
+            print("\nBoard breakdown:")
+            print(catalog_df["board"].value_counts().to_string())
+            symbols = (
+                catalog_df["symbol"].tolist()
+                if args.universe == "all_a"
+                else UNIVERSE_BUILDERS[args.universe]()
+            )
+        else:
+            symbols = UNIVERSE_BUILDERS[args.universe]()
     else:
         raise ValueError("Specify at least one of --symbols or --universe")
 
@@ -66,7 +100,15 @@ def main() -> None:
 
     source = args.source or UNIVERSE_DEFAULT_SOURCES.get(args.universe, "yfinance")
     symbols = resolve_symbols(args)
-    print(f"Source: {source}, target symbols: {len(symbols)}, sample: {symbols[:5]}")
+    print(f"\nSource: {source}, target symbols: {len(symbols)}, sample: {symbols[:5]}")
+
+    def on_progress(done: int, total: int, batch_ok: int) -> None:
+        elapsed_now = time.perf_counter() - t0
+        print(
+            f"Checkpoint saved: {done}/{total} uncached symbols processed "
+            f"(latest batch succeeded: {batch_ok}, elapsed: {elapsed_now:.1f}s)",
+            flush=True,
+        )
 
     dfs = get_ticker_dfs(
         symbols=symbols,
@@ -76,6 +118,8 @@ def main() -> None:
         source=source,
         force_refresh=args.force_refresh,
         max_workers=args.max_workers,
+        batch_size=args.batch_size,
+        progress_callback=on_progress,
     )
     elapsed = time.perf_counter() - t0
     print(f"Loaded {len(dfs)} symbols in {elapsed:.2f}s")
