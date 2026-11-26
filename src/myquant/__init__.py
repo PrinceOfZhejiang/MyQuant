@@ -2,17 +2,21 @@
 
 from myquant.a_share_data import (
     BENCHMARK_INDICES,
+    CORE_DOMESTIC_ETFS,
     fetch_a_share_index_history,
     fetch_adj_factors,
     fetch_akshare_minute,
+    fetch_etf_nav_history,
     fetch_financial_indicators,
     fetch_financial_report,
     fetch_market_margin,
     fetch_valuation_daily,
+    get_etf_dfs,
     get_index_dfs,
     get_valuation_dfs,
 )
 from myquant.alphas import (
+    AllWeatherConfig,
     MultiMATrendAlpha,
     OpenCloseMeanRevAlpha,
     VolumeCLVReversalAlpha,
@@ -73,9 +77,11 @@ def main() -> None:
 
 
 __all__ = [
+    "AllWeatherConfig",
     "BENCHMARK_INDICES",
     "BacktestResult",
     "BaseAlpha",
+    "CORE_DOMESTIC_ETFS",
     "FactorReport",
     "MarketPanel",
     "MultiAlphaPortfolio",
@@ -102,6 +108,7 @@ __all__ = [
     "fetch_a_share_index_history",
     "fetch_adj_factors",
     "fetch_akshare_minute",
+    "fetch_etf_nav_history",
     "fetch_financial_indicators",
     "fetch_financial_report",
     "fetch_market_margin",
@@ -112,6 +119,7 @@ __all__ = [
     "get_csi2000_tickers",
     "get_csi300_tickers",
     "get_csi500_tickers",
+    "get_etf_dfs",
     "get_histories",
     "get_history",
     "get_index_dfs",

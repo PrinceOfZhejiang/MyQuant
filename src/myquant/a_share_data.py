@@ -32,6 +32,14 @@ DEFAULT_VALUATION_DIR = RAW_DATA_ROOT / "valuation" / "akshare"
 DEFAULT_FINANCIAL_DIR = RAW_DATA_ROOT / "financials" / "akshare"
 DEFAULT_ADJ_FACTOR_DIR = RAW_DATA_ROOT / "adj_factors" / "akshare"
 DEFAULT_SENTIMENT_DIR = RAW_DATA_ROOT / "sentiment" / "akshare"
+DEFAULT_ETF_DIR = RAW_DATA_ROOT / "etfs" / "akshare"
+
+CORE_DOMESTIC_ETFS = [
+    "511260.SH",  # 10Y China Treasury Bond ETF
+    "511010.SH",  # 5Y China Treasury Bond ETF
+    "518880.SH",  # HuaAn Spot Gold ETF (SGE AU9999)
+    "511880.SH",  # Yinhua Money Market ETF
+]
 
 BENCHMARK_INDICES = [
     "000300.SH",  # CSI 300
@@ -323,3 +331,96 @@ def fetch_market_margin(
         out_path = Path(data_dir) / "margin_market.parquet"
         save_parquet(df, out_path)
     return df
+
+
+def fetch_etf_nav_history(
+    symbol: str,
+    *,
+    start: datetime | str = "2016-12-01",
+    end: datetime | str = "2099-12-31",
+    include_market_quote: bool = True,
+) -> pd.DataFrame:
+    """Fetch official exchange ETF daily total-return NAV history and optional market quotes."""
+    code = symbol.strip().split(".", 1)[0]
+    start_str = ensure_utc(start).strftime("%Y%m%d")
+    end_str = ensure_utc(end).strftime("%Y%m%d")
+
+    raw_nav = ak.fund_exchange_nav_hist_em(fund=code, start_date=start_str, end_date=end_str)
+    if raw_nav is None or raw_nav.empty:
+        return pd.DataFrame()
+
+    df = raw_nav.copy()
+    df["datetime"] = pd.to_datetime(df["净值日期"], errors="coerce", utc=True)
+    df["unit_nav"] = pd.to_numeric(df["单位净值"], errors="coerce").astype("float64")
+    df["acc_nav"] = pd.to_numeric(df["累计净值"], errors="coerce").astype("float64")
+    df["daily_ret_pct"] = pd.to_numeric(df["日增长率"], errors="coerce").astype("float64")
+    df = df.dropna(subset=["datetime", "unit_nav"]).set_index("datetime").sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+
+    ret = (df["daily_ret_pct"] / 100.0).fillna(df["unit_nav"].pct_change().fillna(0.0))
+    if df["daily_ret_pct"].isna().mean() > 0.5 and df["acc_nav"].notna().any():
+        ret = df["acc_nav"].pct_change().fillna(0.0)
+    df["tr_ret"] = ret.astype("float64")
+    df["tr_nav"] = (1.0 + df["tr_ret"]).cumprod().astype("float64")
+
+    keep_cols = ["unit_nav", "acc_nav", "daily_ret_pct", "tr_ret", "tr_nav"]
+    df = df[keep_cols]
+
+    if include_market_quote:
+        try:
+            sina_sym = _to_akshare_tx_symbol(symbol)
+            raw_mkt = _call_with_sina_init_guard(ak.fund_etf_hist_sina, symbol=sina_sym)
+            if raw_mkt is not None and not raw_mkt.empty:
+                m = raw_mkt.copy()
+                m["datetime"] = pd.to_datetime(m["date"], errors="coerce", utc=True)
+                m = m.dropna(subset=["datetime"]).set_index("datetime").sort_index()
+                m = m[~m.index.duplicated(keep="last")]
+                for col in ("open", "close", "volume"):
+                    if col in m.columns:
+                        m[f"mkt_{col}"] = pd.to_numeric(m[col], errors="coerce").astype("float64")
+                quote_cols = [c for c in ("mkt_open", "mkt_close", "mkt_volume") if c in m.columns]
+                if quote_cols:
+                    df = df.join(m[quote_cols], how="left")
+                    if "mkt_close" in df.columns:
+                        df["premium_pct"] = (df["mkt_close"] / df["unit_nav"] - 1.0).astype("float64")
+        except Exception:
+            pass
+
+    return df
+
+
+def get_etf_dfs(
+    symbols: Sequence[str] = CORE_DOMESTIC_ETFS,
+    *,
+    start: datetime | str = "2017-01-01",
+    end: datetime | str | None = None,
+    data_dir: Path | str = DEFAULT_ETF_DIR,
+    force_refresh: bool = False,
+    include_market_quote: bool = True,
+) -> dict[str, pd.DataFrame]:
+    """Load or fetch domestic ETF official total-return NAV tables cached as uncompressed Parquet."""
+    out_dir = Path(data_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    end_dt = ensure_utc(end) if end is not None else datetime.now(timezone.utc)
+    start_ts = pd.Timestamp(ensure_utc(start))
+    end_ts = pd.Timestamp(end_dt)
+
+    results: dict[str, pd.DataFrame] = {}
+    for sym in dict.fromkeys(symbols):
+        path = out_dir / f"{sym}.parquet"
+        if not force_refresh and path.exists():
+            df = load_parquet(path)
+        else:
+            df = fetch_etf_nav_history(
+                sym,
+                start="2016-12-01",
+                end=end_dt,
+                include_market_quote=include_market_quote,
+            )
+            if not df.empty:
+                save_parquet(df, path)
+        if not df.empty:
+            sliced = df.loc[(df.index >= start_ts) & (df.index <= end_ts)]
+            if not sliced.empty:
+                results[sym] = sliced
+    return results
