@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,6 +26,25 @@ from myquant.utils import (
     save_parquet,
     slice_by_range,
 )
+
+_SINA_INIT_LOCK = threading.Lock()
+_SINA_V8_READY = False
+
+
+def _call_with_sina_init_guard(
+    fn: Callable[..., pd.DataFrame],
+    *args: object,
+    **kwargs: object,
+) -> pd.DataFrame:
+    """Serialize the first Sina JS-backed call so V8 initializes safely on one thread."""
+    global _SINA_V8_READY
+    if not _SINA_V8_READY:
+        with _SINA_INIT_LOCK:
+            if not _SINA_V8_READY:
+                res = fn(*args, **kwargs)
+                _SINA_V8_READY = True
+                return res
+    return fn(*args, **kwargs)
 
 STANDARD_COLUMNS = ["open", "high", "low", "close", "volume"]
 OPTIONAL_COLUMNS = ["amount", "outstanding_share", "turnover"]
@@ -131,7 +151,8 @@ def fetch_akshare_history(
     inclusive_end = max(start, end - timedelta(days=1))
     end_str = inclusive_end.strftime("%Y%m%d")
 
-    return ak.stock_zh_a_hist_sina(
+    return _call_with_sina_init_guard(
+        ak.stock_zh_a_hist_sina,
         symbol=sina_symbol,
         period=period,
         start_date=start_str,

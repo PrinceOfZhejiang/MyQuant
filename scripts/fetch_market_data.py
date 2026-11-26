@@ -15,6 +15,7 @@ from myquant.universe import (
     get_csi300_tickers,
     get_csi500_tickers,
     get_sp500_tickers,
+    load_a_share_catalog,
 )
 
 UNIVERSE_BUILDERS = {
@@ -75,8 +76,8 @@ def resolve_symbols(args: argparse.Namespace) -> list[str]:
     if args.symbols:
         symbols = args.symbols
     elif args.universe:
-        if args.universe == "all_a" or args.build_catalog:
-            catalog_df = build_a_share_catalog()
+        if args.build_catalog:
+            catalog_df = build_a_share_catalog(include_list_date=True, include_sw_industry=True)
             print("Built A-share catalog tier breakdown:")
             print(catalog_df["tier"].value_counts().to_string())
             print("\nBoard breakdown:")
@@ -86,6 +87,12 @@ def resolve_symbols(args: argparse.Namespace) -> list[str]:
                 if args.universe == "all_a"
                 else UNIVERSE_BUILDERS[args.universe]()
             )
+        elif args.universe == "all_a":
+            try:
+                catalog_df = load_a_share_catalog()
+            except FileNotFoundError:
+                catalog_df = build_a_share_catalog(include_list_date=True, include_sw_industry=True)
+            symbols = catalog_df["symbol"].tolist()
         else:
             symbols = UNIVERSE_BUILDERS[args.universe]()
     else:

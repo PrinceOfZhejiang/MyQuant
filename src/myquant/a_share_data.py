@@ -12,7 +12,13 @@ from typing import Literal
 import akshare as ak
 import pandas as pd
 
-from myquant.data_loader import _to_akshare_tx_symbol, get_ticker_dfs, normalize_ohlcv
+from myquant.data_loader import (
+    ProgressCallback,
+    _call_with_sina_init_guard,
+    _to_akshare_tx_symbol,
+    get_ticker_dfs,
+    normalize_ohlcv,
+)
 from myquant.utils import (
     PROJECT_ROOT,
     ensure_utc,
@@ -111,7 +117,7 @@ def fetch_a_share_index_history(
         return normalize_ohlcv(df)
 
     sina_sym = f"{suffix_upper.lower()}{code}" if suffix_upper in {"SH", "SZ"} else _to_akshare_tx_symbol(code)
-    df = ak.index_zh_daily_sina(symbol=sina_sym)
+    df = _call_with_sina_init_guard(ak.index_zh_daily_sina, symbol=sina_sym)
     if df is None or df.empty:
         return pd.DataFrame()
     norm = normalize_ohlcv(df)
@@ -126,7 +132,7 @@ def get_index_dfs(
     *,
     data_dir: Path | str = DEFAULT_INDEX_DIR,
     force_refresh: bool = False,
-    max_workers: int = 4,
+    max_workers: int = 1,
 ) -> dict[str, pd.DataFrame]:
     """Load and cache A-share benchmark index daily OHLCV series."""
     end_dt = ensure_utc(end) if end is not None else datetime.now(timezone.utc)
@@ -177,6 +183,8 @@ def get_valuation_dfs(
     data_dir: Path | str = DEFAULT_VALUATION_DIR,
     force_refresh: bool = False,
     max_workers: int = 4,
+    progress_callback: ProgressCallback | None = None,
+    progress_every: int = 100,
 ) -> dict[str, pd.DataFrame]:
     """Load or fetch daily valuation DataFrames cached as uncompressed Parquet."""
     out_dir = Path(data_dir)
@@ -192,14 +200,25 @@ def get_valuation_dfs(
             missing.append(sym)
 
     if missing:
+        total_missing = len(missing)
+        done = 0
+        ok_since_cb = 0
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             fmap = {executor.submit(fetch_valuation_daily, sym): sym for sym in missing}
             for fut in as_completed(fmap):
                 sym = fmap[fut]
-                df = fut.result()
+                done += 1
+                try:
+                    df = fut.result()
+                except Exception:
+                    df = pd.DataFrame()
                 if not df.empty:
                     save_parquet(df, out_dir / f"{sym}.parquet")
                     results[sym] = df
+                    ok_since_cb += 1
+                if progress_callback is not None and (done % progress_every == 0 or done == total_missing):
+                    progress_callback(done, total_missing, ok_since_cb)
+                    ok_since_cb = 0
 
     return {s: results[s] for s in symbols if s in results}
 
