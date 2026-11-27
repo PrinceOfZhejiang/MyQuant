@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -105,6 +108,31 @@ class TestCoreAndPackageLayout(unittest.TestCase):
         self.assertEqual(rk.shape, panel.close.shape)
         report = evaluate_factor(panel, rev_signal, horizons=(1, 5), n_quantiles=3, name="rev5")
         self.assertEqual(list(report.ic_summary.index), [1, 5])
+
+
+class TestDataArchiveSync(unittest.TestCase):
+    def test_pack_and_unpack_roundtrip(self) -> None:
+        scripts_dir = str(PROJECT_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from sync_data_archive import pack_data_subdir, unpack_data_archive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            src_data = tmp_root / "src_data"
+            (src_data / "raw" / "ohlcv").mkdir(parents=True)
+            (src_data / "raw" / "ohlcv" / "sample.txt").write_text("hello_quant", encoding="utf-8")
+
+            archive_path = tmp_root / "out" / "raw.zip"
+            n_files, raw_b, zip_b = pack_data_subdir(src_data, "raw", archive_path)
+            self.assertEqual(n_files, 1)
+            self.assertGreater(raw_b, 0)
+            self.assertGreater(zip_b, 0)
+
+            dst_data = tmp_root / "dst_data"
+            n_ext = unpack_data_archive(archive_path, dst_data)
+            self.assertEqual(n_ext, 1)
+            self.assertEqual((dst_data / "raw" / "ohlcv" / "sample.txt").read_text(encoding="utf-8"), "hello_quant")
 
 
 if __name__ == "__main__":

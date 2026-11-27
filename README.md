@@ -48,3 +48,18 @@ uv run python scripts/equities/run_smallcap_ml_backtest.py --shield domestic_plu
 # 快速验证指定近期区间 (自动跳过早期无关滚动窗口)
 uv run python scripts/equities/run_smallcap_ml_backtest.py --start 2025-01-01 --n-seeds 1 --no-save
 ```
+
+## 云端工作区同步与全量数据还原
+
+`data/` 目录已被 `.gitignore` 排除，避免大体积数据进入 Git 仓库。迁移至云端 Antigravity 工作区时，可使用 [sync_data_archive.py](scripts/sync_data_archive.py) 一键打包与还原全量数据：
+
+```powershell
+# 1. 本地将 data/raw 与 data/processed 压缩打包至 outputs/data_archives/
+uv run python scripts/sync_data_archive.py pack
+
+# 2. 云端方式一：从上传到云盘/本地的压缩包还原至 data/
+uv run python scripts/sync_data_archive.py unpack myquant_raw_data.zip myquant_processed_data.zip
+
+# 3. 云端方式二：从 GitHub 私有 Release 直接拉取并自动解压 (需先设置环境变量 GITHUB_TOKEN)
+uv run python scripts/sync_data_archive.py download-release --repo PrinceOfZhejiang/MyQuant --tag data-snapshot
+```
