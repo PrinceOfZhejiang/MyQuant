@@ -14,12 +14,10 @@ from myquant.equities.universe import (
     get_csi2000_tickers,
     get_csi300_tickers,
     get_csi500_tickers,
-    get_sp500_tickers,
     load_a_share_catalog,
 )
 
 UNIVERSE_BUILDERS = {
-    "sp500": get_sp500_tickers,
     "csi300": get_csi300_tickers,
     "csi500": get_csi500_tickers,
     "csi1000": get_csi1000_tickers,
@@ -28,7 +26,6 @@ UNIVERSE_BUILDERS = {
 }
 
 UNIVERSE_DEFAULT_SOURCES = {
-    "sp500": "yfinance",
     "csi300": "akshare",
     "csi500": "akshare",
     "csi1000": "akshare",
@@ -58,7 +55,7 @@ def parse_args() -> argparse.Namespace:
         "--source",
         choices=sorted(SOURCE_FETCHERS),
         default=None,
-        help="Data source adapter (defaults to akshare for A-share universes, yfinance otherwise)",
+        help="Data source adapter (defaults to akshare)",
     )
     parser.add_argument("--max-workers", type=int, default=8, help="Thread pool size, default 8")
     parser.add_argument("--batch-size", type=int, default=50, help="Checkpoint batch size, default 50")
@@ -105,7 +102,7 @@ def main() -> None:
     args = parse_args()
     t0 = time.perf_counter()
 
-    source = args.source or UNIVERSE_DEFAULT_SOURCES.get(args.universe, "yfinance")
+    source = args.source or UNIVERSE_DEFAULT_SOURCES.get(args.universe, "akshare")
     symbols = resolve_symbols(args)
     print(f"\nSource: {source}, target symbols: {len(symbols)}, sample: {symbols[:5]}")
 

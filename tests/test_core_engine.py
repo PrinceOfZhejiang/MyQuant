@@ -1,4 +1,4 @@
-"""Unit tests for myquant.core backtest engine, data normalization, and myquant.futures specs."""
+"""Unit tests for myquant.core backtest engine and data normalization."""
 
 from __future__ import annotations
 
@@ -19,12 +19,6 @@ from myquant.core import (
     normalize_ohlcv,
     simulate_exposures,
     ts_shift,
-)
-from myquant.futures import (
-    FUTURES_SPECS,
-    FuturesContractSpec,
-    get_futures_spec,
-    list_futures_specs,
 )
 
 
@@ -52,8 +46,8 @@ class TestCoreAndPackageLayout(unittest.TestCase):
         self.assertTrue((PROJECT_ROOT / "pyproject.toml").exists())
         self.assertTrue(hasattr(myquant, "core"))
         self.assertTrue(hasattr(myquant, "equities"))
-        self.assertTrue(hasattr(myquant, "futures"))
-        # Legacy deleted modules must not linger
+        # Legacy and removed modules must not linger
+        self.assertIsNone(importlib.util.find_spec("myquant.futures"))
         self.assertIsNone(importlib.util.find_spec("myquant.alphas"))
         self.assertIsNone(importlib.util.find_spec("myquant.portfolio"))
 
@@ -111,32 +105,6 @@ class TestCoreAndPackageLayout(unittest.TestCase):
         self.assertEqual(rk.shape, panel.close.shape)
         report = evaluate_factor(panel, rev_signal, horizons=(1, 5), n_quantiles=3, name="rev5")
         self.assertEqual(list(report.ic_summary.index), [1, 5])
-
-
-class TestFuturesScaffold(unittest.TestCase):
-    def test_domestic_and_us_contract_specs(self) -> None:
-        self.assertGreaterEqual(len(FUTURES_SPECS), 14)
-        if_spec = get_futures_spec("if")
-        nq_spec = get_futures_spec("NQ")
-        es_spec = get_futures_spec("ES")
-        self.assertEqual(if_spec.market, "cn_domestic")
-        self.assertEqual(if_spec.currency, "CNY")
-        self.assertEqual(nq_spec.market, "us_cme")
-        self.assertEqual(nq_spec.currency, "USD")
-        self.assertEqual(es_spec.multiplier, 50.0)
-
-        cn_list = list_futures_specs("cn_domestic")
-        us_list = list_futures_specs("us_cme")
-        self.assertTrue(all(s.market == "cn_domestic" for s in cn_list))
-        self.assertTrue(all(s.market == "us_cme" for s in us_list))
-        self.assertGreaterEqual(len(cn_list), 8)
-        self.assertGreaterEqual(len(us_list), 4)
-
-    def test_invalid_futures_spec_raises(self) -> None:
-        with self.assertRaises(KeyError):
-            get_futures_spec("UNKNOWN_FUT")
-        with self.assertRaises(ValueError):
-            FuturesContractSpec("X", "Bad", "cn_domestic", "CFFEX", "equity_index", "CNY", -1.0, 0.2, 0.1)
 
 
 if __name__ == "__main__":

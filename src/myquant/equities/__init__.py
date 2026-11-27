@@ -83,7 +83,6 @@ from myquant.equities.universe import (
     get_csi2000_tickers,
     get_csi300_tickers,
     get_csi500_tickers,
-    get_sp500_tickers,
     get_sw_industry_map,
     load_a_share_catalog,
 )
@@ -149,7 +148,6 @@ __all__ = [
     "get_csi500_tickers",
     "get_etf_dfs",
     "get_index_dfs",
-    "get_sp500_tickers",
     "get_sw_industry_map",
     "get_valuation_dfs",
     "load_a_share_catalog",

@@ -1,6 +1,6 @@
-"""MyQuant multi-asset quantitative research and vectorized backtesting framework."""
+"""MyQuant China A-share quantitative research and vectorized backtesting framework."""
 
-from myquant import core, equities, futures
+from myquant import core, equities
 from myquant.core import (
     PROJECT_ROOT,
     BacktestResult,
@@ -38,27 +38,19 @@ from myquant.equities import (
     SmallCapMLResult,
     run_smallcap_ml_backtest,
 )
-from myquant.futures import (
-    FUTURES_SPECS,
-    FuturesContractSpec,
-    get_futures_spec,
-    list_futures_specs,
-)
 
 
 def main() -> None:
     print(
         "MyQuant framework ready. Run `uv run python scripts/equities/run_smallcap_ml_backtest.py` "
-        "or import myquant.core / myquant.equities / myquant.futures."
+        "or import myquant.core / myquant.equities."
     )
 
 
 __all__ = [
     "BacktestResult",
     "BaseAlpha",
-    "FUTURES_SPECS",
     "FactorReport",
-    "FuturesContractSpec",
     "MarketPanel",
     "PROJECT_ROOT",
     "SimConfig",
@@ -80,12 +72,9 @@ __all__ = [
     "equities",
     "evaluate_factor",
     "evaluate_factor_quantiles",
-    "futures",
-    "get_futures_spec",
     "get_histories",
     "get_history",
     "get_ticker_dfs",
-    "list_futures_specs",
     "main",
     "run_smallcap_ml_backtest",
     "safe_div",

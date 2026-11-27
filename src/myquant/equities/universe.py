@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -20,7 +19,6 @@ from myquant.core.utils import PROJECT_ROOT, save_parquet
 from myquant.equities.config import SmallCapMLConfig
 from myquant.equities.features import fast_cs_rank, rolling_mean, rolling_std, rolling_sum
 
-SP500_WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 DEFAULT_UNIVERSE_DIR = PROJECT_ROOT / "data" / "raw" / "universes"
 DEFAULT_HTTP_HEADERS = {
     "User-Agent": (
@@ -28,21 +26,6 @@ DEFAULT_HTTP_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     )
 }
-
-
-def get_sp500_tickers(timeout: int = 15) -> list[str]:
-    """Fetch canonical S&P 500 constituent symbols (e.g., BRK.B)."""
-    resp = requests.get(SP500_WIKI_URL, headers=DEFAULT_HTTP_HEADERS, timeout=timeout)
-    resp.raise_for_status()
-
-    soup = BeautifulSoup(resp.text, "lxml")
-    table = soup.find("table", id="constituents") or soup.find("table")
-    if table is None:
-        raise ValueError("Constituents table not found on Wikipedia page")
-
-    df = pd.read_html(io.StringIO(str(table)))[0]
-    symbols = df["Symbol"].astype(str).str.strip().tolist()
-    return [symbol for symbol in symbols if symbol]
 
 
 def infer_a_share_exchange(code: str) -> str:

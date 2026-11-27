@@ -11,7 +11,6 @@ from pathlib import Path
 
 import akshare as ak
 import pandas as pd
-import yfinance as yf
 
 from myquant.core.utils import (
     DEFAULT_DATA_DIR,
@@ -93,23 +92,6 @@ def normalize_ohlcv(raw_df: pd.DataFrame | None) -> pd.DataFrame:
     return df
 
 
-def fetch_yfinance_history(
-    symbol: str,
-    start: datetime,
-    end: datetime,
-    granularity: str = "1d",
-) -> pd.DataFrame:
-    """Fetch split/dividend-adjusted OHLCV bars from Yahoo Finance."""
-    # Yahoo Finance uses '-' instead of '.' for US share classes (e.g., BRK.B -> BRK-B).
-    yf_symbol = symbol.replace(".", "-")
-    return yf.Ticker(yf_symbol).history(
-        start=start,
-        end=end,
-        interval=granularity,
-        auto_adjust=True,
-    )
-
-
 def _to_akshare_tx_symbol(symbol: str) -> str:
     """Convert canonical symbol (e.g., 600519.SH, 920001.BJ) to prefix format (sh600519)."""
     s = symbol.strip()
@@ -162,7 +144,6 @@ def fetch_akshare_history(
 
 
 SOURCE_FETCHERS: dict[str, HistoryFetcher] = {
-    "yfinance": fetch_yfinance_history,
     "akshare": fetch_akshare_history,
 }
 
@@ -173,7 +154,7 @@ def get_history(
     period_end: datetime | str,
     granularity: str = "1d",
     *,
-    fetcher: HistoryFetcher = fetch_yfinance_history,
+    fetcher: HistoryFetcher = fetch_akshare_history,
     max_retries: int = 3,
     retry_backoff: float = 1.0,
 ) -> pd.DataFrame:
@@ -201,7 +182,7 @@ def get_histories(
     period_ends: Sequence[datetime | str],
     granularity: str = "1d",
     *,
-    fetcher: HistoryFetcher = fetch_yfinance_history,
+    fetcher: HistoryFetcher = fetch_akshare_history,
     max_workers: int = 8,
 ) -> tuple[list[str], list[pd.DataFrame]]:
     """Concurrently fetch OHLCV data for multiple symbols, dropping empty results."""
@@ -245,7 +226,7 @@ def get_ticker_dfs(
     end: datetime | str,
     granularity: str = "1d",
     *,
-    source: str = "yfinance",
+    source: str = "akshare",
     fetcher: HistoryFetcher | None = None,
     data_dir: Path | str = DEFAULT_DATA_DIR,
     force_refresh: bool = False,
