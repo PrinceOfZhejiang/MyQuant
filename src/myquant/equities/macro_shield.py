@@ -1,0 +1,394 @@
+"""Causal bear-market regime filter and pure-domestic macro ETF defensive shield."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from myquant.equities.config import DEFAULT_MACRO_ETF_DIR, SmallCapMLConfig
+from myquant.equities.features import rolling_mean, safe_row_mean
+
+DOMESTIC_MACRO_ETFS: dict[str, str] = {
+    "511260.SH": "10Y_Treasury",
+    "511090.SH": "30Y_Treasury",
+    "511880.SH": "Money_Market",
+    "518880.SH": "Gold",
+    "159985.SZ": "Soybean_Meal",
+    "159980.SZ": "Non_Ferrous",
+    "159981.SZ": "Energy_Chemical",
+}
+
+MACRO_SHIELD_POOLS: dict[str, list[str]] = {
+    "domestic_core": ["511260.SH", "511090.SH", "518880.SH", "159985.SZ", "159980.SZ"],
+    "domestic_plus_energy": [
+        "511260.SH",
+        "511090.SH",
+        "518880.SH",
+        "159985.SZ",
+        "159980.SZ",
+        "159981.SZ",
+    ],
+}
+
+
+def load_macro_etf_panel(
+    dates: pd.DatetimeIndex,
+    *,
+    etf_dir: Path | str = DEFAULT_MACRO_ETF_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Load aligned (ret_tr, ret_oo, nav, prem, elig) frames for all 7 domestic macro ETFs."""
+    etf_root = Path(etf_dir)
+    idx_naive = dates.tz_localize(None) if dates.tz is not None else dates
+    ret_d: dict[str, np.ndarray] = {}
+    oo_d: dict[str, np.ndarray] = {}
+    nav_d: dict[str, np.ndarray] = {}
+    prem_d: dict[str, np.ndarray] = {}
+    elig_d: dict[str, np.ndarray] = {}
+
+    for code in DOMESTIC_MACRO_ETFS:
+        path = etf_root / f"{code}.parquet"
+        if not path.exists():
+            raise FileNotFoundError(f"Macro ETF parquet missing: {path}")
+        df = pd.read_parquet(path, engine="pyarrow")
+        date_col = "净值日期" if "净值日期" in df.columns else "date"
+        df["dt"] = pd.to_datetime(df[date_col])
+        df = df.sort_values("dt").drop_duplicates("dt", keep="last").set_index("dt")
+        first_dt = df.index[0]
+
+        r_s = pd.to_numeric(df["tr_ret"], errors="coerce").reindex(idx_naive)
+        valid = (idx_naive >= first_dt) & r_s.notna()
+        r_clean = r_s.where(valid, 0.0)
+        nav_s = (1.0 + r_clean).cumprod().where(idx_naive >= first_dt, np.nan)
+
+        # Dividend-adjusted secondary-market open-to-open return
+        mo = pd.to_numeric(df["mkt_open"], errors="coerce").reindex(idx_naive)
+        mc = pd.to_numeric(df["mkt_close"], errors="coerce").reindex(idx_naive)
+        tr_nav = pd.to_numeric(df["tr_nav"], errors="coerce").reindex(idx_naive)
+        adj_f = (tr_nav / mc).ffill().bfill()
+        adj_open = mo * adj_f
+        r_oo = (adj_open.shift(-1) / adj_open - 1.0).where(
+            (idx_naive >= first_dt) & adj_open.notna() & adj_open.shift(-1).notna(),
+            r_clean,
+        )
+        r_oo = np.clip(r_oo.fillna(0.0), -0.15, 0.15)
+
+        p_s = pd.to_numeric(df["premium_pct"], errors="coerce").reindex(idx_naive).fillna(0.0)
+        age = valid.astype(int).cumsum()
+        el_s = (idx_naive >= first_dt) & (age >= 60)
+
+        ret_d[code] = r_clean.to_numpy(dtype=np.float64)
+        oo_d[code] = r_oo.to_numpy(dtype=np.float64)
+        nav_d[code] = nav_s.to_numpy(dtype=np.float64)
+        prem_d[code] = p_s.to_numpy(dtype=np.float64)
+        elig_d[code] = el_s.to_numpy(dtype=bool)
+
+    return (
+        pd.DataFrame(ret_d, index=dates),
+        pd.DataFrame(oo_d, index=dates),
+        pd.DataFrame(nav_d, index=dates),
+        pd.DataFrame(prem_d, index=dates),
+        pd.DataFrame(elig_d, index=dates),
+    )
+
+
+def build_bear_regime_mask(
+    sc_ew_nav: np.ndarray,
+    sc_ew_ma20: np.ndarray,
+    sc_ew_ma60: np.ndarray,
+    mkt_ew_nav: np.ndarray,
+    mkt_ew_ma60: np.ndarray,
+    breadth_ma20: np.ndarray,
+    sc_ew_ret5: np.ndarray,
+    ld_ratio: np.ndarray,
+    *,
+    min_dwell: int = 3,
+) -> np.ndarray:
+    """Bear-defense state machine with hysteresis dwell and fast small-cap crash fuse."""
+    n = len(sc_ew_nav)
+    out = np.zeros(n, dtype=bool)
+    in_bear = False
+    dwell = 0
+
+    for t in range(n):
+        if not (np.isfinite(sc_ew_ma60[t]) and np.isfinite(mkt_ew_ma60[t]) and np.isfinite(sc_ew_ma20[t])):
+            out[t] = False
+            continue
+        dwell += 1
+        struct_enter = (
+            (sc_ew_nav[t] < sc_ew_ma60[t])
+            and (mkt_ew_nav[t] < mkt_ew_ma60[t])
+            and (sc_ew_nav[t] < sc_ew_ma20[t])
+        )
+        fast_sc_crash = (
+            np.isfinite(sc_ew_ret5[t])
+            and (sc_ew_ret5[t] < -0.055)
+            and (sc_ew_nav[t] < 0.97 * sc_ew_ma20[t])
+            and (ld_ratio[t] >= 0.012)
+        )
+        clear_exit = (
+            ((sc_ew_nav[t] > 1.005 * sc_ew_ma20[t]) and (breadth_ma20[t] >= 0.42))
+            or ((sc_ew_nav[t] > 1.005 * sc_ew_ma60[t]) and (sc_ew_nav[t] > sc_ew_ma20[t]))
+        )
+        if not in_bear:
+            if (struct_enter and dwell >= min_dwell) or fast_sc_crash:
+                in_bear = True
+                dwell = 0
+        else:
+            if clear_exit and dwell >= min_dwell:
+                in_bear = False
+                dwell = 0
+        out[t] = in_bear
+    return out
+
+
+def compute_bear_regime(
+    close_p: np.ndarray,
+    ret: np.ndarray,
+    traded: np.ndarray,
+    base_mask: np.ndarray,
+    mv_rank: np.ndarray,
+    limit_down: np.ndarray,
+    *,
+    min_dwell: int = 3,
+) -> np.ndarray:
+    """Compute strictly causal defensive bear-regime boolean mask from market internals."""
+    ret_a = np.where(traded, ret, np.nan)
+    ma20 = rolling_mean(close_p, 20, min_p=15)
+    mkt_ew_nav = np.cumprod(1.0 + safe_row_mean(ret_a, base_mask))
+    mkt_ew_ma60 = pd.Series(mkt_ew_nav).rolling(60, min_periods=40).mean().to_numpy()
+
+    sc_ew_nav = np.cumprod(1.0 + safe_row_mean(ret_a, base_mask & (mv_rank <= 0.30)))
+    sc_ew_ma20 = pd.Series(sc_ew_nav).rolling(20, min_periods=15).mean().to_numpy()
+    sc_ew_ma60 = pd.Series(sc_ew_nav).rolling(60, min_periods=40).mean().to_numpy()
+    prev_sc5 = pd.Series(sc_ew_nav).shift(5).to_numpy()
+    sc_ew_ret5 = sc_ew_nav / np.where(prev_sc5 > 0.0, prev_sc5, np.nan) - 1.0
+
+    tot_b = np.maximum(np.sum(base_mask, axis=1), 1)
+    breadth = np.sum(base_mask & np.isfinite(ma20) & (close_p > ma20), axis=1) / tot_b
+    ld_rat = np.sum(base_mask & limit_down, axis=1).astype(np.float64) / tot_b
+
+    return build_bear_regime_mask(
+        sc_ew_nav,
+        sc_ew_ma20,
+        sc_ew_ma60,
+        mkt_ew_nav,
+        mkt_ew_ma60,
+        breadth,
+        sc_ew_ret5,
+        ld_rat,
+        min_dwell=min_dwell,
+    )
+
+
+def build_bond_gold_trend_shield(
+    bond_r: np.ndarray,
+    gold_r: np.ndarray,
+    *,
+    ma_w: int = 60,
+    switch_bps: float = 2.0,
+) -> np.ndarray:
+    """Baseline 2-ETF shield: 70% 10Y Treasury + 30% Gold when Gold > MA(ma_w), else 100% 10Y Treasury."""
+    gold_nav = np.cumprod(1.0 + gold_r)
+    gold_ma = pd.Series(gold_nav).rolling(ma_w, min_periods=max(20, ma_w // 2)).mean().to_numpy()
+    gold_up = np.where(np.isfinite(gold_ma), gold_nav > gold_ma, True)
+    w_gold = np.concatenate([[0.30], np.where(gold_up[:-1], 0.30, 0.0)])
+    w_bond = 1.0 - w_gold
+    delta = np.abs(np.diff(np.concatenate([[0.30], w_gold])))
+    return w_bond * bond_r + w_gold * gold_r - 2.0 * delta * (switch_bps / 1e4)
+
+
+def build_macro_etf_shield_weights(
+    nav_df: pd.DataFrame,
+    ret_df: pd.DataFrame,
+    prem_df: pd.DataFrame,
+    elig_df: pd.DataFrame,
+    *,
+    pool: list[str],
+    top_k: int = 2,
+    hold_buf: int = 3,
+    core_bond_w: float = 0.0,
+    weighting: str = "ew",
+    ma_w: int = 60,
+    rebal_weeks: int = 2,
+    entry_prem_cap: float = 0.015,
+    hold_prem_cap: float = 0.030,
+) -> pd.DataFrame:
+    """Pure-domestic macro ETF allocator with rank-hysteresis buffer and entry/hold premium caps."""
+    cols = list(DOMESTIC_MACRO_ETFS.keys())
+    col_idx = {c: i for i, c in enumerate(cols)}
+    n_t = len(nav_df)
+    w_out = np.zeros((n_t, len(cols)), dtype=np.float64)
+
+    ma = nav_df.rolling(ma_w, min_periods=max(ma_w // 2, 20)).mean()
+    ret20 = nav_df / nav_df.shift(20) - 1.0
+    ret60 = nav_df / nav_df.shift(60) - 1.0
+    vol20 = ret_df.rolling(20, min_periods=12).std() * np.sqrt(242.0)
+    vol60 = ret_df.rolling(60, min_periods=30).std() * np.sqrt(242.0)
+    v20_eff = np.maximum(vol20.fillna(0.15), 0.035)
+    v60_eff = np.maximum(vol60.fillna(0.15), 0.035)
+    score_df = (0.50 * (ret20 / v20_eff) + 0.50 * (ret60 / v60_eff)).rolling(3, min_periods=1).mean()
+
+    dates = nav_df.index
+    iso = dates.isocalendar()
+    wk_id = iso.year.to_numpy() * 100 + iso.week.to_numpy()
+    wk_ends = np.flatnonzero(wk_id[:-1] != wk_id[1:])
+    rebal_days = np.zeros(n_t, dtype=bool)
+    rebal_days[wk_ends[::rebal_weeks]] = True
+    if n_t > 0:
+        rebal_days[-1] = True
+
+    anchor_bond = "511260.SH"
+    cash_etf = "511880.SH"
+    held_sats: list[str] = []
+    curr_w = np.zeros(len(cols), dtype=np.float64)
+    curr_w[col_idx[anchor_bond]] = 1.0
+
+    for t in range(n_t):
+        if t == 0 or rebal_days[t]:
+            w_t = np.zeros(len(cols), dtype=np.float64)
+            b10_ok = bool(elig_df[anchor_bond].iloc[t])
+            b10_up = (not b10_ok) or (nav_df[anchor_bond].iloc[t] >= ma[anchor_bond].iloc[t])
+            safe_asset = anchor_bond if (b10_ok and b10_up) else cash_etf
+
+            sat_budget = 1.0 - core_bond_w
+            if core_bond_w > 0.0:
+                if (
+                    bool(elig_df["511090.SH"].iloc[t])
+                    and nav_df["511090.SH"].iloc[t] > ma["511090.SH"].iloc[t]
+                    and np.isfinite(score_df["511090.SH"].iloc[t])
+                    and score_df["511090.SH"].iloc[t] > 0.0
+                    and abs(prem_df["511090.SH"].iloc[t]) <= entry_prem_cap
+                ):
+                    w_t[col_idx["511090.SH"]] += 0.50 * core_bond_w
+                    w_t[col_idx[safe_asset]] += 0.50 * core_bond_w
+                else:
+                    w_t[col_idx[safe_asset]] += core_bond_w
+
+            ranked: list[tuple[float, str, float, float]] = []
+            for c in pool:
+                if not bool(elig_df[c].iloc[t]):
+                    continue
+                nv = nav_df[c].iloc[t]
+                mv = ma[c].iloc[t]
+                sc = score_df[c].iloc[t]
+                pr = float(prem_df[c].iloc[t])
+                if not (np.isfinite(nv) and np.isfinite(mv) and np.isfinite(sc)):
+                    continue
+                if nv > mv and sc > 0.0:
+                    v20 = float(vol20[c].iloc[t]) if np.isfinite(vol20[c].iloc[t]) else 0.15
+                    ranked.append((float(sc), c, max(v20, 0.03), abs(pr)))
+
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            rank_pos = {c: idx + 1 for idx, (_sc, c, _v, _p) in enumerate(ranked)}
+            info_map = {c: (sc, v, pr) for sc, c, v, pr in ranked}
+
+            chosen: list[str] = []
+            if hold_buf > top_k:
+                for c in held_sats:
+                    if c in rank_pos and rank_pos[c] <= hold_buf and info_map[c][2] <= hold_prem_cap:
+                        chosen.append(c)
+                        if len(chosen) >= top_k:
+                            break
+            for _sc, c, _v, pr in ranked:
+                if len(chosen) >= top_k:
+                    break
+                if c not in chosen and pr <= entry_prem_cap:
+                    chosen.append(c)
+
+            held_sats = list(chosen)
+
+            if not chosen:
+                w_t[col_idx[safe_asset]] += sat_budget
+            elif weighting == "ew":
+                slot_w = sat_budget / float(top_k)
+                for c in chosen:
+                    w_t[col_idx[c]] += slot_w
+                if len(chosen) < top_k:
+                    w_t[col_idx[safe_asset]] += sat_budget * (1.0 - len(chosen) / float(top_k))
+            else:
+                invs = np.array([1.0 / max(info_map[c][1], 0.08) for c in chosen], dtype=np.float64)
+                invs /= np.sum(invs)
+                fill_r = min(1.0, len(chosen) / float(top_k))
+                for wr, c in zip(invs, chosen):
+                    w_t[col_idx[c]] += sat_budget * fill_r * float(wr)
+                if fill_r < 1.0:
+                    w_t[col_idx[safe_asset]] += sat_budget * (1.0 - fill_r)
+            curr_w = w_t
+        w_out[t] = curr_w
+
+    return pd.DataFrame(w_out, index=dates, columns=cols)
+
+
+def simulate_etf_shield(
+    weights_sig: pd.DataFrame,
+    ret_df: pd.DataFrame,
+    *,
+    cost_bps: float = 5.0,
+) -> tuple[np.ndarray, float]:
+    """Causal ETF shield simulation: signal weights at close(t) earn day(t+1) return minus cost."""
+    w_sig = weights_sig.to_numpy(dtype=np.float64)
+    r_mat = ret_df[weights_sig.columns].to_numpy(dtype=np.float64)
+    w_exec = np.vstack([np.zeros((1, w_sig.shape[1])), w_sig[:-1]])
+    w_prev = np.vstack([np.zeros((1, w_sig.shape[1])), w_exec[:-1]])
+    traded_notional = np.sum(np.abs(w_exec - w_prev), axis=1)
+    net_ret = np.sum(w_exec * r_mat, axis=1) - traded_notional * (cost_bps / 1e4)
+    ann_to = float(np.mean(traded_notional) * 242.0)
+    return net_ret, ann_to
+
+
+def overlay_idle_cash_with_etf(
+    eq_ret: np.ndarray,
+    eq_lev: np.ndarray,
+    etf_ret: np.ndarray,
+    etf_switch_bps: float = 5.0,
+) -> np.ndarray:
+    """Park uninvested equity cash (`1 - eq_lev`) causally into the macro ETF shield."""
+    cash_w = np.clip(1.0 - eq_lev, 0.0, 1.0)
+    prev_cash_w = np.concatenate([[1.0], cash_w[:-1]])
+    cost = np.abs(cash_w - prev_cash_w) * (etf_switch_bps / 1e4)
+    return eq_ret + prev_cash_w * etf_ret - cost
+
+
+def build_macro_shield(
+    dates: pd.DatetimeIndex,
+    cfg: SmallCapMLConfig,
+) -> tuple[np.ndarray, pd.DataFrame, float]:
+    """Build macro ETF shield return series and daily weight table per `cfg`."""
+    ret_tr, ret_oo, nav_df, prem_df, elig_df = load_macro_etf_panel(dates, etf_dir=cfg.macro_etf_dir)
+    cost_bps = cfg.effective_shield_cost_bps
+
+    if cfg.shield_pool == "bond_gold_trend":
+        sh_ret = build_bond_gold_trend_shield(
+            ret_tr["511260.SH"].to_numpy(),
+            ret_tr["518880.SH"].to_numpy(),
+            ma_w=cfg.shield_ma_window,
+            switch_bps=cost_bps,
+        )
+        gold_nav = np.cumprod(1.0 + ret_tr["518880.SH"].to_numpy())
+        gold_ma = pd.Series(gold_nav).rolling(cfg.shield_ma_window, min_periods=30).mean().to_numpy()
+        w_gold = np.where(np.isfinite(gold_ma), np.where(gold_nav > gold_ma, 0.30, 0.0), 0.30)
+        w_df = pd.DataFrame(0.0, index=dates, columns=list(DOMESTIC_MACRO_ETFS.keys()))
+        w_df["511260.SH"] = 1.0 - w_gold
+        w_df["518880.SH"] = w_gold
+        return sh_ret, w_df, 0.0
+
+    pool = MACRO_SHIELD_POOLS[cfg.shield_pool]
+    w_df = build_macro_etf_shield_weights(
+        nav_df,
+        ret_tr,
+        prem_df,
+        elig_df,
+        pool=pool,
+        top_k=cfg.shield_top_k,
+        hold_buf=cfg.shield_hold_buf,
+        rebal_weeks=cfg.shield_rebal_weeks,
+        ma_w=cfg.shield_ma_window,
+        entry_prem_cap=cfg.shield_entry_prem_cap,
+        hold_prem_cap=cfg.shield_hold_prem_cap,
+        weighting="ew",
+    )
+    ret_exec = ret_oo if cfg.shield_exec == "market_open" else ret_tr
+    sh_ret, ann_to = simulate_etf_shield(w_df, ret_exec, cost_bps=cost_bps)
+    return sh_ret, w_df, ann_to

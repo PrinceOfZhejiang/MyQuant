@@ -1,0 +1,604 @@
+"""Walk-forward ML training, residual target construction, and Probit ensembling."""
+
+from __future__ import annotations
+
+import gc
+import time
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from scipy.special import logit, ndtri
+
+from myquant.equities.config import SmallCapMLConfig
+from myquant.equities.features import fast_cs_rank, safe_row_mean
+
+
+def build_open_to_open_target(
+    open_p: np.ndarray,
+    traded: np.ndarray,
+    limit_up_open: np.ndarray,
+    horizon: int,
+) -> np.ndarray:
+    """Build strictly tradable forward open(t+1) -> open(t+1+h) return excluding limit-up opens."""
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1")
+    n_t, n_s = open_p.shape
+    tgt = np.full((n_t, n_s), np.nan, dtype=np.float64)
+    if horizon + 1 >= n_t:
+        return tgt
+    o_in = open_p[1 : n_t - horizon]
+    o_out = open_p[1 + horizon :]
+    ok = (
+        (o_in > 0.0)
+        & (o_out > 0.0)
+        & traded[1 : n_t - horizon]
+        & traded[1 + horizon :]
+        & (~limit_up_open[1 : n_t - horizon])
+    )
+    tgt[: n_t - 1 - horizon] = np.where(ok, o_out / np.where(ok, o_in, 1.0) - 1.0, np.nan)
+    return tgt
+
+
+def build_industry_residual_target(
+    tgt: np.ndarray,
+    mask: np.ndarray,
+    ind_codes: np.ndarray,
+    n_ind: int,
+    *,
+    min_pool_obs: int = 40,
+    min_ind_obs: int = 5,
+) -> np.ndarray:
+    """Demean target strictly within Shenwan L1 industry per date (falling back to pool mean)."""
+    n_t, n_s = tgt.shape
+    out = np.full((n_t, n_s), np.nan, dtype=np.float64)
+    ind_cols = [np.flatnonzero(ind_codes == g) for g in range(n_ind)]
+    for t in range(n_t):
+        m_t = mask[t] & np.isfinite(tgt[t])
+        if int(np.sum(m_t)) < min_pool_obs:
+            continue
+        row = tgt[t]
+        pool_mean = float(np.mean(row[m_t]))
+        out_t = out[t]
+        for cols in ind_cols:
+            sub_m = m_t[cols]
+            cnt = int(np.sum(sub_m))
+            if cnt == 0:
+                continue
+            active = cols[sub_m]
+            grp_mean = float(np.mean(row[active])) if cnt >= min_ind_obs else pool_mean
+            out_t[active] = row[active] - grp_mean
+    return out
+
+
+def build_beta_ind_residual_target(
+    tgt: np.ndarray,
+    ret: np.ndarray,
+    traded: np.ndarray,
+    pool_mask: np.ndarray,
+    ind_codes: np.ndarray,
+    n_ind: int,
+    *,
+    min_pool_obs: int = 40,
+) -> np.ndarray:
+    """Strip causal rolling 60d market beta * forward pool return, then demean within SW L1 industry."""
+    n_t, n_s = tgt.shape
+    ret_a = np.where(traded & np.isfinite(ret), ret, np.nan)
+    mkt_r = safe_row_mean(ret_a, pool_mask)
+
+    mkt_mat = np.broadcast_to(mkt_r[:, None], (n_t, n_s))
+    r_df = pd.DataFrame(ret_a)
+    m_df = pd.DataFrame(mkt_mat)
+    rm_mean = pd.DataFrame(ret_a * mkt_mat).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
+    r_mean = r_df.rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
+    m_mean = m_df.rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
+    m_var = m_df.rolling(60, min_periods=30).var().to_numpy(dtype=np.float64)
+    cov_rm = rm_mean - r_mean * m_mean
+    beta = np.where(np.isfinite(cov_rm) & (m_var > 1e-8), cov_rm / np.where(m_var > 1e-8, m_var, 1.0), 1.0)
+    beta = np.clip(beta, 0.2, 2.2)
+
+    fwd_mkt = np.full(n_t, np.nan, dtype=np.float64)
+    for t in range(n_t):
+        m = pool_mask[t] & np.isfinite(tgt[t])
+        if int(np.sum(m)) >= min_pool_obs:
+            fwd_mkt[t] = float(np.mean(tgt[t, m]))
+
+    tgt_beta_adj = np.where(
+        np.isfinite(tgt) & np.isfinite(fwd_mkt[:, None]),
+        tgt - (beta - 1.0) * fwd_mkt[:, None],
+        np.nan,
+    )
+    return build_industry_residual_target(tgt_beta_adj, pool_mask, ind_codes, n_ind, min_pool_obs=min_pool_obs)
+
+
+def gather_causal_training_samples(
+    feat_stack: np.ndarray,
+    train_mask: np.ndarray,
+    tgt: np.ndarray,
+    vol20: np.ndarray,
+    t0: int,
+    *,
+    embargo: int,
+    train_window: int = 480,
+    stride: int = 10,
+    half_life: float = 240.0,
+    min_train_end: int = 160,
+    min_daily_obs: int = 60,
+    min_groups: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Gather causal cross-sections strictly prior to `t0 - embargo` with raw and Sharpe labels."""
+    tr_end = t0 - embargo
+    if tr_end < min_train_end:
+        return None
+    tr_start = max(0, tr_end - train_window)
+    tr_days = np.arange(tr_start, tr_end, stride)
+
+    x_list: list[np.ndarray] = []
+    y_raw_list: list[np.ndarray] = []
+    y_shp_list: list[np.ndarray] = []
+    w_row_list: list[np.ndarray] = []
+    grp_list: list[int] = []
+
+    for td in tr_days:
+        idx = np.flatnonzero(train_mask[td] & np.isfinite(tgt[td]))
+        n = len(idx)
+        if n < min_daily_obs:
+            continue
+        yd = tgt[td, idx]
+        y_exc = np.clip(yd - np.mean(yd), -0.20, 0.30)
+
+        v = vol20[td, idx]
+        v_safe = np.where(np.isfinite(v) & (v > 0.015), v, 0.025)
+        y_shp_raw = y_exc / v_safe
+        y_shp = np.clip(y_shp_raw - np.mean(y_shp_raw), -4.5, 5.5)
+
+        decay = float(np.exp(-np.log(2.0) * float(tr_end - td) / half_life))
+        x_list.append(feat_stack[td, idx, :])
+        y_raw_list.append(y_exc)
+        y_shp_list.append(y_shp)
+        w_row_list.append(np.full(n, decay, dtype=np.float64))
+        grp_list.append(n)
+
+    if len(grp_list) < min_groups:
+        return None
+    return (
+        np.vstack(x_list),
+        np.concatenate(y_raw_list),
+        np.concatenate(y_shp_list),
+        np.concatenate(w_row_list),
+        np.asarray(grp_list, dtype=np.int32),
+    )
+
+
+def _compute_refit_boundaries(dates: pd.DatetimeIndex, refit_months: int) -> list[int]:
+    """Compute walk-forward refit indices spaced by `refit_months` covering [0, len(dates)]."""
+    n_t = len(dates)
+    months = dates.year * 100 + dates.month
+    m_starts = [0] + [t for t in range(1, n_t) if months[t] != months[t - 1]]
+    refit_starts = m_starts[::refit_months]
+    if refit_starts[-1] != n_t:
+        refit_starts.append(n_t)
+    return refit_starts
+
+
+def run_walkforward_gbdt(
+    X_stack: np.ndarray,
+    train_mask: np.ndarray,
+    pred_mask: np.ndarray,
+    targets: dict[int, np.ndarray],
+    vol20: np.ndarray,
+    dates: pd.DatetimeIndex,
+    *,
+    objs: tuple[str, ...] = ("huber_raw", "l2_raw", "l2_shp"),
+    refit_months: int = 2,
+    train_window: int = 480,
+    half_life: float = 240.0,
+    max_depth: int = 3,
+    num_leaves: int = 12,
+    min_data_in_leaf: int = 200,
+    feature_fraction: float = 0.50,
+    lambda_l2: float = 120.0,
+    n_rounds: int = 105,
+    n_seeds: int = 2,
+    extra_trees: bool = False,
+    num_threads: int = 4,
+    predict_start_idx: int = 0,
+    min_train_end: int = 160,
+    min_daily_obs: int = 60,
+    min_groups: int = 12,
+    tag: str = "lgbm_regression",
+    verbose: bool = True,
+) -> dict[str, np.ndarray]:
+    """Causal walk-forward LightGBM trainer supporting standard GBDT and randomized ExtraTrees."""
+    n_t, n_s, _ = X_stack.shape
+    out = {f"{o}_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in targets for o in objs}
+    refit_starts = _compute_refit_boundaries(dates, refit_months)
+
+    base_p = {
+        "boosting_type": "gbdt",
+        "learning_rate": 0.04,
+        "num_leaves": num_leaves,
+        "max_depth": max_depth,
+        "min_data_in_leaf": min_data_in_leaf,
+        "feature_fraction": feature_fraction,
+        "bagging_fraction": 0.70,
+        "bagging_freq": 1,
+        "lambda_l1": 2.0,
+        "lambda_l2": lambda_l2,
+        "max_bin": 63,
+        "extra_trees": extra_trees,
+        "num_threads": num_threads,
+        "verbose": -1,
+        "deterministic": True,
+        "force_col_wise": True,
+    }
+    n_steps = len(refit_starts) - 1
+    t_s = time.time()
+
+    for k in range(n_steps):
+        t0, t1 = refit_starts[k], refit_starts[k + 1]
+        if t1 <= predict_start_idx:
+            continue
+        step_models: dict[str, list[lgb.Booster]] = {}
+
+        for h, tgt in targets.items():
+            st_stride = 5 if h <= 5 else (10 if h <= 20 else 15)
+            packed = gather_causal_training_samples(
+                X_stack,
+                train_mask,
+                tgt,
+                vol20,
+                t0,
+                embargo=h + 2,
+                train_window=train_window,
+                stride=st_stride,
+                half_life=half_life,
+                min_train_end=min_train_end,
+                min_daily_obs=min_daily_obs,
+                min_groups=min_groups,
+            )
+            if packed is None:
+                continue
+            X, y_raw, y_shp, w_row, _ = packed
+            seeds = tuple(101 + k * 7 + h + 402 * s for s in range(n_seeds))
+
+            for obj_nm in objs:
+                if obj_nm == "huber_raw":
+                    ds = lgb.Dataset(X, label=y_raw, weight=w_row, free_raw_data=False)
+                    p_obj = {**base_p, "objective": "huber", "alpha": 0.06}
+                elif obj_nm == "l2_raw":
+                    ds = lgb.Dataset(X, label=y_raw, weight=w_row, free_raw_data=False)
+                    p_obj = {**base_p, "objective": "regression"}
+                elif obj_nm == "l2_shp":
+                    ds = lgb.Dataset(X, label=y_shp, weight=w_row, free_raw_data=False)
+                    p_obj = {**base_p, "objective": "regression"}
+                else:
+                    raise ValueError(f"Unknown GBDT objective: {obj_nm}")
+                bs = [
+                    lgb.train(
+                        {**p_obj, "seed": sd, "feature_fraction_seed": sd, "bagging_seed": sd},
+                        ds,
+                        num_boost_round=n_rounds,
+                    )
+                    for sd in seeds
+                ]
+                step_models[f"{obj_nm}_h{h}"] = bs
+                del ds
+
+        if step_models:
+            for t in range(max(t0, predict_start_idx), t1):
+                idx = np.flatnonzero(pred_mask[t])
+                if len(idx) == 0:
+                    continue
+                Xt = X_stack[t, idx, :]
+                for key, bs in step_models.items():
+                    pred = np.zeros(len(idx), dtype=np.float64)
+                    for b in bs:
+                        pred += b.predict(Xt, num_threads=num_threads)
+                    out[key][t, idx] = (pred / float(len(bs))).astype(np.float32)
+
+        if verbose and ((k + 1) % 9 == 0 or k == n_steps - 1):
+            print(
+                f"    [{tag}] refit {k + 1}/{n_steps} ({dates[t0].strftime('%Y-%m-%d')}) "
+                f"elapsed={time.time() - t_s:.1f}s",
+                flush=True,
+            )
+
+    return out
+
+
+def run_walkforward_asym_binary_gbdt(
+    X_stack: np.ndarray,
+    train_mask: np.ndarray,
+    pred_mask: np.ndarray,
+    targets: dict[int, np.ndarray],
+    vol20: np.ndarray,
+    dates: pd.DatetimeIndex,
+    *,
+    refit_months: int = 2,
+    train_window: int = 480,
+    half_life: float = 240.0,
+    extra_trees: bool = True,
+    max_depth: int = 4,
+    num_leaves: int = 16,
+    min_data_in_leaf: int = 250,
+    feature_fraction: float = 0.40,
+    lambda_l2: float = 150.0,
+    n_rounds: int = 130,
+    n_seeds: int = 2,
+    num_threads: int = 4,
+    predict_start_idx: int = 0,
+    min_train_end: int = 160,
+    min_daily_obs: int = 60,
+    min_groups: int = 12,
+    tag: str = "extratrees_asymmetric_classifier",
+    verbose: bool = True,
+) -> dict[str, np.ndarray]:
+    """Two-head asymmetric binary classifier predicting Top-15% Sharpe winners and Bottom-20% crashers."""
+    n_t, n_s, _ = X_stack.shape
+    out = {f"{hd}_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in targets for hd in ("top15", "bot20")}
+    refit_starts = _compute_refit_boundaries(dates, refit_months)
+
+    base_p = {
+        "boosting_type": "gbdt",
+        "objective": "binary",
+        "learning_rate": 0.04,
+        "num_leaves": num_leaves,
+        "max_depth": max_depth,
+        "min_data_in_leaf": min_data_in_leaf,
+        "feature_fraction": feature_fraction,
+        "bagging_fraction": 0.70,
+        "bagging_freq": 1,
+        "lambda_l1": 2.0,
+        "lambda_l2": lambda_l2,
+        "max_bin": 63,
+        "extra_trees": extra_trees,
+        "num_threads": num_threads,
+        "verbose": -1,
+        "deterministic": True,
+        "force_col_wise": True,
+    }
+    n_steps = len(refit_starts) - 1
+    t_s = time.time()
+
+    for k in range(n_steps):
+        t0, t1 = refit_starts[k], refit_starts[k + 1]
+        if t1 <= predict_start_idx:
+            continue
+        step_models: dict[str, list[lgb.Booster]] = {}
+
+        for h, tgt in targets.items():
+            st_stride = 5 if h <= 5 else 10
+            packed = gather_causal_training_samples(
+                X_stack,
+                train_mask,
+                tgt,
+                vol20,
+                t0,
+                embargo=h + 2,
+                train_window=train_window,
+                stride=st_stride,
+                half_life=half_life,
+                min_train_end=min_train_end,
+                min_daily_obs=min_daily_obs,
+                min_groups=min_groups,
+            )
+            if packed is None:
+                continue
+            X, y_raw, y_shp, w_row, grp = packed
+
+            y_top15 = np.zeros(len(y_raw), dtype=np.float32)
+            y_bot20 = np.zeros(len(y_raw), dtype=np.float32)
+            pos = 0
+            for g in grp:
+                ys = y_shp[pos : pos + g]
+                yr = y_raw[pos : pos + g]
+                q85 = np.quantile(ys, 0.85)
+                q20 = np.quantile(yr, 0.20)
+                y_top15[pos : pos + g] = (ys >= q85).astype(np.float32)
+                y_bot20[pos : pos + g] = (yr <= q20).astype(np.float32)
+                pos += g
+
+            seeds = tuple(307 + k * 7 + h + 402 * s for s in range(n_seeds))
+            for hd, y_bin in (("top15", y_top15), ("bot20", y_bot20)):
+                ds = lgb.Dataset(X, label=y_bin, weight=w_row, free_raw_data=False)
+                bs = [
+                    lgb.train(
+                        {**base_p, "seed": sd, "feature_fraction_seed": sd, "bagging_seed": sd},
+                        ds,
+                        num_boost_round=n_rounds,
+                    )
+                    for sd in seeds
+                ]
+                step_models[f"{hd}_h{h}"] = bs
+                del ds
+
+        if step_models:
+            for t in range(max(t0, predict_start_idx), t1):
+                idx = np.flatnonzero(pred_mask[t])
+                if len(idx) == 0:
+                    continue
+                Xt = X_stack[t, idx, :]
+                for key, bs in step_models.items():
+                    pred = np.zeros(len(idx), dtype=np.float64)
+                    for b in bs:
+                        pred += b.predict(Xt, num_threads=num_threads)
+                    out[key][t, idx] = (pred / float(len(bs))).astype(np.float32)
+
+        if verbose and ((k + 1) % 9 == 0 or k == n_steps - 1):
+            print(
+                f"    [{tag}] refit {k + 1}/{n_steps} ({dates[t0].strftime('%Y-%m-%d')}) "
+                f"elapsed={time.time() - t_s:.1f}s",
+                flush=True,
+            )
+
+    return out
+
+
+def combine_gbdt_horizons(
+    preds: dict[str, np.ndarray],
+    mask: np.ndarray,
+    *,
+    horizons: tuple[int, ...] = (5, 10, 20),
+    horizon_weights: tuple[float, ...] = (0.30, 0.45, 0.25),
+    objs: tuple[str, ...] = ("huber_raw", "l2_raw", "l2_shp"),
+) -> np.ndarray:
+    """Rank-blend multi-objective, multi-horizon GBDT predictions strictly within `mask`."""
+    total: np.ndarray | None = None
+    for h, hw in zip(horizons, horizon_weights):
+        h_part: np.ndarray | None = None
+        for obj in objs:
+            rk = fast_cs_rank(preds[f"{obj}_h{h}"].astype(np.float64), mask=mask, pct=True)
+            h_part = rk if h_part is None else (h_part + rk)
+        assert h_part is not None
+        h_avg = h_part / float(len(objs))
+        total = hw * h_avg if total is None else (total + hw * h_avg)
+    assert total is not None
+    return total
+
+
+def combine_asymmetric_classifier_horizons(
+    preds: dict[str, np.ndarray],
+    mask: np.ndarray,
+    *,
+    w_bot: float = 0.50,
+    horizons: tuple[int, ...] = (5, 10, 20),
+    horizon_weights: tuple[float, ...] = (0.30, 0.45, 0.25),
+) -> np.ndarray:
+    """Combine asymmetric Top-15% winner and Bottom-20% crasher logits across horizons."""
+    total: np.ndarray | None = None
+    for h, hw in zip(horizons, horizon_weights):
+        pt = np.clip(preds[f"top15_h{h}"].astype(np.float64), 1e-4, 1.0 - 1e-4)
+        pb = np.clip(preds[f"bot20_h{h}"].astype(np.float64), 1e-4, 1.0 - 1e-4)
+        h_sc = fast_cs_rank(logit(pt) - w_bot * logit(pb), mask=mask, pct=True)
+        total = hw * h_sc if total is None else (total + hw * h_sc)
+    assert total is not None
+    return total
+
+
+def probit_rank_score(score: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Map cross-sectional percentile ranks through inverse-normal (Probit) to preserve right-tail conviction."""
+    r = fast_cs_rank(score, mask=mask, pct=True)
+    return np.where(np.isfinite(r), ndtri(np.clip(r, 0.002, 0.998)), np.nan)
+
+
+def train_smallcap_ml_ensemble(
+    X_features: np.ndarray,
+    sc40_mask: np.ndarray,
+    targets: dict[int, np.ndarray],
+    vol20: np.ndarray,
+    dates: pd.DatetimeIndex,
+    cfg: SmallCapMLConfig,
+    *,
+    predict_start_idx: int = 0,
+    verbose: bool = True,
+) -> dict[str, np.ndarray]:
+    """Train the 3 orthogonal tree models serially and compute the Probit ensemble score."""
+    if verbose:
+        print("[1/3] Training lgbm_regression (shallow regularized GBDT, beta+industry residual)...", flush=True)
+    p_lgbm = run_walkforward_gbdt(
+        X_features,
+        sc40_mask,
+        sc40_mask,
+        targets,
+        vol20,
+        dates,
+        refit_months=cfg.refit_months,
+        train_window=cfg.train_window,
+        half_life=cfg.half_life,
+        max_depth=3,
+        num_leaves=12,
+        min_data_in_leaf=200,
+        feature_fraction=0.50,
+        lambda_l2=120.0,
+        n_rounds=105,
+        n_seeds=cfg.n_seeds,
+        extra_trees=False,
+        num_threads=cfg.num_threads,
+        predict_start_idx=predict_start_idx,
+        tag="lgbm_regression",
+        verbose=verbose,
+    )
+    sc_lgbm = combine_gbdt_horizons(p_lgbm, sc40_mask, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights)
+    del p_lgbm
+    gc.collect()
+
+    if verbose:
+        print("[2/3] Training extratrees_regression (randomized split ExtraTrees, beta+industry residual)...", flush=True)
+    p_et = run_walkforward_gbdt(
+        X_features,
+        sc40_mask,
+        sc40_mask,
+        targets,
+        vol20,
+        dates,
+        refit_months=cfg.refit_months,
+        train_window=cfg.train_window,
+        half_life=cfg.half_life,
+        max_depth=4,
+        num_leaves=16,
+        min_data_in_leaf=250,
+        feature_fraction=0.40,
+        lambda_l2=150.0,
+        n_rounds=130,
+        n_seeds=cfg.n_seeds,
+        extra_trees=True,
+        num_threads=cfg.num_threads,
+        predict_start_idx=predict_start_idx,
+        tag="extratrees_regression",
+        verbose=verbose,
+    )
+    sc_et = combine_gbdt_horizons(p_et, sc40_mask, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights)
+    del p_et
+    gc.collect()
+
+    if verbose:
+        print(
+            "[3/3] Training extratrees_asymmetric_classifier (Top-15% Sharpe winner vs Bottom-20% crasher)...",
+            flush=True,
+        )
+    p_cls = run_walkforward_asym_binary_gbdt(
+        X_features,
+        sc40_mask,
+        sc40_mask,
+        targets,
+        vol20,
+        dates,
+        refit_months=cfg.refit_months,
+        train_window=cfg.train_window,
+        half_life=cfg.half_life,
+        extra_trees=True,
+        max_depth=4,
+        num_leaves=16,
+        min_data_in_leaf=250,
+        feature_fraction=0.40,
+        lambda_l2=150.0,
+        n_rounds=130,
+        n_seeds=cfg.n_seeds,
+        num_threads=cfg.num_threads,
+        predict_start_idx=predict_start_idx,
+        tag="extratrees_asymmetric_classifier",
+        verbose=verbose,
+    )
+    sc_cls = combine_asymmetric_classifier_horizons(
+        p_cls,
+        sc40_mask,
+        w_bot=cfg.asym_bot_weight,
+        horizons=cfg.horizons,
+        horizon_weights=cfg.horizon_weights,
+    )
+    del p_cls
+    gc.collect()
+
+    w_lgbm, w_et, w_cls = cfg.model_weights
+    sc_ensemble = (
+        w_lgbm * probit_rank_score(sc_lgbm, sc40_mask)
+        + w_et * probit_rank_score(sc_et, sc40_mask)
+        + w_cls * probit_rank_score(sc_cls, sc40_mask)
+    )
+    return {
+        "lgbm_regression": sc_lgbm,
+        "extratrees_regression": sc_et,
+        "extratrees_asymmetric_classifier": sc_cls,
+        "probit_ensemble": sc_ensemble,
+    }

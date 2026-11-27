@@ -9,9 +9,9 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from myquant.metrics import compute_metrics
-from myquant.panel import MarketPanel
-from myquant.signals import ArrayLike2D, to_array
+from myquant.core.metrics import compute_metrics
+from myquant.core.panel import MarketPanel
+from myquant.core.signals import ArrayLike2D, to_array
 
 ExecutionPrice = Literal["close", "next_open"]
 RebalanceFreq = Literal["daily", "weekly", "biweekly", "monthly"]

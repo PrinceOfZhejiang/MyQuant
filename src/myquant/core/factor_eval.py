@@ -9,8 +9,8 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from myquant.panel import MarketPanel
-from myquant.signals import ArrayLike2D, cs_rank, to_array
+from myquant.core.panel import MarketPanel
+from myquant.core.signals import ArrayLike2D, cs_rank, to_array
 
 
 @dataclass(frozen=True)

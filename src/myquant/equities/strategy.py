@@ -1,0 +1,516 @@
+"""End-to-end backtest orchestration for the China A-share small-cap ML equity strategy."""
+
+from __future__ import annotations
+
+import gc
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from myquant.core.engine import SimConfig, simulate_exposures
+from myquant.core.panel import MarketPanel
+from myquant.equities.config import SmallCapMLConfig
+from myquant.equities.features import (
+    build_smallcap_feature_tensor,
+    fast_cs_rank,
+    fast_rowwise_corr,
+    rolling_mean,
+)
+from myquant.equities.macro_shield import (
+    build_macro_shield,
+    compute_bear_regime,
+    overlay_idle_cash_with_etf,
+)
+from myquant.equities.models import (
+    build_beta_ind_residual_target,
+    build_industry_residual_target,
+    build_open_to_open_target,
+    train_smallcap_ml_ensemble,
+)
+from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
+
+
+@dataclass
+class SmallCapMLResult:
+    """Structured output returned by `run_smallcap_ml_backtest`."""
+
+    config: SmallCapMLConfig
+    dates: pd.DatetimeIndex
+    symbols: list[str]
+    daily: pd.DataFrame
+    equity_weights: np.ndarray
+    shield_weights: pd.DataFrame
+    metrics_full: dict[str, float]
+    metrics_is: dict[str, float]
+    metrics_oos: dict[str, float]
+    metrics_equity_only: dict[str, float]
+    yearly_returns: pd.Series
+    annual_turnover: float
+    orders_per_week: float
+    model_ic_summary: pd.DataFrame
+
+
+def load_equity_research_data(
+    cfg: SmallCapMLConfig,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], pd.DatetimeIndex]:
+    """Load the 3 aligned equity research archives from `cfg.equity_data_dir`."""
+    for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required equity research file not found: {p}")
+
+    with np.load(cfg.panel_path, allow_pickle=False) as zp:
+        panel_data = {k: zp[k] for k in zp.files}
+    with np.load(cfg.hetero_path, allow_pickle=True) as zh1:
+        hetero_data = {k: zh1[k] for k in zh1.files}
+    with np.load(cfg.hetero_extra_path, allow_pickle=True) as zh2:
+        hetero_extra_data = {k: zh2[k] for k in zh2.files}
+
+    dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
+    return panel_data, hetero_data, hetero_extra_data, dates
+
+
+def cache_to_market_panel(
+    panel_data: dict[str, np.ndarray],
+    *,
+    idx_slice: np.ndarray | None = None,
+    causal_limits: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> MarketPanel:
+    """Reconstruct a `MarketPanel` from cached numpy arrays with optional causal price limits."""
+    sl = slice(None) if idx_slice is None else idx_slice
+    dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"][sl], unit="ns", utc=True), name="datetime")
+    if causal_limits is not None:
+        lu, ld, luo, ldo = causal_limits
+    else:
+        lu = panel_data["limit_up"]
+        ld = panel_data["limit_down"]
+        luo = panel_data["limit_up_open"]
+        ldo = panel_data["limit_down_open"]
+
+    return MarketPanel(
+        dates=dates,
+        symbols=[str(s) for s in panel_data["symbols"]],
+        open=np.ascontiguousarray(panel_data["open"][sl], dtype=np.float64),
+        high=np.ascontiguousarray(panel_data["high"][sl], dtype=np.float64),
+        low=np.ascontiguousarray(panel_data["low"][sl], dtype=np.float64),
+        close=np.ascontiguousarray(panel_data["close"][sl], dtype=np.float64),
+        volume=np.ascontiguousarray(panel_data["volume"][sl], dtype=np.float64),
+        amount=np.ascontiguousarray(panel_data["amount"][sl], dtype=np.float64),
+        returns=np.ascontiguousarray(panel_data["returns"][sl], dtype=np.float64),
+        volatility=np.ascontiguousarray(panel_data["volatility"][sl], dtype=np.float64),
+        traded=np.ascontiguousarray(panel_data["traded"][sl], dtype=bool),
+        eligible=np.ascontiguousarray(panel_data["eligible"][sl], dtype=bool),
+        limit_up=np.ascontiguousarray(lu[sl], dtype=bool),
+        limit_down=np.ascontiguousarray(ld[sl], dtype=bool),
+        limit_up_open=np.ascontiguousarray(luo[sl], dtype=bool),
+        limit_down_open=np.ascontiguousarray(ldo[sl], dtype=bool),
+        turnover_rate=np.ascontiguousarray(panel_data["turnover_rate"][sl], dtype=np.float64),
+        outstanding_share=np.ascontiguousarray(panel_data["outstanding_share"][sl], dtype=np.float64),
+    )
+
+
+def build_buffered_topk_weights(
+    score: np.ndarray,
+    univ_mask: np.ndarray,
+    sw_l1: np.ndarray,
+    *,
+    top_k: int = 15,
+    sell_buffer_k: int = 100,
+    max_ind_weight: float = 0.30,
+    min_hold_days: int = 5,
+    check_every: int = 1,
+) -> np.ndarray:
+    """Causal daily buffered equal-weight top-K allocator with min-hold and industry cap."""
+    n_t, n_s = score.shape
+    w = np.zeros((n_t, n_s), dtype=np.float64)
+    groups = np.where(sw_l1 == "", "_OTHER", sw_l1)
+    max_per_ind = max(1, int(np.floor(top_k * max_ind_weight + 1e-9)))
+
+    held_age: dict[int, int] = {}
+    curr_w = np.zeros(n_s, dtype=np.float64)
+
+    for t in range(n_t):
+        for i in list(held_age.keys()):
+            held_age[i] += 1
+
+        if t % check_every != 0 and len(held_age) > 0:
+            w[t] = curr_w
+            continue
+
+        sc = score[t]
+        valid = univ_mask[t] & np.isfinite(sc)
+        cands = np.flatnonzero(valid)
+        if len(cands) < max(5, top_k):
+            curr_w = np.zeros(n_s, dtype=np.float64)
+            held_age = {}
+            w[t] = curr_w
+            continue
+
+        order = cands[np.argsort(-sc[cands])]
+        rank_of = {int(idx): r + 1 for r, idx in enumerate(order)}
+
+        selected: list[int] = []
+        ind_cnt: dict[str, int] = {}
+
+        kept = [
+            i for i, age in held_age.items() if i in rank_of and (rank_of[i] <= sell_buffer_k or age < min_hold_days)
+        ]
+        kept.sort(key=lambda i: rank_of[i])
+        for i in kept:
+            g = str(groups[i])
+            if ind_cnt.get(g, 0) < max_per_ind and len(selected) < top_k:
+                selected.append(i)
+                ind_cnt[g] = ind_cnt.get(g, 0) + 1
+
+        sel_set = set(selected)
+        for idx in order:
+            if len(selected) >= top_k:
+                break
+            i = int(idx)
+            if i in sel_set:
+                continue
+            g = str(groups[i])
+            if ind_cnt.get(g, 0) >= max_per_ind:
+                continue
+            selected.append(i)
+            sel_set.add(i)
+            ind_cnt[g] = ind_cnt.get(g, 0) + 1
+
+        held_age = {i: held_age.get(i, 0) for i in selected}
+        curr_w = np.zeros(n_s, dtype=np.float64)
+        curr_w[selected] = 1.0 / float(len(selected))
+        w[t] = curr_w
+    return w
+
+
+def apply_regime_state_machine(
+    equity_weights: np.ndarray,
+    bear_mask: np.ndarray,
+    *,
+    april_mask: np.ndarray | None = None,
+    april_scale: float = 0.0,
+) -> np.ndarray:
+    """Scale equity exposure to 0 during bear regime and by `april_scale` during April."""
+    scale = np.ones(equity_weights.shape[0], dtype=np.float64)
+    if april_mask is not None:
+        scale = np.where(april_mask, april_scale, scale)
+    scale = np.where(bear_mask, 0.0, scale)
+    return equity_weights * scale[:, None]
+
+
+def count_weekly_orders(weights: np.ndarray, active_mask: np.ndarray) -> float:
+    """Approximate average weekly buy/sell order count (per 5 trading days)."""
+    w = np.where(np.isfinite(weights), weights, 0.0)
+    prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
+    changed = (np.abs(w - prev) > 0.015) & (active_mask[:, None] | (prev > 0.015))
+    return float(np.mean(np.sum(changed, axis=1)) * 5.0)
+
+
+def compute_perf_summary(rets: pd.Series, ann_days: int = 242) -> dict[str, float]:
+    """Compute concise annualized performance metrics from a daily return Series."""
+    r = rets.dropna().to_numpy(dtype=np.float64)
+    if len(r) < 5:
+        return {}
+    nav = np.cumprod(1.0 + r)
+    tot = float(nav[-1] - 1.0)
+    yrs = len(r) / float(ann_days)
+    cagr = float(nav[-1] ** (1.0 / yrs) - 1.0) if nav[-1] > 0.0 else -1.0
+    vol = float(np.std(r, ddof=1) * np.sqrt(ann_days)) if len(r) > 1 else 0.0
+    sharpe = float((np.mean(r) * ann_days) / vol) if vol > 1e-12 else 0.0
+    down = r[r < 0.0]
+    dvol = float(np.sqrt(np.mean(down * down)) * np.sqrt(ann_days)) if len(down) > 0 else 1e-12
+    sortino = float((np.mean(r) * ann_days) / dvol) if dvol > 1e-12 else 0.0
+    peak = np.maximum.accumulate(np.concatenate([[1.0], nav]))[1:]
+    mdd = float(np.min(nav / peak - 1.0))
+    calmar = float(cagr / abs(mdd)) if abs(mdd) > 1e-12 else 0.0
+    return {
+        "Total%": round(tot * 100.0, 2),
+        "CAGR%": round(cagr * 100.0, 2),
+        "Vol%": round(vol * 100.0, 2),
+        "Sharpe": round(sharpe, 2),
+        "Sortino": round(sortino, 2),
+        "MDD%": round(mdd * 100.0, 2),
+        "Calmar": round(calmar, 2),
+    }
+
+
+def compute_yearly_returns(rets: pd.Series) -> pd.Series:
+    """Compute calendar-year compounded percentage returns."""
+    vals = {
+        int(yr): round(float((np.prod(1.0 + grp.to_numpy()) - 1.0) * 100.0), 2)
+        for yr, grp in rets.groupby(rets.index.year)
+    }
+    return pd.Series(vals, name="Return%")
+
+
+def _summarize_model_ics(
+    scores: dict[str, np.ndarray],
+    sc40_mask: np.ndarray,
+    tgt_o10: np.ndarray,
+    ind_o10: np.ndarray,
+    eval_mask: np.ndarray,
+    is_slice: np.ndarray,
+    oos_slice: np.ndarray,
+) -> pd.DataFrame:
+    r_o10 = fast_cs_rank(tgt_o10, mask=sc40_mask, pct=True)[eval_mask]
+    r_i10 = fast_cs_rank(ind_o10, mask=sc40_mask, pct=True)[eval_mask]
+
+    def _mean_ir(v: np.ndarray, sl: np.ndarray) -> tuple[float, float]:
+        x = v[sl]
+        x = x[np.isfinite(x)]
+        if len(x) < 5:
+            return float("nan"), float("nan")
+        sd = float(np.std(x, ddof=1)) if len(x) > 1 else 0.0
+        return float(np.mean(x) * 100.0), float(np.mean(x) / max(sd, 1e-8))
+
+    rows: list[dict[str, float | str]] = []
+    for nm, sc in scores.items():
+        fr = fast_cs_rank(sc, mask=sc40_mask, pct=True)[eval_mask]
+        v10 = fast_rowwise_corr(fr, r_o10)
+        vi10 = fast_rowwise_corr(fr, r_i10)
+        is_ic, is_ir = _mean_ir(v10, is_slice)
+        oos_ic, oos_ir = _mean_ir(v10, oos_slice)
+        oos_i_ic, oos_i_ir = _mean_ir(vi10, oos_slice)
+        full_ic, full_ir = _mean_ir(v10, np.ones(len(v10), dtype=bool))
+        rows.append(
+            {
+                "Model": nm,
+                "Full_O10_IC%": round(full_ic, 2),
+                "Full_O10_IR": round(full_ir, 2),
+                "IS_O10_IC%": round(is_ic, 2),
+                "IS_O10_IR": round(is_ir, 2),
+                "OOS_O10_IC%": round(oos_ic, 2),
+                "OOS_O10_IR": round(oos_ir, 2),
+                "OOS_Ind10_IC%": round(oos_i_ic, 2),
+                "OOS_Ind10_IR": round(oos_i_ir, 2),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def run_smallcap_ml_backtest(
+    cfg: SmallCapMLConfig | None = None,
+    *,
+    save_dir: Path | str | None = None,
+    verbose: bool = True,
+) -> SmallCapMLResult:
+    """Execute the causal China A-share small-cap ML equity backtest with macro ETF shield."""
+    cfg = cfg or SmallCapMLConfig()
+    t0 = time.time()
+
+    if verbose:
+        print(
+            f"Starting small-cap ML backtest (shield={cfg.shield_pool}, exec={cfg.shield_exec}, "
+            f"eval={cfg.eval_start}..{cfg.eval_end or 'latest'}, n_seeds={cfg.n_seeds})...",
+            flush=True,
+        )
+
+    panel_data, hetero_data, hetero_extra_data, all_dates = load_equity_research_data(cfg)
+    symbols = [str(s) for s in panel_data["symbols"]]
+    sw_l1 = panel_data["sw_l1"]
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
+
+    start_ts = pd.Timestamp(cfg.eval_start, tz="UTC")
+    eval_mask = np.asarray(all_dates >= start_ts, dtype=bool)
+    if cfg.eval_end is not None:
+        end_ts = pd.Timestamp(cfg.eval_end, tz="UTC")
+        eval_mask = eval_mask & np.asarray(all_dates <= end_ts, dtype=bool)
+    if not np.any(eval_mask):
+        raise ValueError(f"No trading dates match eval window [{cfg.eval_start}, {cfg.eval_end}]")
+
+    eval_dates = all_dates[eval_mask]
+    first_eval_idx = int(np.flatnonzero(eval_mask)[0])
+    # Preserve full warmup when starting at 2018-01-01; skip obsolete earlier refits on later slices
+    predict_start_idx = 0 if cfg.eval_start <= "2018-01-01" else max(0, first_eval_idx - 35)
+
+    # 1. Strictly causal universe (zero static ST lookahead)
+    univ: CausalUniverseMasks = build_causal_liquid_universe(
+        panel_data, hetero_data, hetero_extra_data, all_dates, cfg
+    )
+    if verbose:
+        print(
+            f"  Causal tradable small-cap universe avg size: "
+            f"{univ.tradable_universe[eval_mask].sum(axis=1).mean():.0f} stocks/day "
+            f"({time.time() - t0:.1f}s)",
+            flush=True,
+        )
+
+    # 2. Staged low-RAM 64-feature float32 tensor
+    X_features = build_smallcap_feature_tensor(
+        panel_data,
+        hetero_data,
+        hetero_extra_data,
+        univ.base_liquid,
+        univ.smallcap_pool,
+        univ.pv_mv,
+    )
+    del hetero_data, hetero_extra_data
+    gc.collect()
+    if verbose:
+        print(
+            f"  Feature tensor ready: shape={X_features.shape}, size={X_features.nbytes / 1e9:.2f} GB "
+            f"({time.time() - t0:.1f}s)",
+            flush=True,
+        )
+
+    # 3. Strictly causal open-to-open beta + industry double-neutralized targets
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    ret = panel_data["returns"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+
+    raw_tgts = {
+        h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in cfg.horizons
+    }
+    bind_tgts = {
+        h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, univ.smallcap_pool, ind_codes, n_ind)
+        for h in cfg.horizons
+    }
+    tgt_o10 = raw_tgts[10] if 10 in raw_tgts else build_open_to_open_target(open_p, traded, univ.limit_up_open, 10)
+    ind_o10 = build_industry_residual_target(tgt_o10, univ.smallcap_pool, ind_codes, n_ind)
+
+    # 4. Walk-forward 3-model ensemble
+    scores = train_smallcap_ml_ensemble(
+        X_features,
+        univ.smallcap_pool,
+        bind_tgts,
+        univ.vol_20,
+        all_dates,
+        cfg,
+        predict_start_idx=predict_start_idx,
+        verbose=verbose,
+    )
+    del X_features, bind_tgts
+    gc.collect()
+
+    is_cutoff = pd.Timestamp(cfg.is_end, tz="UTC")
+    is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
+    oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
+    model_ic_df = _summarize_model_ics(scores, univ.smallcap_pool, tgt_o10, ind_o10, eval_mask, is_slice, oos_slice)
+
+    # 5. Daily buffered top-K portfolio + bear regime + April shield
+    sc_ensemble = scores["probit_ensemble"]
+    sc_smooth = rolling_mean(sc_ensemble, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sc_ensemble
+    w_topk = build_buffered_topk_weights(
+        sc_smooth,
+        univ.tradable_universe,
+        sw_l1,
+        top_k=cfg.top_k,
+        sell_buffer_k=cfg.sell_buffer_k,
+        max_ind_weight=cfg.max_ind_weight,
+        min_hold_days=cfg.min_hold_days,
+        check_every=cfg.check_every,
+    )
+
+    in_bear = compute_bear_regime(
+        close_p,
+        ret,
+        traded,
+        univ.base_liquid,
+        univ.mv_rank,
+        univ.limit_down,
+        min_dwell=cfg.bear_min_dwell,
+    )
+    is_april = np.asarray(all_dates.month == 4, dtype=bool)
+    active_eq = (~in_bear) & (~is_april)
+    w_final = apply_regime_state_machine(w_topk, in_bear, april_mask=is_april, april_scale=cfg.april_scale)
+
+    # 6. Realistic A-share equity simulation (next_open, 100-share lots, ADV cap, causal limits)
+    bench_1000 = panel_data["bench_000852_SH"][eval_mask] if "bench_000852_SH" in panel_data else None
+    bench_2000 = panel_data["bench_932000_CSI"][eval_mask] if "bench_932000_CSI" in panel_data else None
+    panel_eval = cache_to_market_panel(
+        panel_data,
+        idx_slice=eval_mask,
+        causal_limits=(univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open),
+    )
+    del panel_data
+    gc.collect()
+
+    sim_cfg = SimConfig(
+        initial_capital=cfg.initial_capital,
+        target_vol=0.25,
+        use_instrument_vol_target=False,
+        use_strategy_vol_target=False,
+        max_leverage=1.0,
+        allow_short=False,
+        execution_price="next_open",
+        rebalance_freq="daily",
+        rebalance_buffer=cfg.rebalance_buffer,
+        lock_suspended=True,
+        enforce_price_limits=True,
+        lot_size=cfg.lot_size,
+        max_adv_pct=cfg.max_adv_pct,
+        commission_bps=cfg.commission_bps,
+        slippage_bps=cfg.slippage_bps,
+        stamp_duty_bps=cfg.stamp_duty_bps,
+        trading_days_per_year=cfg.trading_days_per_year,
+    )
+    eq_res = simulate_exposures(panel_eval, w_final[eval_mask], sim_cfg, name="smallcap_ml_buffered_topk")
+    eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
+    eq_lev = eq_res.portfolio["leverage"].to_numpy(dtype=np.float64)
+    ann_to = float(eq_res.portfolio["turnover"].mean() * float(cfg.trading_days_per_year))
+    orders_wk = count_weekly_orders(w_final[eval_mask], active_eq[eval_mask])
+
+    # 7. Pure-domestic macro ETF shield overlay on idle cash
+    sh_ret_all, sh_weights_all, _ = build_macro_shield(all_dates, cfg)
+    sh_ret_eval = sh_ret_all[eval_mask]
+    tot_ret = overlay_idle_cash_with_etf(eq_ret, eq_lev, sh_ret_eval, cfg.effective_shield_cost_bps)
+
+    daily = pd.DataFrame(
+        {
+            "equity_return": eq_ret,
+            "equity_leverage": eq_lev,
+            "shield_return": sh_ret_eval,
+            "total_return": tot_ret,
+            "equity_nav": np.cumprod(1.0 + eq_ret),
+            "total_nav": np.cumprod(1.0 + tot_ret),
+            "in_bear": in_bear[eval_mask],
+            "is_april": is_april[eval_mask],
+            "active_equity": active_eq[eval_mask],
+        },
+        index=eval_dates,
+    )
+    if bench_1000 is not None and len(bench_1000) > 0 and np.isfinite(bench_1000[0]) and bench_1000[0] > 0:
+        daily["bench_csi1000_nav"] = bench_1000 / bench_1000[0]
+    if bench_2000 is not None and len(bench_2000) > 0 and np.isfinite(bench_2000[0]) and bench_2000[0] > 0:
+        daily["bench_csi2000_nav"] = bench_2000 / bench_2000[0]
+
+    tot_ser = daily["total_return"]
+    metrics_full = compute_perf_summary(tot_ser, cfg.trading_days_per_year)
+    metrics_is = compute_perf_summary(tot_ser.iloc[is_slice], cfg.trading_days_per_year) if np.any(is_slice) else {}
+    metrics_oos = compute_perf_summary(tot_ser.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+    metrics_eq = compute_perf_summary(daily["equity_return"], cfg.trading_days_per_year)
+    yr_ret = compute_yearly_returns(tot_ser)
+
+    sh_weights_eval = sh_weights_all.loc[eval_dates].copy()
+
+    if save_dir is not None:
+        out_dir = Path(save_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        daily.to_csv(out_dir / "smallcap_ml_daily_nav.csv")
+        yr_ret.to_frame().to_csv(out_dir / "smallcap_ml_yearly_returns.csv")
+        sh_weights_eval.to_csv(out_dir / "smallcap_ml_shield_weights.csv")
+        model_ic_df.to_csv(out_dir / "smallcap_ml_model_ic.csv", index=False)
+
+    if verbose:
+        print(f"Small-cap ML backtest completed in {time.time() - t0:.1f}s.", flush=True)
+
+    return SmallCapMLResult(
+        config=cfg,
+        dates=eval_dates,
+        symbols=symbols,
+        daily=daily,
+        equity_weights=w_final[eval_mask],
+        shield_weights=sh_weights_eval,
+        metrics_full=metrics_full,
+        metrics_is=metrics_is,
+        metrics_oos=metrics_oos,
+        metrics_equity_only=metrics_eq,
+        yearly_returns=yr_ret,
+        annual_turnover=ann_to,
+        orders_per_week=orders_wk,
+        model_ic_summary=model_ic_df,
+    )

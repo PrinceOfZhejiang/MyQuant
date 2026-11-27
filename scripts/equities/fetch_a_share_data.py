@@ -6,8 +6,8 @@ import argparse
 import time
 from datetime import datetime, timedelta, timezone
 
-from myquant.data_loader import SOURCE_FETCHERS, get_ticker_dfs
-from myquant.universe import (
+from myquant.core.data_loader import SOURCE_FETCHERS, get_ticker_dfs
+from myquant.equities.universe import (
     build_a_share_catalog,
     get_all_a_tickers,
     get_csi1000_tickers,

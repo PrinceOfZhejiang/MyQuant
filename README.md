@@ -1,0 +1,52 @@
+# MyQuant 多资产量化研究与回测框架
+
+面向 **中国 A 股** 与 **国内外期货 (国内商品/股指/国债期货 + 美股纳指/标普期货)** 的模块化量化研究与向量化回测框架，按资产类别彻底解耦。
+
+## 目录结构
+
+```text
+D:\MyQuant
+├── src/myquant/
+│   ├── core/          # 跨资产共享核心：向量化回测引擎、MarketPanel、绩效指标、因子评估、通用数据加载
+│   ├── equities/      # 中国 A 股策略包：因果股票池、64 维特征、多模型滚动训练、日频缓冲持仓与宏观 ETF 护盾
+│   └── futures/       # 期货研究预留包：国内期货 (CFFEX/SHFE/DCE/INE) 与 CME (ES/MES/NQ/MNQ) 合约规格与接口
+├── scripts/
+│   ├── equities/      # A 股数据抓取与小盘机器学习策略命令行回测入口
+│   └── futures/       # 期货研究与回测脚本目录 (预留)
+├── tests/             # 自动化单元测试 (共享引擎 + A 股因果防泄露与策略组件 + 期货合约规格)
+├── data/
+│   ├── raw/           # 原始行情/估值/指数/宏观 ETF/期货数据 (本地忽略，不入 Git)
+│   └── processed/     # 清洗对齐后的股票 (`equities/`) 与期货 (`futures/`) 研究面板
+└── outputs/           # 回测导出的净值、年度收益与持仓权重 (按 `equities/`、`futures/` 分开存放)
+```
+
+## 当前主力 A 股策略：因果小盘机器学习多模型策略
+
+- **100% 因果洁净池 (零未来函数)**：彻底移除静态 `is_st` 快照，改用过去 60 日主板 ±5% 涨跌幅监测 + 财务公告次日生效 (+1 交易日) 的 PIT 财务风险剔除 + 业绩预告地雷剔除；流动性下限为 20 日均成交额 >= 2000 万、收盘价 >= 2.5 元、剔除北交所与上市未满 1 年次新，取流通市值后 40%。
+- **64 维因果特征 + 双中性化残差目标**：涵盖 33 维基础量价与趋势特征、19 维 PIT 财报/业绩预告/股东筹码特征、8 维量价微观结构特征与 4 维财报/筹码加速特征；预测目标为剔除 60 日滚动市场 Beta 与申万一级行业均值的次日开盘到开盘 (open-to-open) 超额收益。
+- **三模型滚动集成 (每 2 个月重训，严格隔离期)**：
+  1. `lgbm_regression` (浅层正则化梯度提升树回归)
+  2. `extratrees_regression` (随机分裂阈值 ExtraTrees 回归)
+  3. `extratrees_asymmetric_classifier` (非对称双头二分类：Top-15% 夏普赢家 vs Bottom-20% 暴雷股)
+  - 采用 Probit 正态分位融合 (权重 35% / 35% / 30%)，保留顶部高置信度选股区分度。
+- **日频缓冲持仓 (`build_buffered_topk_weights`)**：等权持有 15 只股票，单行业权重上限 30%，最短持有 5 个交易日，跌出前 100 名才触发换出。
+- **风控与空窗期纯国内宏观 ETF 护盾**：大盘/小盘双均线 + 小盘急跌熔断状态机与 4 月财报季强制空仓，空仓现金自动切入纯国内宏观 ETF 护盾，支持以下池子配置：
+  - `domestic_core` (默认，5 只核心资产)：十年国债 `511260`、三十年国债 `511090`、黄金 `518880`、豆粕 `159985`、有色 `159980` + 货币基金 `511880` 兜底。
+  - `domestic_plus_energy` (6 只资产)：在 `domestic_core` 基础上增加能源化工 `159981`。
+  - `bond_gold_trend` (2 只基础对比)：十年国债 `511260` + 黄金 `518880` 趋势切换。
+
+## 常用命令 (严格使用 `uv`)
+
+```powershell
+# 运行全部单元测试
+uv run python -m unittest discover -s tests -v
+
+# 运行 A 股小盘机器学习策略完整历史回测 (2018-2026，默认 domestic_core 护盾 + market_open 真实开盘价 5 bps)
+uv run python scripts/equities/run_smallcap_ml_backtest.py
+
+# 切换为包含能源化工 ETF 的护盾池，或自定义初始资金
+uv run python scripts/equities/run_smallcap_ml_backtest.py --shield domestic_plus_energy --exec market_open --capital 1000000
+
+# 快速验证指定近期区间 (自动跳过早期无关滚动窗口)
+uv run python scripts/equities/run_smallcap_ml_backtest.py --start 2025-01-01 --n-seeds 1 --no-save
+```

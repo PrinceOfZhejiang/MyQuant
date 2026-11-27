@@ -9,7 +9,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from myquant.utils import ensure_utc
+from myquant.core.utils import ensure_utc
 
 CHINEXT_REGIME_DATE = pd.Timestamp("2020-08-24", tz="UTC")
 

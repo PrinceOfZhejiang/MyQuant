@@ -16,7 +16,7 @@ import pandas as pd
 P = ParamSpec("P")
 R = TypeVar("R")
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "raw" / "ohlcv"
 METADATA_FILENAME = "_metadata.json"
 

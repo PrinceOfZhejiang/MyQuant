@@ -5,15 +5,20 @@ from __future__ import annotations
 import io
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import akshare as ak
+import numpy as np
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from myquant.utils import PROJECT_ROOT, save_parquet
+from myquant.core.signals import ts_shift
+from myquant.core.utils import PROJECT_ROOT, save_parquet
+from myquant.equities.config import SmallCapMLConfig
+from myquant.equities.features import fast_cs_rank, rolling_mean, rolling_std, rolling_sum
 
 SP500_WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 DEFAULT_UNIVERSE_DIR = PROJECT_ROOT / "data" / "raw" / "universes"
@@ -317,3 +322,148 @@ def load_a_share_catalog(output_dir: Path | str = DEFAULT_UNIVERSE_DIR) -> pd.Da
             f"Catalog not found at {parquet_path}; run build_a_share_catalog() first"
         )
     return pd.read_parquet(parquet_path, engine="pyarrow")
+
+
+@dataclass(frozen=True)
+class CausalUniverseMasks:
+    """Strictly causal daily masks and core liquidity arrays (zero static ST lookahead)."""
+
+    base_liquid: np.ndarray
+    smallcap_pool: np.ndarray
+    tradable_universe: np.ndarray
+    st_causal: np.ndarray
+    distress_causal: np.ndarray
+    yjyg_landmine: np.ndarray
+    limit_up: np.ndarray
+    limit_down: np.ndarray
+    limit_up_open: np.ndarray
+    limit_down_open: np.ndarray
+    mv_rank: np.ndarray
+    pv_mv: np.ndarray
+    amt_20: np.ndarray
+    vol_20: np.ndarray
+
+
+def build_causal_st_band_mask(
+    ret: np.ndarray,
+    traded: np.ndarray,
+    board: np.ndarray,
+    window: int = 60,
+) -> np.ndarray:
+    """Detect active +/-5% ST price-limit regimes strictly causally on Main Board stocks.
+
+    A Main Board stock is flagged on day t if over the trailing `window` trading days it hit
+    the ~5% band (4.70% <= |ret| <= 5.35%) at least twice and never exceeded 5.55% |ret|.
+    """
+    is_main = (board == "main")[None, :]
+    abs_r = np.where(traded & np.isfinite(ret), np.abs(ret), np.nan)
+    hit_5 = ((abs_r >= 0.0470) & (abs_r <= 0.0535)).astype(np.float64)
+    gt_55 = (abs_r > 0.0555).astype(np.float64)
+    tr_f = traded.astype(np.float64)
+
+    cnt_hit5 = rolling_sum(hit_5, window, min_p=10)
+    cnt_gt55 = rolling_sum(gt_55, window, min_p=10)
+    cnt_tr = rolling_sum(tr_f, window, min_p=10)
+
+    return is_main & (cnt_tr >= 20.0) & (cnt_hit5 >= 2.0) & (cnt_gt55 < 0.5)
+
+
+def build_causal_limit_masks(
+    open_p: np.ndarray,
+    close_p: np.ndarray,
+    board: np.ndarray,
+    st_causal: np.ndarray,
+    dates: pd.DatetimeIndex,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute strictly causal (limit_up, limit_down, limit_up_open, limit_down_open) masks."""
+    prev_c = ts_shift(close_p, 1)
+    n_t, n_s = close_p.shape
+    is_star = (board == "star")[None, :]
+    is_chinext = (board == "chinext")[None, :]
+    chi20_cutoff = pd.Timestamp("2020-08-24", tz=dates.tz)
+    after_chi20 = np.asarray(dates >= chi20_cutoff, dtype=bool)[:, None]
+
+    lim = np.full((n_t, n_s), 0.10, dtype=np.float64)
+    lim = np.where(is_star | (is_chinext & after_chi20), 0.20, lim)
+    lim = np.where(st_causal, 0.05, lim)
+
+    valid_prev = np.isfinite(prev_c) & (prev_c > 0.0)
+    prev_safe = np.where(valid_prev, prev_c, 1.0)
+    ret_c = np.where(valid_prev & (close_p > 0.0), close_p / prev_safe - 1.0, np.nan)
+    ret_o = np.where(valid_prev & (open_p > 0.0), open_p / prev_safe - 1.0, np.nan)
+
+    tol = lim - 0.004
+    lu_c = np.isfinite(ret_c) & (ret_c >= tol)
+    ld_c = np.isfinite(ret_c) & (ret_c <= -tol)
+    luo_c = np.isfinite(ret_o) & (ret_o >= tol)
+    ldo_c = np.isfinite(ret_o) & (ret_o <= -tol)
+    return lu_c, ld_c, luo_c, ldo_c
+
+
+def build_causal_liquid_universe(
+    panel_data: dict[str, np.ndarray],
+    hetero_data: dict[str, np.ndarray],
+    hetero_extra_data: dict[str, np.ndarray],
+    dates: pd.DatetimeIndex,
+    cfg: SmallCapMLConfig,
+) -> CausalUniverseMasks:
+    """Build 100% causal clean liquid small-cap masks without using any static ST flags."""
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    ret = panel_data["returns"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+    elig = panel_data["eligible"].astype(bool)
+    board = panel_data["board"]
+    ipo = panel_data["days_since_ipo"].astype(np.float64)
+    circ_mv = panel_data["val_circ_mv"].astype(np.float64)
+    out_sh = panel_data["outstanding_share"].astype(np.float64)
+
+    pv_mv = np.where(
+        np.isfinite(circ_mv) & (circ_mv > 0.0),
+        circ_mv,
+        np.where((close_p > 0.0) & (out_sh > 0.0), close_p * out_sh, np.nan),
+    )
+    amt_20 = rolling_mean(np.where(traded, panel_data["amount"].astype(np.float64), np.nan), 20, min_p=10)
+    vol_20 = rolling_std(np.where(traded, ret, np.nan), 20, min_p=10)
+
+    st_causal = build_causal_st_band_mask(ret, traded, board, window=cfg.st_band_window)
+    distress_causal = hetero_extra_data["pit_distress_flag"].astype(np.float32) > 0.5
+    yjyg_lm = hetero_data["yjyg_neg_landmine"].astype(np.float32) > 0.5
+    lu_c, ld_c, luo_c, ldo_c = build_causal_limit_masks(open_p, close_p, board, st_causal, dates)
+
+    base_liquid = (
+        elig
+        & traded
+        & (~st_causal)
+        & (~distress_causal)
+        & (ipo >= float(cfg.min_ipo_days))
+        & (board != "bse")[None, :]
+        & np.isfinite(pv_mv)
+        & (pv_mv > 0.0)
+        & (amt_20 >= cfg.min_amt_20d)
+        & (close_p >= cfg.min_close)
+    )
+    mv_rank = fast_cs_rank(pv_mv, mask=base_liquid, pct=True)
+    smallcap_pool = base_liquid & (mv_rank <= cfg.smallcap_mv_pct)
+
+    lu_sum_5 = rolling_sum((base_liquid & lu_c).astype(np.float64), 5, min_p=1)
+    tradable_universe = smallcap_pool & (lu_sum_5 < float(cfg.max_recent_limit_ups_5d)) & (~lu_c)
+    if cfg.exclude_yjyg_landmine:
+        tradable_universe = tradable_universe & (~yjyg_lm)
+
+    return CausalUniverseMasks(
+        base_liquid=base_liquid,
+        smallcap_pool=smallcap_pool,
+        tradable_universe=tradable_universe,
+        st_causal=st_causal,
+        distress_causal=distress_causal,
+        yjyg_landmine=yjyg_lm,
+        limit_up=lu_c,
+        limit_down=ld_c,
+        limit_up_open=luo_c,
+        limit_down_open=ldo_c,
+        mv_rank=mv_rank,
+        pv_mv=pv_mv,
+        amt_20=amt_20,
+        vol_20=vol_20,
+    )
