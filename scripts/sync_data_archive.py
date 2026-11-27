@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -84,6 +85,19 @@ def unpack_data_archive(archive_path: Path, data_root: Path) -> int:
     return extracted
 
 
+class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header on cross-host redirects (e.g., GitHub API -> signed blob URL)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = urllib.parse.urlparse(req.full_url).netloc.lower()
+            new_host = urllib.parse.urlparse(newurl).netloc.lower()
+            if old_host != new_host:
+                new_req.remove_header("Authorization")
+        return new_req
+
+
 def download_github_release_assets(
     repo: str,
     tag: str,
@@ -93,6 +107,7 @@ def download_github_release_assets(
     asset_names: list[str] | None = None,
 ) -> list[Path]:
     """Download release assets from a public or private GitHub repository."""
+    opener = urllib.request.build_opener(_StripAuthOnCrossHostRedirect())
     api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -102,7 +117,7 @@ def download_github_release_assets(
         headers["Authorization"] = f"Bearer {token}"
 
     req = urllib.request.Request(api_url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with opener.open(req, timeout=30) as resp:
         release = json.loads(resp.read().decode("utf-8"))
 
     assets = release.get("assets", [])
@@ -126,7 +141,7 @@ def download_github_release_assets(
         tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
         print(f"Downloading {name} ({asset['size'] / 1e6:.1f} MB)...", flush=True)
         dl_req = urllib.request.Request(asset_url, headers=dl_headers)
-        with urllib.request.urlopen(dl_req, timeout=300) as resp, tmp_path.open("wb") as dst:
+        with opener.open(dl_req, timeout=300) as resp, tmp_path.open("wb") as dst:
             while chunk := resp.read(2 * 1024 * 1024):
                 dst.write(chunk)
         os.replace(tmp_path, out_path)

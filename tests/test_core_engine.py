@@ -134,6 +134,27 @@ class TestDataArchiveSync(unittest.TestCase):
             self.assertEqual(n_ext, 1)
             self.assertEqual((dst_data / "raw" / "ohlcv" / "sample.txt").read_text(encoding="utf-8"), "hello_quant")
 
+    def test_cross_host_redirect_strips_authorization(self) -> None:
+        import urllib.request
+
+        scripts_dir = str(PROJECT_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from sync_data_archive import _StripAuthOnCrossHostRedirect
+
+        handler = _StripAuthOnCrossHostRedirect()
+        req = urllib.request.Request(
+            "https://api.github.com/repos/owner/repo/releases/assets/1",
+            headers={"Authorization": "Bearer secret", "Accept": "application/octet-stream"},
+        )
+        redirected = handler.redirect_request(
+            req, None, 302, "Found", {}, "https://objects.githubusercontent.com/signed-blob"
+        )
+        self.assertIsNotNone(redirected)
+        assert redirected is not None
+        self.assertFalse(redirected.has_header("Authorization"))
+        self.assertTrue(redirected.has_header("Accept"))
+
 
 if __name__ == "__main__":
     unittest.main()
