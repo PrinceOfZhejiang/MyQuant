@@ -316,7 +316,9 @@ def _discover_missing_trading_dates(
         except Exception as exc:
             print(f"[WARN] Benchmark fetch failed for {sym}: {exc}", flush=True)
 
-    cal_df = bench_dfs.get("000001.SH") or bench_dfs.get("000300.SH")
+    cal_df = bench_dfs.get("000001.SH")
+    if cal_df is None or cal_df.empty:
+        cal_df = bench_dfs.get("000300.SH")
     if cal_df is None or cal_df.empty:
         # Fallback to liquid blue-chip Sina daily bar calendar
         cal_df = normalize_ohlcv(fetch_akshare_history("600519.SH", start_dt, end_dt))
@@ -1272,7 +1274,8 @@ def update_all_data(
             if j is None:
                 continue
             for d, row in df.iterrows():
-                dn = pd.Timestamp(d).tz_convert("UTC").normalize()
+                ts = pd.Timestamp(d)
+                dn = (ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")).normalize()
                 pos = date_to_pos.get(dn)
                 if pos is None:
                     continue
