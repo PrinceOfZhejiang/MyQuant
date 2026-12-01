@@ -185,11 +185,16 @@ def rolling_corr(a: np.ndarray, b: np.ndarray, window: int, min_p: int = 12) -> 
     cnt = df_a.rolling(window, min_periods=min_p).count().to_numpy()
     ma = df_a.rolling(window, min_periods=min_p).mean().to_numpy()
     mb = df_b.rolling(window, min_periods=min_p).mean().to_numpy()
+    del df_a, df_b
     mab = pd.DataFrame(aa * bb).rolling(window, min_periods=min_p).mean().to_numpy()
     va = pd.DataFrame(aa * aa).rolling(window, min_periods=min_p).mean().to_numpy() - ma * ma
+    del aa
     vb = pd.DataFrame(bb * bb).rolling(window, min_periods=min_p).mean().to_numpy() - mb * mb
+    del bb
     cov = mab - ma * mb
+    del mab, ma, mb
     den = np.sqrt(np.maximum(va, 0.0) * np.maximum(vb, 0.0))
+    del va, vb
     ok = (cnt >= min_p) & (den > 1e-12)
     return np.where(ok, cov / np.where(ok, den, 1.0), np.nan)
 
@@ -197,11 +202,15 @@ def rolling_corr(a: np.ndarray, b: np.ndarray, window: int, min_p: int = 12) -> 
 def rolling_skew_fast(arr: np.ndarray, window: int, min_p: int | None = None) -> np.ndarray:
     mp = max(window // 2, 5) if min_p is None else min_p
     m1 = pd.DataFrame(arr).rolling(window, min_periods=mp).mean().to_numpy(dtype=np.float64)
-    m2 = pd.DataFrame(arr * arr).rolling(window, min_periods=mp).mean().to_numpy(dtype=np.float64)
-    m3 = pd.DataFrame(arr * arr * arr).rolling(window, min_periods=mp).mean().to_numpy(dtype=np.float64)
+    a2 = arr * arr
+    m2 = pd.DataFrame(a2).rolling(window, min_periods=mp).mean().to_numpy(dtype=np.float64)
+    m3 = pd.DataFrame(a2 * arr).rolling(window, min_periods=mp).mean().to_numpy(dtype=np.float64)
+    del a2
     var = np.maximum(m2 - m1 * m1, 0.0)
     mu3 = m3 - 3.0 * m1 * m2 + 2.0 * (m1**3)
+    del m1, m2, m3
     den = var**1.5
+    del var
     return np.where(np.isfinite(mu3) & (den > 1e-12), mu3 / np.where(den > 1e-12, den, 1.0), np.nan)
 
 
@@ -232,6 +241,8 @@ def rolling_ideal_reversal(ret_a: np.ndarray, turn_a: np.ndarray, window: int = 
 
 def compute_rolling_argmax_recency(arr: np.ndarray, window: int = 20) -> np.ndarray:
     """Normalized days elapsed since rolling window maximum (0 = today, 1 = window - 1 days ago)."""
+    if window < 2:
+        raise ValueError("window must be at least 2")
     n_t, n_s = arr.shape
     out = np.full((n_t, n_s), np.nan, dtype=np.float32)
     for t in range(window - 1, n_t):
@@ -587,24 +598,30 @@ def build_smallcap_feature_tensor(
     """Build staged low-RAM float32 (T, N, 64) causal feature tensor ranked inside `sc40_mask`."""
     n_t, n_s = base_mask.shape
     X = np.empty((n_t, n_s, len(SMALLCAP_FEATURE_NAMES)), dtype=np.float32)
+    pv_idx = {fn: j for j, fn in enumerate(PRICE_VOLUME_BASE_FEATURES)}
 
-    # Stage 1: core price-volume and trend features (33)
+    # Stage 1a: core price-volume factors (26), written and freed before trend factors
     d_pv = dict(panel_data)
     d_pv["val_circ_mv"] = pv_mv
-    f_pv = {
-        **compute_price_volume_base_factors(d_pv, base_mask),
-        **compute_price_volume_trend_factors(d_pv, base_mask),
-    }
-    for j, fn in enumerate(PRICE_VOLUME_BASE_FEATURES):
-        X[:, :, j] = fast_cs_rank(f_pv[fn], mask=sc40_mask, pct=True).astype(np.float32)
-    del f_pv
+    f_base = compute_price_volume_base_factors(d_pv, base_mask)
+    for fn in list(f_base):
+        X[:, :, pv_idx[fn]] = fast_cs_rank(f_base.pop(fn), mask=sc40_mask, pct=True).astype(np.float32)
+    del f_base
+    gc.collect()
+
+    # Stage 1b: trend and industry-momentum factors (7)
+    f_trend = compute_price_volume_trend_factors(d_pv, base_mask)
+    for fn in list(f_trend):
+        X[:, :, pv_idx[fn]] = fast_cs_rank(f_trend.pop(fn), mask=sc40_mask, pct=True).astype(np.float32)
+    del f_trend
     gc.collect()
 
     # Stage 2: microstructure cooling and downside-risk features (8)
     f_micro = compute_price_volume_microstructure_factors(d_pv, base_mask)
     for j, fn in enumerate(PRICE_VOLUME_MICROSTRUCTURE_FEATURES):
-        arr = f_micro[fn].astype(np.float64)
+        arr = f_micro.pop(fn).astype(np.float64)
         X[:, :, 52 + j] = fast_cs_rank(arr, mask=sc40_mask & np.isfinite(arr), pct=True).astype(np.float32)
+        del arr
     del f_micro, d_pv
     gc.collect()
 
@@ -612,11 +629,12 @@ def build_smallcap_feature_tensor(
     val_map = compute_core_valuation_factors(panel_data)
     sparse_set = set(EARNINGS_FORECAST_SPARSE_FEATURES)
     for j, fn in enumerate(FUNDAMENTAL_BASE_FEATURES):
-        arr = val_map[fn] if fn in val_map else hetero_data[fn].astype(np.float64)
+        arr = val_map.pop(fn) if fn in val_map else hetero_data[fn].astype(np.float64)
         if fn in sparse_set:
             X[:, :, 33 + j] = arr.astype(np.float32)
         else:
             X[:, :, 33 + j] = fast_cs_rank(arr, mask=sc40_mask & np.isfinite(arr), pct=True).astype(np.float32)
+        del arr
     del val_map
     gc.collect()
 
@@ -627,16 +645,19 @@ def build_smallcap_feature_tensor(
         total_mv,
         np.where(np.isfinite(pv_mv) & (pv_mv > 1e8), pv_mv, np.nan),
     )
+    del total_mv
     pit_extra_map = {
         "pit_rev_accel": hetero_extra_data["pit_rev_accel"].astype(np.float64),
         "pit_sp_calc": np.clip(hetero_extra_data["pit_ann_rev"].astype(np.float64) / mv_safe, 0.0, 5.0),
         "pit_ep_calc": np.clip(hetero_extra_data["pit_ann_np"].astype(np.float64) / mv_safe, -0.5, 0.5),
         "gdhs_chip_accel": hetero_extra_data["gdhs_chip_accel"].astype(np.float64),
     }
+    del mv_safe
     for j, fn in enumerate(FUNDAMENTAL_ACCEL_FEATURES):
-        arr = pit_extra_map[fn]
+        arr = pit_extra_map.pop(fn)
         X[:, :, 60 + j] = fast_cs_rank(arr, mask=sc40_mask & np.isfinite(arr), pct=True).astype(np.float32)
-    del pit_extra_map, mv_safe
+        del arr
+    del pit_extra_map
     gc.collect()
 
     return X

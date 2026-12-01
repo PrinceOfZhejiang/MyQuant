@@ -35,7 +35,7 @@ def compute_metrics(
     turnover = portfolio["turnover"].to_numpy(dtype=np.float64)
     cost = portfolio["cost"].to_numpy(dtype=np.float64)
 
-    init_cap = float(capital[0])
+    init_cap = float(capital[0] - pnl[0])
     end_cap = float(capital[-1])
     n_days = len(rets)
 

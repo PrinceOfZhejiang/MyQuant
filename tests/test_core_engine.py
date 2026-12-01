@@ -109,6 +109,125 @@ class TestCoreAndPackageLayout(unittest.TestCase):
         report = evaluate_factor(panel, rev_signal, horizons=(1, 5), n_quantiles=3, name="rev5")
         self.assertEqual(list(report.ic_summary.index), [1, 5])
 
+    def test_suspended_bar_no_fake_overnight_gap(self) -> None:
+        dates = pd.date_range("2024-01-02", periods=4, freq="B", tz="UTC")
+        df_a = pd.DataFrame(
+            {
+                "open": [10.0, 11.0, 11.2],
+                "high": [11.2, 11.5, 11.5],
+                "low": [9.8, 10.8, 11.0],
+                "close": [11.0, 11.2, 11.4],
+                "volume": [1e6, 1e6, 1e6],
+            },
+            index=dates[[0, 2, 3]],  # Suspended on day 1
+        )
+        df_b = pd.DataFrame(
+            {
+                "open": [20.0, 20.0, 20.0, 20.0],
+                "high": [20.5, 20.5, 20.5, 20.5],
+                "low": [19.5, 19.5, 19.5, 19.5],
+                "close": [20.0, 20.0, 20.0, 20.0],
+                "volume": [1e6, 1e6, 1e6, 1e6],
+            },
+            index=dates,
+        )
+        panel = MarketPanel.from_ticker_dfs({"600001.SH": df_a, "600002.SH": df_b})
+        # On suspended day 1, stock A open/high/low must be flat at previous close (11.0), not stale open (10.0).
+        self.assertFalse(bool(panel.traded[1, 0]))
+        self.assertAlmostEqual(float(panel.open[1, 0]), 11.0)
+        self.assertAlmostEqual(float(panel.high[1, 0]), 11.0)
+        self.assertAlmostEqual(float(panel.low[1, 0]), 11.0)
+        self.assertAlmostEqual(float(panel.close[1, 0]), 11.0)
+
+        # Even if a pre-saved panel has stale open != close on a suspended bar, engine must produce zero gap PnL.
+        corrupted_open = panel.open.copy()
+        corrupted_open[2, 0] = 5.0  # Fake stale open on day 2
+        corrupted_traded = panel.traded.copy()
+        corrupted_traded[2, 0] = False
+        corrupted_close = panel.close.copy()
+        corrupted_close[2, 0] = corrupted_close[1, 0]
+        corrupted_elig = np.ones_like(panel.eligible, dtype=bool)
+        bad_panel = MarketPanel(
+            dates=panel.dates,
+            symbols=panel.symbols,
+            open=corrupted_open,
+            high=panel.high,
+            low=panel.low,
+            close=corrupted_close,
+            volume=panel.volume,
+            amount=panel.amount,
+            returns=panel.returns,
+            volatility=np.full_like(panel.close, 0.02),
+            traded=corrupted_traded,
+            eligible=corrupted_elig,
+            limit_up=np.zeros_like(panel.limit_up),
+            limit_down=np.zeros_like(panel.limit_down),
+            limit_up_open=np.zeros_like(panel.limit_up_open),
+            limit_down_open=np.zeros_like(panel.limit_down_open),
+        )
+        # Hold stock A from day 1 onward, then suspend on day 2.
+        bad_panel_traded = bad_panel.traded.copy()
+        bad_panel_traded[1, 0] = True
+        bad_panel = MarketPanel(**{**bad_panel.__dict__, "traded": bad_panel_traded})
+        w = np.zeros((4, 2), dtype=np.float64)
+        w[:, 0] = 1.0
+        cfg = SimConfig(
+            initial_capital=100_000.0,
+            use_instrument_vol_target=False,
+            use_strategy_vol_target=False,
+            max_leverage=1.0,
+            allow_short=False,
+            execution_price="next_open",
+            rebalance_freq="daily",
+            lock_suspended=True,
+        )
+        res = simulate_exposures(bad_panel, w, cfg, name="susp_test")
+        self.assertAlmostEqual(float(res.portfolio["gross_pnl"].iloc[2]), 0.0, places=6)
+
+    def test_close_mode_day0_cost_accounting_and_metrics(self) -> None:
+        dates = pd.date_range("2024-01-02", periods=5, freq="B", tz="UTC")
+        df = pd.DataFrame(
+            {"open": [10.0] * 5, "high": [10.0] * 5, "low": [10.0] * 5, "close": [10.0] * 5, "volume": [1e6] * 5},
+            index=dates,
+        )
+        panel = MarketPanel.from_ticker_dfs({"600001.SH": df})
+        panel = MarketPanel(**{**panel.__dict__, "eligible": np.ones_like(panel.eligible, dtype=bool)})
+        w = np.ones((5, 1), dtype=np.float64)
+        cfg = SimConfig(
+            initial_capital=100_000.0,
+            use_instrument_vol_target=False,
+            use_strategy_vol_target=False,
+            allow_short=False,
+            execution_price="close",
+            commission_bps=10.0,
+        )
+        res = simulate_exposures(panel, w, cfg, name="close_cost")
+        self.assertAlmostEqual(float(res.portfolio["capital_return"].iloc[0]), -0.001, places=8)
+        comp = float(np.prod(1.0 + res.portfolio["capital_return"].to_numpy()))
+        self.assertAlmostEqual(comp, float(res.portfolio["capital"].iloc[-1]) / 100_000.0, places=8)
+        metrics = compute_metrics(res.portfolio)
+        expected_tot = float(res.portfolio["capital"].iloc[-1]) / 100_000.0 - 1.0
+        self.assertAlmostEqual(metrics["total_return"], expected_tot, places=6)
+
+    def test_lot_size_buy_rounds_incremental_delta(self) -> None:
+        from myquant.core.engine import _apply_execution_constraints
+
+        cfg = SimConfig(allow_short=False, lot_size=100)
+        prev_units = np.array([150.0])
+        raw_target = np.array([380.0])
+        out = _apply_execution_constraints(
+            prev_units=prev_units,
+            raw_target_units=raw_target,
+            exec_px=np.array([10.0]),
+            capital_ref=100_000.0,
+            traded_t=np.array([True]),
+            limit_up_t=np.array([False]),
+            limit_down_t=np.array([False]),
+            amount_t=np.array([1e8]),
+            config=cfg,
+        )
+        self.assertAlmostEqual(float(out[0] - prev_units[0]), 200.0)
+
 
 class TestDataArchiveSync(unittest.TestCase):
     def test_pack_and_unpack_roundtrip(self) -> None:

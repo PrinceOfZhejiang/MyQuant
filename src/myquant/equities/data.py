@@ -5,11 +5,12 @@ from __future__ import annotations
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
 import akshare as ak
+import numpy as np
 import pandas as pd
 
 from myquant.core.data_loader import (
@@ -104,10 +105,11 @@ def fetch_a_share_index_history(
 
     # CSIndex-only indices such as CSI 2000 (932000.CSI) use index_hist_csindex.
     if suffix_upper == "CSI" or code.startswith("93"):
+        inclusive_end = max(start, end - timedelta(days=1))
         df = ak.index_hist_csindex(
             symbol=code,
             start_date=start.strftime("%Y%m%d"),
-            end_date=end.strftime("%Y%m%d"),
+            end_date=inclusive_end.strftime("%Y%m%d"),
         )
         if df is None or df.empty:
             return pd.DataFrame()
@@ -122,7 +124,9 @@ def fetch_a_share_index_history(
                 "成交金额": "amount",
             }
         )
-        return normalize_ohlcv(df)
+        norm = normalize_ohlcv(df)
+        mask = (norm.index >= pd.Timestamp(start)) & (norm.index < pd.Timestamp(end))
+        return norm.loc[mask]
 
     sina_sym = f"{suffix_upper.lower()}{code}" if suffix_upper in {"SH", "SZ"} else _to_akshare_tx_symbol(code)
     df = _call_with_sina_init_guard(ak.index_zh_daily_sina, symbol=sina_sym)
@@ -277,7 +281,12 @@ def fetch_adj_factors(
 ) -> pd.DataFrame:
     """Fetch dividend/split adjustment factor table for an A-share symbol."""
     sina_sym = _to_akshare_tx_symbol(symbol)
-    raw_df = ak.stock_zh_a_hist_sina(symbol=sina_sym, period="daily", adjust=f"{kind}-factor")
+    raw_df = _call_with_sina_init_guard(
+        ak.stock_zh_a_hist_sina,
+        symbol=sina_sym,
+        period="daily",
+        adjust=f"{kind}-factor",
+    )
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -298,7 +307,12 @@ def fetch_akshare_minute(
 ) -> pd.DataFrame:
     """Fetch recent intraday minute OHLCV bars via AkShare (Sina endpoint)."""
     sina_sym = _to_akshare_tx_symbol(symbol)
-    raw_df = ak.stock_zh_a_hist_min_sina(symbol=sina_sym, period=period, adjust=adjust)
+    raw_df = _call_with_sina_init_guard(
+        ak.stock_zh_a_hist_min_sina,
+        symbol=sina_sym,
+        period=period,
+        adjust=adjust,
+    )
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -357,9 +371,11 @@ def fetch_etf_nav_history(
     df = df.dropna(subset=["datetime", "unit_nav"]).set_index("datetime").sort_index()
     df = df[~df.index.duplicated(keep="last")]
 
-    ret = (df["daily_ret_pct"] / 100.0).fillna(df["unit_nav"].pct_change().fillna(0.0))
+    unit_pct = df["unit_nav"].where(df["unit_nav"] > 0.0).pct_change(fill_method=None)
+    ret = (df["daily_ret_pct"] / 100.0).fillna(unit_pct).replace([np.inf, -np.inf], np.nan).fillna(0.0)
     if df["daily_ret_pct"].isna().mean() > 0.5 and df["acc_nav"].notna().any():
-        ret = df["acc_nav"].pct_change().fillna(0.0)
+        acc_pct = df["acc_nav"].where(df["acc_nav"] > 0.0).pct_change(fill_method=None)
+        ret = acc_pct.replace([np.inf, -np.inf], np.nan).fillna(0.0)
     df["tr_ret"] = ret.astype("float64")
     df["tr_nav"] = (1.0 + df["tr_ret"]).cumprod().astype("float64")
 

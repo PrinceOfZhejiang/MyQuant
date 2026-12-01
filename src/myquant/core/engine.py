@@ -182,8 +182,8 @@ def _apply_execution_constraints(
         is_buy = (target > prev_units) & (target > 0.0)
         is_partial_sell = (target < prev_units) & (target > 0.0)
         if np.any(is_buy):
-            rounded_buy = np.floor(target / lot) * lot
-            target = np.where(is_buy, np.maximum(rounded_buy, prev_units), target)
+            buy_lots = np.floor((target - prev_units) / lot) * lot
+            target = np.where(is_buy, prev_units + buy_lots, target)
         if np.any(is_partial_sell):
             sell_lots = np.floor((prev_units - target) / lot) * lot
             target = np.where(is_partial_sell, prev_units - sell_lots, target)
@@ -261,6 +261,7 @@ def simulate_exposures(
     pnl_arr = np.zeros(n_dates, dtype=np.float64)
     nominal_arr = np.zeros(n_dates, dtype=np.float64)
     leverage_arr = np.zeros(n_dates, dtype=np.float64)
+    open_leverage_arr = np.zeros(n_dates, dtype=np.float64)
     turnover_arr = np.zeros(n_dates, dtype=np.float64)
     nominal_ret_arr = np.zeros(n_dates, dtype=np.float64)
     capital_ret_arr = np.zeros(n_dates, dtype=np.float64)
@@ -317,8 +318,13 @@ def simulate_exposures(
     for t in range(n_dates):
         close_t = close_px[t]
         open_t = open_px[t]
-        safe_close_t = np.where(np.isfinite(close_t) & (close_t > 0.0), close_t, 0.0)
-        safe_open_t = np.where(np.isfinite(open_t) & (open_t > 0.0), open_t, safe_close_t)
+        traded_t = traded[t]
+        safe_close_t = np.where(np.isfinite(close_t) & (close_t > 0.0), close_t, prev_close if t > 0 else 0.0)
+        fallback_open_t = prev_close if t > 0 else safe_close_t
+        fallback_open_t = np.where(fallback_open_t > 0.0, fallback_open_t, safe_close_t)
+        # Anchor suspended/non-traded bars at previous close so stale open values never create fake gaps.
+        safe_open_t = np.where(traded_t & np.isfinite(open_t) & (open_t > 0.0), open_t, fallback_open_t)
+        open_lev_t = 0.0
 
         if not use_next_open:
             # Close execution: mark-to-market previous positions, then rebalance at close_t.
@@ -349,7 +355,7 @@ def simulate_exposures(
                     raw_target_units,
                     safe_close_t,
                     capital_before_trade,
-                    traded[t],
+                    traded_t,
                     panel.limit_up[t],
                     panel.limit_down[t],
                     amount[t],
@@ -376,6 +382,7 @@ def simulate_exposures(
                 traded_notional = 0.0
                 new_units = np.zeros(n_symbols, dtype=np.float64)
                 net_capital = prev_capital
+                open_lev_t = 0.0
                 strat_scalar_arr[0] = strat_scalar
                 target_exposures[0] = _scale_exposure(exposures_in[0], strat_scalar)
             else:
@@ -395,7 +402,7 @@ def simulate_exposures(
                         raw_target_units,
                         safe_open_t,
                         capital_at_open,
-                        traded[t],
+                        traded_t,
                         panel.limit_up_open[t],
                         panel.limit_down_open[t],
                         amount[t],
@@ -418,6 +425,7 @@ def simulate_exposures(
 
                 gross_cap_ret = (gross_pnl / prev_capital) if prev_capital > 0.0 else 0.0
                 open_notional = float(np.sum(np.abs(new_units * safe_open_t)))
+                open_lev_t = (open_notional / capital_at_open) if capital_at_open > 0.0 else 0.0
                 active_lev = max(prev_leverage, (open_notional / prev_capital) if prev_capital > 0.0 else 0.0)
                 nom_ret = (gross_cap_ret / active_lev) if active_lev > 0.0 else 0.0
 
@@ -425,8 +433,8 @@ def simulate_exposures(
                 strat_scalar_arr[t] = strat_scalar
                 target_exposures[t] = _scale_exposure(exposures_in[t], strat_scalar)
 
-        net_pnl = gross_pnl - cost
-        net_cap_ret = (net_pnl / prev_capital) if (t > 0 and prev_capital > 0.0) else 0.0
+        net_pnl = net_capital - prev_capital
+        net_cap_ret = (net_pnl / prev_capital) if prev_capital > 0.0 else 0.0
         turnover_t = (traded_notional / prev_capital) if prev_capital > 0.0 else 0.0
 
         pos_notional = new_units * safe_close_t
@@ -441,6 +449,7 @@ def simulate_exposures(
         pnl_arr[t] = net_pnl
         nominal_arr[t] = nominal_t
         leverage_arr[t] = leverage_t
+        open_leverage_arr[t] = open_lev_t if use_next_open else leverage_t
         turnover_arr[t] = turnover_t
         nominal_ret_arr[t] = nom_ret
         capital_ret_arr[t] = net_cap_ret
@@ -463,6 +472,7 @@ def simulate_exposures(
             "cost": cost_arr,
             "nominal": nominal_arr,
             "leverage": leverage_arr,
+            "open_leverage": open_leverage_arr,
             "turnover": turnover_arr,
             "nominal_return": nominal_ret_arr,
             "capital_return": capital_ret_arr,

@@ -223,7 +223,12 @@ def build_a_share_delisted(output_dir: Path | str = DEFAULT_UNIVERSE_DIR) -> pd.
                 }
             )
 
-    delist_df = pd.DataFrame(rows).drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+    cols = ["symbol", "code", "name", "exchange", "list_date", "delist_date"]
+    delist_df = (
+        pd.DataFrame(rows, columns=cols).drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+        if rows
+        else pd.DataFrame(columns=cols)
+    )
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_parquet(delist_df, out_dir / "a_share_delisted.parquet")
@@ -357,10 +362,13 @@ def build_causal_limit_masks(
     board: np.ndarray,
     st_causal: np.ndarray,
     dates: pd.DatetimeIndex,
+    *,
+    traded: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute strictly causal (limit_up, limit_down, limit_up_open, limit_down_open) masks."""
     prev_c = ts_shift(close_p, 1)
     n_t, n_s = close_p.shape
+    is_bse = (board == "bse")[None, :]
     is_star = (board == "star")[None, :]
     is_chinext = (board == "chinext")[None, :]
     chi20_cutoff = pd.Timestamp("2020-08-24", tz=dates.tz)
@@ -368,6 +376,7 @@ def build_causal_limit_masks(
 
     lim = np.full((n_t, n_s), 0.10, dtype=np.float64)
     lim = np.where(is_star | (is_chinext & after_chi20), 0.20, lim)
+    lim = np.where(is_bse, 0.30, lim)
     lim = np.where(st_causal, 0.05, lim)
 
     valid_prev = np.isfinite(prev_c) & (prev_c > 0.0)
@@ -380,6 +389,12 @@ def build_causal_limit_masks(
     ld_c = np.isfinite(ret_c) & (ret_c <= -tol)
     luo_c = np.isfinite(ret_o) & (ret_o >= tol)
     ldo_c = np.isfinite(ret_o) & (ret_o <= -tol)
+    if traded is not None:
+        tr = traded.astype(bool)
+        lu_c = lu_c & tr
+        ld_c = ld_c & tr
+        luo_c = luo_c & tr
+        ldo_c = ldo_c & tr
     return lu_c, ld_c, luo_c, ldo_c
 
 
@@ -412,7 +427,9 @@ def build_causal_liquid_universe(
     st_causal = build_causal_st_band_mask(ret, traded, board, window=cfg.st_band_window)
     distress_causal = hetero_extra_data["pit_distress_flag"].astype(np.float32) > 0.5
     yjyg_lm = hetero_data["yjyg_neg_landmine"].astype(np.float32) > 0.5
-    lu_c, ld_c, luo_c, ldo_c = build_causal_limit_masks(open_p, close_p, board, st_causal, dates)
+    lu_c, ld_c, luo_c, ldo_c = build_causal_limit_masks(
+        open_p, close_p, board, st_causal, dates, traded=traded
+    )
 
     base_liquid = (
         elig

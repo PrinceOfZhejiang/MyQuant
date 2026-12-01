@@ -52,9 +52,21 @@ def load_macro_etf_panel(
         if not path.exists():
             raise FileNotFoundError(f"Macro ETF parquet missing: {path}")
         df = pd.read_parquet(path, engine="pyarrow")
-        date_col = "净值日期" if "净值日期" in df.columns else "date"
-        df["dt"] = pd.to_datetime(df[date_col])
-        df = df.sort_values("dt").drop_duplicates("dt", keep="last").set_index("dt")
+        if "净值日期" in df.columns:
+            dt = pd.to_datetime(df["净值日期"])
+        elif "date" in df.columns:
+            dt = pd.to_datetime(df["date"])
+        elif "datetime" in df.columns:
+            dt = pd.to_datetime(df["datetime"])
+        elif isinstance(df.index, pd.DatetimeIndex):
+            dt = pd.Series(df.index, index=df.index)
+        else:
+            raise KeyError(f"Macro ETF parquet missing date column or DatetimeIndex: {path}")
+        if getattr(dt.dt, "tz", None) is not None:
+            dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
+        df = df.copy()
+        df["dt"] = dt.dt.normalize()
+        df = df.dropna(subset=["dt"]).sort_values("dt").drop_duplicates("dt", keep="last").set_index("dt")
         first_dt = df.index[0]
 
         r_s = pd.to_numeric(df["tr_ret"], errors="coerce").reindex(idx_naive)
@@ -62,16 +74,23 @@ def load_macro_etf_panel(
         r_clean = r_s.where(valid, 0.0)
         nav_s = (1.0 + r_clean).cumprod().where(idx_naive >= first_dt, np.nan)
 
-        # Dividend-adjusted secondary-market open-to-open return
+        # Dividend-adjusted secondary-market open-to-open return (strictly causal adjustment factor)
         mo = pd.to_numeric(df["mkt_open"], errors="coerce").reindex(idx_naive)
+        mo = mo.where(mo > 0.0)
         mc = pd.to_numeric(df["mkt_close"], errors="coerce").reindex(idx_naive)
+        mc = mc.where(mc > 0.0)
         tr_nav = pd.to_numeric(df["tr_nav"], errors="coerce").reindex(idx_naive)
-        adj_f = (tr_nav / mc).ffill().bfill()
+        tr_nav = tr_nav.where(tr_nav > 0.0)
+        if "unit_nav" in df.columns:
+            adj_denom = pd.to_numeric(df["unit_nav"], errors="coerce").reindex(idx_naive)
+            adj_denom = adj_denom.where(adj_denom > 0.0)
+        else:
+            adj_denom = mc
+        adj_f = (tr_nav / adj_denom).ffill()
         adj_open = mo * adj_f
-        r_oo = (adj_open.shift(-1) / adj_open - 1.0).where(
-            (idx_naive >= first_dt) & adj_open.notna() & adj_open.shift(-1).notna(),
-            r_clean,
-        )
+        next_adj_open = adj_open.shift(-1)
+        valid_oo = (idx_naive >= first_dt) & (adj_open > 0.0) & (next_adj_open > 0.0)
+        r_oo = (next_adj_open / adj_open - 1.0).where(valid_oo, r_clean)
         r_oo = np.clip(r_oo.fillna(0.0), -0.15, 0.15)
 
         p_s = pd.to_numeric(df["premium_pct"], errors="coerce").reindex(idx_naive).fillna(0.0)
@@ -190,8 +209,11 @@ def build_bond_gold_trend_shield(
     switch_bps: float = 2.0,
 ) -> np.ndarray:
     """Baseline 2-ETF shield: 70% 10Y Treasury + 30% Gold when Gold > MA(ma_w), else 100% 10Y Treasury."""
+    if len(bond_r) == 0:
+        return np.zeros(0, dtype=np.float64)
     gold_nav = np.cumprod(1.0 + gold_r)
-    gold_ma = pd.Series(gold_nav).rolling(ma_w, min_periods=max(20, ma_w // 2)).mean().to_numpy()
+    min_p = min(ma_w, max(20, ma_w // 2))
+    gold_ma = pd.Series(gold_nav).rolling(ma_w, min_periods=min_p).mean().to_numpy()
     gold_up = np.where(np.isfinite(gold_ma), gold_nav > gold_ma, True)
     w_gold = np.concatenate([[0.30], np.where(gold_up[:-1], 0.30, 0.0)])
     w_bond = 1.0 - w_gold
@@ -221,7 +243,7 @@ def build_macro_etf_shield_weights(
     n_t = len(nav_df)
     w_out = np.zeros((n_t, len(cols)), dtype=np.float64)
 
-    ma = nav_df.rolling(ma_w, min_periods=max(ma_w // 2, 20)).mean()
+    ma = nav_df.rolling(ma_w, min_periods=min(ma_w, max(ma_w // 2, 20))).mean()
     ret20 = nav_df / nav_df.shift(20) - 1.0
     ret60 = nav_df / nav_df.shift(60) - 1.0
     vol20 = ret_df.rolling(20, min_periods=12).std() * np.sqrt(242.0)
@@ -343,12 +365,22 @@ def overlay_idle_cash_with_etf(
     eq_lev: np.ndarray,
     etf_ret: np.ndarray,
     etf_switch_bps: float = 5.0,
+    *,
+    aligned_at_open: bool = False,
 ) -> np.ndarray:
-    """Park uninvested equity cash (`1 - eq_lev`) causally into the macro ETF shield."""
+    """Park uninvested equity cash (`1 - eq_lev`) causally into the macro ETF shield.
+
+    When `aligned_at_open=True`, `eq_lev` represents causal post-open leverage on day t
+    (known at open(t)) matching open-to-open `etf_ret`, preventing 200% double-counting
+    on equity re-entry days.
+    """
+    if len(eq_ret) == 0:
+        return np.zeros(0, dtype=np.float64)
     cash_w = np.clip(1.0 - eq_lev, 0.0, 1.0)
     prev_cash_w = np.concatenate([[1.0], cash_w[:-1]])
     cost = np.abs(cash_w - prev_cash_w) * (etf_switch_bps / 1e4)
-    return eq_ret + prev_cash_w * etf_ret - cost
+    active_cash_w = cash_w if aligned_at_open else prev_cash_w
+    return eq_ret + active_cash_w * etf_ret - cost
 
 
 def build_macro_shield(
@@ -367,12 +399,15 @@ def build_macro_shield(
             switch_bps=cost_bps,
         )
         gold_nav = np.cumprod(1.0 + ret_tr["518880.SH"].to_numpy())
-        gold_ma = pd.Series(gold_nav).rolling(cfg.shield_ma_window, min_periods=30).mean().to_numpy()
+        min_p = min(cfg.shield_ma_window, max(20, cfg.shield_ma_window // 2))
+        gold_ma = pd.Series(gold_nav).rolling(cfg.shield_ma_window, min_periods=min_p).mean().to_numpy()
         w_gold = np.where(np.isfinite(gold_ma), np.where(gold_nav > gold_ma, 0.30, 0.0), 0.30)
         w_df = pd.DataFrame(0.0, index=dates, columns=list(DOMESTIC_MACRO_ETFS.keys()))
         w_df["511260.SH"] = 1.0 - w_gold
         w_df["518880.SH"] = w_gold
-        return sh_ret, w_df, 0.0
+        delta = np.abs(np.diff(np.concatenate([[0.30], w_gold]))) if len(w_gold) > 0 else np.zeros(0)
+        ann_to = float(np.mean(2.0 * delta) * 242.0) if len(delta) > 0 else 0.0
+        return sh_ret, w_df, ann_to
 
     pool = MACRO_SHIELD_POOLS[cfg.shield_pool]
     w_df = build_macro_etf_shield_weights(

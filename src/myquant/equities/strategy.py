@@ -12,6 +12,7 @@ import pandas as pd
 
 from myquant.core.engine import SimConfig, simulate_exposures
 from myquant.core.panel import MarketPanel
+from myquant.core.utils import ensure_utc
 from myquant.equities.config import SmallCapMLConfig
 from myquant.equities.features import (
     build_smallcap_feature_tensor,
@@ -203,6 +204,8 @@ def apply_regime_state_machine(
 def count_weekly_orders(weights: np.ndarray, active_mask: np.ndarray) -> float:
     """Approximate average weekly buy/sell order count (per 5 trading days)."""
     w = np.where(np.isfinite(weights), weights, 0.0)
+    if w.shape[0] == 0:
+        return 0.0
     prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
     changed = (np.abs(w - prev) > 0.015) & (active_mask[:, None] | (prev > 0.015))
     return float(np.mean(np.sum(changed, axis=1)) * 5.0)
@@ -313,18 +316,20 @@ def run_smallcap_ml_backtest(
     uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
     n_ind = len(uniq_ind)
 
-    start_ts = pd.Timestamp(cfg.eval_start, tz="UTC")
+    start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
     eval_mask = np.asarray(all_dates >= start_ts, dtype=bool)
     if cfg.eval_end is not None:
-        end_ts = pd.Timestamp(cfg.eval_end, tz="UTC")
+        end_ts = pd.Timestamp(ensure_utc(cfg.eval_end))
         eval_mask = eval_mask & np.asarray(all_dates <= end_ts, dtype=bool)
     if not np.any(eval_mask):
         raise ValueError(f"No trading dates match eval window [{cfg.eval_start}, {cfg.eval_end}]")
 
     eval_dates = all_dates[eval_mask]
     first_eval_idx = int(np.flatnonzero(eval_mask)[0])
-    # Preserve full warmup when starting at 2018-01-01; skip obsolete earlier refits on later slices
-    predict_start_idx = 0 if cfg.eval_start <= "2018-01-01" else max(0, first_eval_idx - 35)
+    # Preserve full warmup when starting at or before 2018-01-01; skip obsolete earlier refits on later slices
+    predict_start_idx = (
+        0 if start_ts <= pd.Timestamp("2018-01-01", tz="UTC") else max(0, first_eval_idx - 35)
+    )
 
     # 1. Strictly causal universe (zero static ST lookahead)
     univ: CausalUniverseMasks = build_causal_liquid_universe(
@@ -348,6 +353,8 @@ def run_smallcap_ml_backtest(
         univ.pv_mv,
     )
     del hetero_data, hetero_extra_data
+    for unused_key in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb", "val_ps", "val_pcf", "val_peg"):
+        panel_data.pop(unused_key, None)
     gc.collect()
     if verbose:
         print(
@@ -386,7 +393,7 @@ def run_smallcap_ml_backtest(
     del X_features, bind_tgts
     gc.collect()
 
-    is_cutoff = pd.Timestamp(cfg.is_end, tz="UTC")
+    is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))
     is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
     oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
     model_ic_df = _summarize_model_ics(scores, univ.smallcap_pool, tgt_o10, ind_o10, eval_mask, is_slice, oos_slice)
@@ -415,7 +422,7 @@ def run_smallcap_ml_backtest(
         min_dwell=cfg.bear_min_dwell,
     )
     is_april = np.asarray(all_dates.month == 4, dtype=bool)
-    active_eq = (~in_bear) & (~is_april)
+    active_eq = (~in_bear) & ((~is_april) | (cfg.april_scale > 0.0))
     w_final = apply_regime_state_machine(w_topk, in_bear, april_mask=is_april, april_scale=cfg.april_scale)
 
     # 6. Realistic A-share equity simulation (next_open, 100-share lots, ADV cap, causal limits)
@@ -451,13 +458,20 @@ def run_smallcap_ml_backtest(
     eq_res = simulate_exposures(panel_eval, w_final[eval_mask], sim_cfg, name="smallcap_ml_buffered_topk")
     eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
     eq_lev = eq_res.portfolio["leverage"].to_numpy(dtype=np.float64)
+    eq_open_lev = eq_res.portfolio["open_leverage"].to_numpy(dtype=np.float64)
     ann_to = float(eq_res.portfolio["turnover"].mean() * float(cfg.trading_days_per_year))
     orders_wk = count_weekly_orders(w_final[eval_mask], active_eq[eval_mask])
 
     # 7. Pure-domestic macro ETF shield overlay on idle cash
     sh_ret_all, sh_weights_all, _ = build_macro_shield(all_dates, cfg)
     sh_ret_eval = sh_ret_all[eval_mask]
-    tot_ret = overlay_idle_cash_with_etf(eq_ret, eq_lev, sh_ret_eval, cfg.effective_shield_cost_bps)
+    tot_ret = overlay_idle_cash_with_etf(
+        eq_ret,
+        eq_open_lev,
+        sh_ret_eval,
+        cfg.effective_shield_cost_bps,
+        aligned_at_open=True,
+    )
 
     daily = pd.DataFrame(
         {

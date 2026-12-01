@@ -329,6 +329,75 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             equal_nan=True,
         )
 
+    def test_causal_limit_masks_excludes_suspended_and_supports_bse(self) -> None:
+        dates = pd.DatetimeIndex(["2024-01-02", "2024-01-03", "2024-01-04"], tz="UTC")
+        board = np.array(["main", "bse"])
+        st_causal = np.zeros((3, 2), dtype=bool)
+        close_p = np.array([[10.0, 10.0], [10.0, 12.0], [10.0, 15.6]])
+        open_p = np.array([[10.0, 10.0], [11.0, 12.0], [10.0, 15.6]])
+        traded = np.array([[True, True], [False, True], [True, True]])
+
+        lu, ld, luo, ldo = build_causal_limit_masks(open_p, close_p, board, st_causal, dates, traded=traded)
+        # Day 1 stock 0 is suspended with stale open=11.0 -> must NOT be flagged as limit_up_open.
+        self.assertFalse(bool(luo[1, 0]))
+        self.assertFalse(bool(lu[1, 0]))
+        # Day 1 stock 1 (BSE) rose +20% (< 30% limit) -> False; day 2 rose +30% -> True.
+        self.assertFalse(bool(lu[1, 1]))
+        self.assertTrue(bool(lu[2, 1]))
+
+    def test_load_macro_etf_panel_datetime_index_and_unit_nav_adjustment(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from myquant.equities import load_macro_etf_panel
+
+        dates = pd.date_range("2024-01-02", periods=10, freq="B", tz="UTC")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for code in DOMESTIC_MACRO_ETFS:
+                # Save with UTC DatetimeIndex (get_etf_dfs schema, no "date" or "净值日期" column)
+                unit_nav = np.full(10, 2.0, dtype=np.float64)
+                tr_nav = np.ones(10, dtype=np.float64)
+                # Constant market open=2.0 -> 2.02 -> ... while mkt_close has noisy +5%/-5% closing premium
+                mkt_open = 2.0 * (1.01 ** np.arange(10))
+                mkt_close = unit_nav * np.where(np.arange(10) % 2 == 0, 1.05, 0.95)
+                df = pd.DataFrame(
+                    {
+                        "unit_nav": unit_nav,
+                        "tr_ret": np.zeros(10, dtype=np.float64),
+                        "tr_nav": tr_nav,
+                        "mkt_open": mkt_open,
+                        "mkt_close": mkt_close,
+                        "premium_pct": mkt_close / unit_nav - 1.0,
+                    },
+                    index=pd.DatetimeIndex(dates, name="datetime"),
+                )
+                df.to_parquet(tmp_dir / f"{code}.parquet", engine="pyarrow")
+
+            _, ret_oo, _, _, _ = load_macro_etf_panel(dates, etf_dir=tmp_dir)
+            # True open-to-open return is exactly +1% every interior day, unaffected by +/-5% closing premium.
+            np.testing.assert_allclose(ret_oo["518880.SH"].iloc[:-1].to_numpy(), 0.01, atol=1e-10)
+
+    def test_overlay_idle_cash_open_aligned_no_double_counting_and_empty_guards(self) -> None:
+        from myquant.equities import build_bond_gold_trend_shield, count_weekly_orders
+        from myquant.equities.features import compute_rolling_argmax_recency
+
+        # Day 0: cash; Day 1: buy 100% equities at open; Day 2: sell 100% equities at open; Day 3: cash
+        eq_ret = np.array([0.0, 0.02, -0.01, 0.0])
+        open_lev = np.array([0.0, 1.0, 0.0, 0.0])
+        etf_ret = np.array([0.0, 0.05, 0.03, 0.01])
+
+        tot = overlay_idle_cash_with_etf(eq_ret, open_lev, etf_ret, etf_switch_bps=0.0, aligned_at_open=True)
+        # Day 1 must earn equity ONLY (0.02), not equity + ETF (0.07).
+        # Day 2 must earn overnight equity (-0.01) + open-to-open ETF (0.03) = 0.02.
+        np.testing.assert_allclose(tot, np.array([0.0, 0.02, 0.02, 0.01]), atol=1e-12)
+
+        # Empty input guards
+        self.assertEqual(len(overlay_idle_cash_with_etf(np.zeros(0), np.zeros(0), np.zeros(0))), 0)
+        self.assertEqual(len(build_bond_gold_trend_shield(np.zeros(0), np.zeros(0))), 0)
+        self.assertEqual(count_weekly_orders(np.zeros((0, 3)), np.zeros(0, dtype=bool)), 0.0)
+        with self.assertRaises(ValueError):
+            compute_rolling_argmax_recency(np.ones((5, 2)), window=1)
+
 
 if __name__ == "__main__":
     unittest.main()

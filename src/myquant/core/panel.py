@@ -196,7 +196,16 @@ class MarketPanel:
             c = df["close"].to_numpy(dtype=np.float64)
             v = np.nan_to_num(df["volume"].to_numpy(dtype=np.float64), nan=0.0)
 
-            bad_px = c <= 0
+            bad_px = ~(
+                np.isfinite(o)
+                & np.isfinite(h)
+                & np.isfinite(l)
+                & np.isfinite(c)
+                & (o > 0.0)
+                & (h > 0.0)
+                & (l > 0.0)
+                & (c > 0.0)
+            )
             if bad_px.any():
                 o = np.where(bad_px, np.nan, o)
                 h = np.where(bad_px, np.nan, h)
@@ -223,10 +232,12 @@ class MarketPanel:
                 shares_arr[idx_pos, j] = df["outstanding_share"].to_numpy(dtype=np.float64)
 
         # Forward-fill prices and volatility only (never backfill to prevent look-ahead bias).
+        # Anchor non-traded/suspended bars' open/high/low to close_ffill to avoid fake overnight gaps.
+        traded_bool = traded_arr > 0.0
         close_ffill = pd.DataFrame(close_arr).ffill().to_numpy(dtype=np.float64)
-        open_ffill = pd.DataFrame(open_arr).ffill().to_numpy(dtype=np.float64)
-        high_ffill = pd.DataFrame(high_arr).ffill().to_numpy(dtype=np.float64)
-        low_ffill = pd.DataFrame(low_arr).ffill().to_numpy(dtype=np.float64)
+        open_ffill = np.where(traded_bool & np.isfinite(open_arr) & (open_arr > 0.0), open_arr, close_ffill)
+        high_ffill = np.where(traded_bool & np.isfinite(high_arr) & (high_arr > 0.0), high_arr, close_ffill)
+        low_ffill = np.where(traded_bool & np.isfinite(low_arr) & (low_arr > 0.0), low_arr, close_ffill)
         inst_vol_ffill = pd.DataFrame(inst_vol_arr).ffill().to_numpy(dtype=np.float64)
         shares_ffill = (
             np.ascontiguousarray(pd.DataFrame(shares_arr).ffill().to_numpy(dtype=np.float64))
@@ -245,7 +256,6 @@ class MarketPanel:
             returns[1:] = np.where(valid_c, (curr_c - prev_c) / np.where(valid_c, prev_c, 1.0), 0.0)
             open_rets[1:] = np.where(valid_o, (curr_o - prev_c) / np.where(valid_o, prev_c, 1.0), 0.0)
 
-        traded_bool = traded_arr > 0.0
         if active_window == 1:
             active_mask = traded_bool
         else:

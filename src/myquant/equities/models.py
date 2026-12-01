@@ -87,15 +87,18 @@ def build_beta_ind_residual_target(
     mkt_r = safe_row_mean(ret_a, pool_mask)
 
     mkt_mat = np.broadcast_to(mkt_r[:, None], (n_t, n_s))
-    r_df = pd.DataFrame(ret_a)
-    m_df = pd.DataFrame(mkt_mat)
-    rm_mean = pd.DataFrame(ret_a * mkt_mat).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
-    r_mean = r_df.rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
-    m_mean = m_df.rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
-    m_var = m_df.rolling(60, min_periods=30).var().to_numpy(dtype=np.float64)
+    valid_r = np.isfinite(ret_a)
+    mkt_valid = np.where(valid_r, mkt_mat, np.nan)
+    r_mean = pd.DataFrame(ret_a).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
+    m_mean = pd.DataFrame(mkt_valid).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
+    rm_mean = pd.DataFrame(ret_a * mkt_valid).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
+    m2_mean = pd.DataFrame(mkt_valid * mkt_valid).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
     cov_rm = rm_mean - r_mean * m_mean
+    m_var = np.maximum(m2_mean - m_mean * m_mean, 0.0)
+    del mkt_valid, r_mean, m_mean, rm_mean, m2_mean
     beta = np.where(np.isfinite(cov_rm) & (m_var > 1e-8), cov_rm / np.where(m_var > 1e-8, m_var, 1.0), 1.0)
     beta = np.clip(beta, 0.2, 2.2)
+    del cov_rm, m_var
 
     fwd_mkt = np.full(n_t, np.nan, dtype=np.float64)
     for t in range(n_t):
@@ -444,6 +447,10 @@ def combine_gbdt_horizons(
     objs: tuple[str, ...] = ("huber_raw", "l2_raw", "l2_shp"),
 ) -> np.ndarray:
     """Rank-blend multi-objective, multi-horizon GBDT predictions strictly within `mask`."""
+    if not horizons or len(horizons) != len(horizon_weights):
+        raise ValueError("horizons and horizon_weights must be non-empty and have the same length")
+    if not objs:
+        raise ValueError("objs must not be empty")
     total: np.ndarray | None = None
     for h, hw in zip(horizons, horizon_weights):
         h_part: np.ndarray | None = None
@@ -466,6 +473,8 @@ def combine_asymmetric_classifier_horizons(
     horizon_weights: tuple[float, ...] = (0.30, 0.45, 0.25),
 ) -> np.ndarray:
     """Combine asymmetric Top-15% winner and Bottom-20% crasher logits across horizons."""
+    if not horizons or len(horizons) != len(horizon_weights):
+        raise ValueError("horizons and horizon_weights must be non-empty and have the same length")
     total: np.ndarray | None = None
     for h, hw in zip(horizons, horizon_weights):
         pt = np.clip(preds[f"top15_h{h}"].astype(np.float64), 1e-4, 1.0 - 1e-4)
