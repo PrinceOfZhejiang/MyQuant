@@ -101,14 +101,79 @@ def _save_npz_atomic(path: Path, payload: dict[str, np.ndarray], *, compressed: 
     os.replace(tmp_path, path)
 
 
+def _call_with_retry(fn: Any, *, retries: int = 3, delay: float = 2.0) -> Any:
+    """Invoke a flaky HTTP/AKShare callable with short backoff retries."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def _last_weekday_str(dt: datetime, days_back: int = 2) -> str:
+    """Return a recent weekday YYYYMMDD string (avoiding Saturday/Sunday empty exchange queries)."""
+    d = dt - timedelta(days=days_back)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y%m%d")
+
+
+def _fetch_macro_etf_price_history(sym: str, start_str: str, end_str: str) -> pd.DataFrame:
+    """Fetch A-share macro ETF daily OHLCV prioritizing push2-free Tencent/Sina sources."""
+    tx_code = _canonical_to_tx_code(sym)
+    # 1. Tencent daily history (fast, zero EastMoney push2 rate-limit)
+    if tx_code is not None and hasattr(ak, "stock_zh_a_hist_tx"):
+        try:
+            raw = ak.stock_zh_a_hist_tx(symbol=tx_code, start_date=start_str, end_date=end_str, adjust="")
+            if raw is not None and not raw.empty and "date" in raw.columns:
+                out = raw.rename(
+                    columns={"date": "dt", "open": "mkt_open", "close": "mkt_close", "volume": "mkt_volume"}
+                )
+                return out[["dt", "mkt_open", "mkt_close", "mkt_volume"]]
+        except Exception:
+            pass
+
+    # 2. Sina ETF daily history (zero EastMoney push2 dependency)
+    if tx_code is not None and hasattr(ak, "fund_etf_hist_sina"):
+        try:
+            raw = ak.fund_etf_hist_sina(symbol=tx_code)
+            if raw is not None and not raw.empty and "date" in raw.columns:
+                out = raw.rename(
+                    columns={"date": "dt", "open": "mkt_open", "close": "mkt_close", "volume": "mkt_volume"}
+                )
+                dts = pd.to_datetime(out["dt"], errors="coerce")
+                mask = dts.notna() & (dts >= pd.Timestamp(start_str)) & (dts <= pd.Timestamp(end_str))
+                return out.loc[mask, ["dt", "mkt_open", "mkt_close", "mkt_volume"]]
+        except Exception:
+            pass
+
+    # 3. Last fallback: EastMoney push2 ETF history
+    code = sym.split(".")[0]
+    raw = ak.fund_etf_hist_em(symbol=code, period="daily", start_date=start_str, end_date=end_str, adjust="")
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=["dt", "mkt_open", "mkt_close", "mkt_volume"])
+    out = raw.rename(columns={"日期": "dt", "开盘": "mkt_open", "收盘": "mkt_close", "成交量": "mkt_volume"})
+    return out[["dt", "mkt_open", "mkt_close", "mkt_volume"]]
+
+
 def run_connectivity_check() -> dict[str, dict[str, Any]]:
     """Probe all domestic A-share endpoints and print a concise PASS/FAIL latency table."""
     today = _now_bjt()
     start_10d = (today - timedelta(days=14)).strftime("%Y%m%d")
     end_str = today.strftime("%Y%m%d")
     q_date = _latest_quarter_end_str(today)
+    szse_probe_day = _last_weekday_str(today, days_back=2)
 
     probes: list[tuple[str, Any]] = [
+        (
+            "Tencent A-Share OHLCV (stock_zh_a_hist_tx)",
+            lambda: ak.stock_zh_a_hist_tx(symbol="sh600519", start_date=start_10d, end_date=end_str, adjust=""),
+        ),
         (
             "Sina A-Share OHLCV (600519.SH)",
             lambda: fetch_akshare_history(
@@ -116,10 +181,6 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
                 datetime(today.year, today.month, today.day, tzinfo=timezone.utc) - timedelta(days=14),
                 datetime(today.year, today.month, today.day, tzinfo=timezone.utc) + timedelta(days=1),
             ),
-        ),
-        (
-            "Tencent A-Share OHLCV (stock_zh_a_hist_tx)",
-            lambda: ak.stock_zh_a_hist_tx(symbol="sh600519", start_date=start_10d, end_date=end_str, adjust=""),
         ),
         (
             "Sina Benchmark Index (000001.SH)",
@@ -136,19 +197,28 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
         ("SSE Official Margin (stock_margin_sse)", lambda: ak.stock_margin_sse(start_date=start_10d, end_date=end_str)),
         ("SSE Jin10 Mirror Margin (stock_margin_sse_js)", lambda: ak.stock_margin_sse_js()),
         ("SZSE Jin10 Mirror Margin (stock_margin_szse_js)", lambda: ak.stock_margin_szse_js()),
-        ("SZSE Direct Margin [optional] (stock_margin_szse)", lambda: ak.stock_margin_szse(date=(today - timedelta(days=3)).strftime("%Y%m%d"))),
-        ("EastMoney Margin Summary (stock_margin_account_info)", lambda: ak.stock_margin_account_info()),
+        (f"SZSE Direct Margin [optional] ({szse_probe_day})", lambda: ak.stock_margin_szse(date=szse_probe_day)),
+        ("EastMoney Margin Summary (stock_margin_account_info)", lambda: _call_with_retry(ak.stock_margin_account_info, retries=2)),
         (
-            "EastMoney Macro ETF Hist (511260)",
-            lambda: ak.fund_etf_hist_em(symbol="511260", period="daily", start_date=start_10d, end_date=end_str, adjust=""),
+            "Macro ETF Hist Tencent/Sina (511260.SH)",
+            lambda: _fetch_macro_etf_price_history("511260.SH", start_10d, end_str),
         ),
         (
             "EastMoney Macro ETF NAV (511260)",
-            lambda: ak.fund_open_fund_info_em(symbol="511260", indicator="单位净值走势"),
+            lambda: _call_with_retry(lambda: ak.fund_open_fund_info_em(symbol="511260", indicator="单位净值走势"), retries=2),
         ),
-        (f"EastMoney PIT Earnings Report ({q_date})", lambda: ak.stock_yjbb_em(date=q_date)),
-        ("EastMoney Shareholder Count (gdhs)", lambda: ak.stock_zh_a_gdhs(symbol="最新")),
-        ("EastMoney LHB Inst Stats", lambda: ak.stock_lhb_jgmmtj_em(start_date=start_10d, end_date=end_str)),
+        (
+            f"EastMoney PIT Earnings Report ({q_date})",
+            lambda: _call_with_retry(lambda: ak.stock_yjbb_em(date=q_date), retries=2),
+        ),
+        (
+            "EastMoney Shareholder Count (gdhs)",
+            lambda: _call_with_retry(lambda: ak.stock_zh_a_gdhs(symbol="最新"), retries=3),
+        ),
+        (
+            "EastMoney LHB Inst Stats",
+            lambda: _call_with_retry(lambda: ak.stock_lhb_jgmmtj_em(start_date=start_10d, end_date=end_str), retries=2),
+        ),
     ]
 
     print("=" * 98)
@@ -175,17 +245,17 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
         return results.get(k, {}).get("status") == "PASS"
 
     readiness = {
-        "Equity OHLCV": _ok("Sina A-Share OHLCV (600519.SH)") or _ok("Tencent A-Share OHLCV (stock_zh_a_hist_tx)"),
+        "Equity OHLCV": _ok("Tencent A-Share OHLCV (stock_zh_a_hist_tx)") or _ok("Sina A-Share OHLCV (600519.SH)"),
         "Spot + Valuation": _ok("Tencent Batch Spot + Valuation (qt.gtimg.cn)"),
         "SSE+SZSE Margin": (
             (_ok("SSE Official Margin (stock_margin_sse)") or _ok("SSE Jin10 Mirror Margin (stock_margin_sse_js)"))
             and (
                 _ok("SZSE Jin10 Mirror Margin (stock_margin_szse_js)")
-                or _ok("SZSE Direct Margin [optional] (stock_margin_szse)")
+                or _ok(f"SZSE Direct Margin [optional] ({szse_probe_day})")
             )
         )
         or _ok("EastMoney Margin Summary (stock_margin_account_info)"),
-        "Macro ETF Shield": _ok("EastMoney Macro ETF Hist (511260)") and _ok("EastMoney Macro ETF NAV (511260)"),
+        "Macro ETF Shield": _ok("Macro ETF Hist Tencent/Sina (511260.SH)") and _ok("EastMoney Macro ETF NAV (511260)"),
         "PIT Factors": _ok(f"EastMoney PIT Earnings Report ({q_date})")
         and _ok("EastMoney Shareholder Count (gdhs)")
         and _ok("EastMoney LHB Inst Stats"),
@@ -288,11 +358,13 @@ def update_macro_etf_parquets(
 
         start_str = (last_dt - timedelta(days=10)).strftime("%Y%m%d")
         try:
-            px_raw = ak.fund_etf_hist_em(
-                symbol=code, period="daily", start_date=start_str, end_date=end_str, adjust=""
+            px_raw = _fetch_macro_etf_price_history(sym, start_str, end_str)
+            nav_raw = _call_with_retry(
+                lambda c=code: ak.fund_open_fund_info_em(symbol=c, indicator="单位净值走势"), retries=2
             )
-            nav_raw = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
-            acc_raw = ak.fund_open_fund_info_em(symbol=code, indicator="累计净值走势")
+            acc_raw = _call_with_retry(
+                lambda c=code: ak.fund_open_fund_info_em(symbol=c, indicator="累计净值走势"), retries=2
+            )
         except Exception as exc:
             print(f"[WARN] Macro ETF update failed for {sym}: {exc}", flush=True)
             if not old_df.empty:
@@ -304,9 +376,7 @@ def update_macro_etf_parquets(
                 last_dates[sym] = str(old_df.index[-1].date())
             continue
 
-        px = px_raw.rename(
-            columns={"日期": "dt", "开盘": "mkt_open", "收盘": "mkt_close", "成交量": "mkt_volume"}
-        )
+        px = px_raw.copy()
         px["dt"] = pd.to_datetime(px["dt"]).dt.tz_localize("UTC").dt.normalize()
         px = px[["dt", "mkt_open", "mkt_close", "mkt_volume"]].drop_duplicates("dt").set_index("dt").sort_index()
         for c in ("mkt_open", "mkt_close", "mkt_volume"):
@@ -712,7 +782,7 @@ def _fetch_multiday_ohlcv(
     *,
     max_workers: int = 8,
 ) -> dict[str, pd.DataFrame]:
-    """Multi-threaded incremental OHLCV fetch (Sina primary, Tencent `stock_zh_a_hist_tx` fallback)."""
+    """Multi-threaded incremental OHLCV fetch (Tencent `stock_zh_a_hist_tx` primary, Sina fallback)."""
     s_dt = (start_date - timedelta(days=5)).to_pydatetime()
     e_dt = (end_date + timedelta(days=1)).to_pydatetime()
     s_tx = s_dt.strftime("%Y%m%d")
@@ -720,7 +790,20 @@ def _fetch_multiday_ohlcv(
     out: dict[str, pd.DataFrame] = {}
 
     def _fetch_one(sym: str) -> pd.DataFrame | None:
-        # 1. Try Sina history
+        # 1. Tencent daily history FIRST (~2.2x faster on Kaggle, pure JSON without JS engine)
+        tx_code = _canonical_to_tx_code(sym)
+        if tx_code is not None and hasattr(ak, "stock_zh_a_hist_tx"):
+            for attempt in range(2):
+                try:
+                    tx_raw = ak.stock_zh_a_hist_tx(symbol=tx_code, start_date=s_tx, end_date=e_tx, adjust="")
+                    if tx_raw is not None and not tx_raw.empty:
+                        df = normalize_ohlcv(tx_raw)
+                        if not df.empty:
+                            return df
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.3)
+        # 2. Fallback to Sina history
         for attempt in range(2):
             try:
                 raw = fetch_akshare_history(sym, s_dt, e_dt)
@@ -730,17 +813,6 @@ def _fetch_multiday_ohlcv(
             except Exception:
                 if attempt == 0:
                     time.sleep(0.3)
-        # 2. Fallback to Tencent daily history
-        tx_code = _canonical_to_tx_code(sym)
-        if tx_code is not None and hasattr(ak, "stock_zh_a_hist_tx"):
-            try:
-                tx_raw = ak.stock_zh_a_hist_tx(symbol=tx_code, start_date=s_tx, end_date=e_tx, adjust="")
-                if tx_raw is not None and not tx_raw.empty:
-                    df = normalize_ohlcv(tx_raw)
-                    if not df.empty:
-                        return df
-            except Exception:
-                pass
         return None
 
     # Warm up Sina JS engine on one symbol sequentially before spawning threads
@@ -858,11 +930,11 @@ def append_panel_rows(
         cur_sh = out_panel["outstanding_share"][row_idx]
         out_panel["outstanding_share"][row_idx] = np.where(np.isfinite(cur_sh) & (cur_sh > 0.0), cur_sh, prev_out_sh)
         prev_out_sh = out_panel["outstanding_share"][row_idx]
-        # Fill turnover_rate if missing from volume / outstanding_share
+        # Fill turnover_rate if missing from volume / outstanding_share (decimal fraction)
         cur_tr = out_panel["turnover_rate"][row_idx]
         imp_tr = np.where(
             out_panel["traded"][row_idx] & np.isfinite(prev_out_sh) & (prev_out_sh > 0.0),
-            out_panel["volume"][row_idx] / np.maximum(prev_out_sh, 1.0) * 100.0,
+            out_panel["volume"][row_idx] / np.maximum(prev_out_sh, 1.0),
             np.nan,
         )
         out_panel["turnover_rate"][row_idx] = np.where(np.isfinite(cur_tr), cur_tr, imp_tr).astype(np.float32)
@@ -947,7 +1019,9 @@ def _overlay_latest_hetero_events(
 
     # 1. Institutional Dragon-Tiger List (LHB)
     try:
-        lhb = ak.stock_lhb_jgmmtj_em(start_date=start_str, end_date=end_str)
+        lhb = _call_with_retry(
+            lambda: ak.stock_lhb_jgmmtj_em(start_date=start_str, end_date=end_str), retries=3
+        )
         if lhb is not None and not lhb.empty and "代码" in lhb.columns and "上榜日期" in lhb.columns:
             lhb = lhb.copy()
             lhb["dt"] = pd.to_datetime(lhb["上榜日期"], errors="coerce").dt.tz_localize("UTC").dt.normalize()
@@ -970,7 +1044,7 @@ def _overlay_latest_hetero_events(
 
     # 2. Shareholder Count (GDHS)
     try:
-        gdhs = ak.stock_zh_a_gdhs(symbol="最新")
+        gdhs = _call_with_retry(lambda: ak.stock_zh_a_gdhs(symbol="最新"), retries=3)
         if gdhs is not None and not gdhs.empty and "代码" in gdhs.columns:
             chg_col = next((c for c in gdhs.columns if "增减比例" in c or "较上期变化" in c), None)
             ann_col = next((c for c in gdhs.columns if "公告日期" in c), None)
@@ -998,7 +1072,7 @@ def _overlay_latest_hetero_events(
     # 3. Earnings Forecasts (YJYG — critical for negative landmine filter!)
     for q_str in _recent_quarter_ends(new_dates[-1].to_pydatetime(), n=2):
         try:
-            yjyg = ak.stock_yjyg_em(date=q_str)
+            yjyg = _call_with_retry(lambda q=q_str: ak.stock_yjyg_em(date=q), retries=3)
             if yjyg is None or yjyg.empty or "股票代码" not in yjyg.columns:
                 continue
             ann_col = next((c for c in yjyg.columns if "公告日期" in c), None)
@@ -1034,7 +1108,7 @@ def _overlay_latest_hetero_events(
     # 4. PIT Quarterly Financial Reports (YJBB)
     for q_str in _recent_quarter_ends(new_dates[-1].to_pydatetime(), n=1):
         try:
-            yjbb = ak.stock_yjbb_em(date=q_str)
+            yjbb = _call_with_retry(lambda q=q_str: ak.stock_yjbb_em(date=q), retries=3)
             if yjbb is None or yjbb.empty or "股票代码" not in yjbb.columns:
                 continue
             ann_col = next((c for c in yjbb.columns if "最新公告日期" in c or "公告日期" in c), None)
