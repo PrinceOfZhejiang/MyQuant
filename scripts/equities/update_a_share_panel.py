@@ -25,6 +25,8 @@ import re
 import time
 from typing import Any
 
+os.environ.setdefault("TQDM_DISABLE", "1")
+
 import akshare as ak
 import numpy as np
 import pandas as pd
@@ -456,8 +458,9 @@ def update_macro_etf_parquets(
         merged.to_parquet(tmp_pq, engine="pyarrow")
         os.replace(tmp_pq, path)
         last_dates[sym] = str(merged.index[-1].date())
-        print(f"  [ETF] {sym}: +{len(new_dts)} days -> latest {last_dates[sym]}", flush=True)
 
+    latest_etf = max(last_dates.values()) if last_dates else "N/A"
+    print(f"  [ETF] Macro ETFs ready ({len(last_dates)}/{len(DOMESTIC_MACRO_ETFS)}, latest={latest_etf})", flush=True)
     return last_dates
 
 
@@ -831,9 +834,15 @@ def _fetch_multiday_ohlcv(
     def _worker(sym: str) -> tuple[str, pd.DataFrame | None]:
         return sym, _fetch_one(sym)
 
+    def _fmt_eta(sec: float) -> str:
+        s = max(0, int(round(sec)))
+        return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
     t0 = time.perf_counter()
+    total = len(symbols)
     rem = symbols[1:]
     done = 1 if symbols else 0
+    step = max(1, min(500, total // 10)) if total >= 50 else max(1, total)
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
         futs = {pool.submit(_worker, sym): sym for sym in rem}
         for fut in as_completed(futs):
@@ -841,9 +850,15 @@ def _fetch_multiday_ohlcv(
             if df is not None:
                 out[sym] = df
             done += 1
-            if done % 1000 == 0 or done == len(symbols):
+            if done % step == 0 or done == total:
+                elapsed = max(time.perf_counter() - t0, 1e-3)
+                rate = done / elapsed
+                pct = 100.0 * done / max(total, 1)
+                filled = int(round(20 * done / max(total, 1)))
+                bar = "#" * filled + "-" * (20 - filled)
+                tail = f"elapsed {_fmt_eta(elapsed)}" if done == total else f"ETA {_fmt_eta((total - done) / max(rate, 1e-3))}"
                 print(
-                    f"  [OHLCV] {done}/{len(symbols)} symbols fetched ({len(out)} ok, {time.perf_counter()-t0:.1f}s)",
+                    f"  [OHLCV] [{bar}] {done:4d}/{total} ({pct:5.1f}%) | ok={len(out)} | {rate:4.1f} sym/s | {tail}",
                     flush=True,
                 )
     return out
