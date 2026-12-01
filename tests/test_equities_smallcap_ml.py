@@ -398,6 +398,226 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         with self.assertRaises(ValueError):
             compute_rolling_argmax_recency(np.ones((5, 2)), window=1)
 
+    def test_fast_cs_industry_rank_and_extended_features_causality(self) -> None:
+        from myquant.equities import (
+            EXTENDED_SMALLCAP_FEATURE_NAMES,
+            build_smallcap_feature_tensor,
+            fast_cs_industry_rank,
+        )
+
+        # Within-industry ranking must separate industries cleanly and return NaN if group < min_obs
+        arr = np.array([[10.0, 20.0, 30.0, 40.0, 50.0, 1.0, 2.0]], dtype=np.float64)
+        mask = np.ones_like(arr, dtype=bool)
+        ind_codes = np.array([0, 0, 0, 0, 0, 1, 1], dtype=np.int64)
+        rk = fast_cs_industry_rank(arr, mask, ind_codes, n_ind=2, min_obs=5)
+        np.testing.assert_allclose(rk[0, :5], np.array([0.2, 0.4, 0.6, 0.8, 1.0]), atol=1e-12)
+        self.assertTrue(np.all(np.isnan(rk[0, 5:])))
+
+        # Extended 85-feature tensor must have exact width and strict causality (zero lookahead)
+        rng = np.random.default_rng(7)
+        n_t, n_s = 90, 16
+        close_p = 10.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, size=(n_t, n_s)), axis=0))
+        open_p = close_p * (1.0 + rng.normal(0.0, 0.005, size=(n_t, n_s)))
+        high_p = np.maximum(open_p, close_p) * (1.0 + rng.uniform(0.001, 0.02, size=(n_t, n_s)))
+        low_p = np.minimum(open_p, close_p) * (1.0 - rng.uniform(0.001, 0.02, size=(n_t, n_s)))
+        ret = np.vstack([np.zeros((1, n_s)), close_p[1:] / close_p[:-1] - 1.0])
+        amt = rng.uniform(3e7, 2e8, size=(n_t, n_s))
+        vol = amt / close_p
+        turn = rng.uniform(0.5, 5.0, size=(n_t, n_s))
+        traded = np.ones((n_t, n_s), dtype=bool)
+        sw_l1 = np.array(["IndA"] * 8 + ["IndB"] * 8)
+        board = np.array(["main"] * 12 + ["chinext"] * 4)
+        pv_mv = rng.uniform(2e9, 8e9, size=(n_t, n_s))
+        val_pe_ttm = rng.uniform(10.0, 40.0, size=(n_t, n_s))
+        val_pb = rng.uniform(1.0, 5.0, size=(n_t, n_s))
+        val_ps = rng.uniform(1.0, 6.0, size=(n_t, n_s))
+        val_pcf = rng.uniform(5.0, 30.0, size=(n_t, n_s))
+        val_peg = rng.uniform(0.5, 3.0, size=(n_t, n_s))
+
+        def _make_inputs(shock_tail: bool) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
+            c = close_p.copy()
+            a = amt.copy()
+            if shock_tail:
+                c[75:] *= 2.5
+                a[75:] *= 5.0
+            r = np.vstack([np.zeros((1, n_s)), c[1:] / c[:-1] - 1.0])
+            p_d = {
+                "open": open_p, "high": high_p, "low": low_p, "close": c,
+                "volume": vol, "amount": a, "returns": r, "turnover_rate": turn,
+                "traded": traded, "sw_l1": sw_l1, "board": board,
+                "days_since_ipo": np.full((n_t, n_s), 500.0),
+                "val_total_mv": pv_mv * 1.2, "val_circ_mv": pv_mv,
+                "val_pe_ttm": val_pe_ttm,
+                "val_pb": val_pb,
+                "val_ps": val_ps,
+                "val_pcf": val_pcf,
+                "val_peg": val_peg,
+            }
+            h_keys = [
+                "pit_roe_chg_yoy", "pit_np_accel", "pit_fresh_earn_drift", "pit_gm_chg_yoy",
+                "pit_rev_yoy", "pit_cfo_to_bv", "pit_accrual_qual", "gdhs_neg_chg_2p",
+                "gdhs_fresh_drop", "gdhs_stealth_accum", "yjyg_surp_vs_prev", "yjyg_chg_pct",
+                "yjyg_fresh_surprise", "yjyg_neg_landmine", "pit_roe_ann", "pit_np_yoy",
+                "pit_np_qoq", "pit_rev_qoq", "lhb_inst_net_20d", "lhb_neg_hotmoney_20d",
+            ]
+            h_d = {k: np.full((n_t, n_s), 0.1 * (idx + 1), dtype=np.float32) for idx, k in enumerate(h_keys)}
+            he_keys = [
+                "pit_rev_accel", "pit_ann_rev", "pit_ann_np", "gdhs_chip_accel",
+                "pit_bvps", "pit_cash_conv", "pit_npm_chg_yoy", "pit_prof_streak",
+            ]
+            he_d = {k: np.full((n_t, n_s), 5.0 + idx, dtype=np.float32) for idx, k in enumerate(he_keys)}
+            return p_d, h_d, he_d
+
+        from myquant.equities import build_packed_smallcap_features
+
+        base_m = np.ones((n_t, n_s), dtype=bool)
+        p1, h1, he1 = _make_inputs(shock_tail=False)
+        p2, h2, he2 = _make_inputs(shock_tail=True)
+        X1 = build_smallcap_feature_tensor(p1, h1, he1, base_m, base_m, pv_mv, feature_set="extended")
+        X2 = build_smallcap_feature_tensor(p2, h2, he2, base_m, base_m, pv_mv, feature_set="extended")
+        Xp = build_packed_smallcap_features(p1, h1, he1, base_m, base_m, pv_mv, feature_set="extended")
+        self.assertEqual(X1.shape, (n_t, n_s, len(EXTENDED_SMALLCAP_FEATURE_NAMES)))
+        self.assertEqual(Xp.shape, X1.shape)
+        self.assertEqual(len(EXTENDED_SMALLCAP_FEATURE_NAMES), 85)
+        np.testing.assert_allclose(X1[:75], X2[:75], equal_nan=True)
+        np.testing.assert_allclose(Xp.values, X1[Xp.row_t, Xp.col_s, :], equal_nan=True)
+
+    def test_liquidity_regime_signals_modes_and_strict_lag1(self) -> None:
+        from myquant.equities import compute_liquidity_regime_signals
+
+        n_t = 100
+        rng = np.random.default_rng(123)
+        m_bal = np.full(n_t, 1.5e12, dtype=np.float64)
+        m_buy = m_bal * (0.08 + rng.normal(0.0, 0.002, size=n_t))
+        # Day 80: huge ignition spike; Day 85: frozen liquidity slump
+        m_buy[80] = m_bal[80] * 0.14
+        m_buy[85] = m_bal[85] * 0.05
+
+        fe0, fr0 = compute_liquidity_regime_signals(
+            n_t, mode="margin_open", margin_balance=m_bal, margin_buy=m_buy, z_window=60, min_periods=20
+        )
+        fe1, fr1 = compute_liquidity_regime_signals(
+            n_t, mode="margin_lag1", margin_balance=m_bal, margin_buy=m_buy, z_window=60, min_periods=20
+        )
+        self.assertTrue(bool(fe0[80]))
+        self.assertTrue(bool(fr0[85]))
+        # Strict 1-day shift invariance between margin_open and margin_lag1
+        self.assertFalse(bool(fe1[0]))
+        np.testing.assert_array_equal(fe1[1:], fe0[:-1])
+        np.testing.assert_array_equal(fr1[1:], fr0[:-1])
+
+        # Pure market_amount mode ignores margin and detects turnover surge strictly causally
+        amt = np.full((n_t, 5), 1e8, dtype=np.float64) * (1.0 + rng.normal(0.0, 0.02, size=(n_t, 5)))
+        amt[82] *= 3.0
+        fe_amt, fr_amt = compute_liquidity_regime_signals(
+            n_t, mode="market_amount", amount=amt, z_window=60, min_periods=20, market_amount_ignite_z=1.5
+        )
+        self.assertTrue(bool(fe_amt[82]))
+        self.assertFalse(np.any(fr_amt))
+
+        # Off mode & missing-data fallback must return all-False cleanly
+        fe_off, fr_off = compute_liquidity_regime_signals(n_t, mode="off", margin_balance=m_bal, margin_buy=m_buy)
+        self.assertFalse(np.any(fe_off) or np.any(fr_off))
+        fe_none, fr_none = compute_liquidity_regime_signals(n_t, mode="margin_open")
+        self.assertFalse(np.any(fe_none) or np.any(fr_none))
+
+    def test_regime_state_machine_liquidity_fast_exit_and_frozen_scaling(self) -> None:
+        w = np.full((5, 2), 0.5, dtype=np.float64)
+        bear = np.array([False, True, True, True, False])
+        april = np.array([False, False, False, True, False])
+        fast_exit = np.array([False, False, True, True, False])
+        frozen = np.array([False, False, False, False, True])
+
+        out = apply_regime_state_machine(
+            w,
+            bear,
+            april_mask=april,
+            april_scale=0.0,
+            bear_fast_exit=fast_exit,
+            frozen_liquidity=frozen,
+            frozen_scale=0.5,
+        )
+        # Day 0: normal (1.0); Day 1: bear (0.0); Day 2: bear fast-exit (1.0);
+        # Day 3: April still overrides to 0.0; Day 4: frozen liquidity (0.5)
+        np.testing.assert_allclose(out.sum(axis=1), np.array([1.0, 0.0, 1.0, 0.0, 0.5]), atol=1e-12)
+
+    def test_build_macro_shield_honors_inv_vol_weighting(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from myquant.equities import SmallCapMLConfig, build_macro_shield
+
+        dates = pd.date_range("2024-01-02", periods=90, freq="B", tz="UTC")
+        rng = np.random.default_rng(42)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for code in DOMESTIC_MACRO_ETFS:
+                # Make 511260.SH low-vol steady uptrend and 159981.SZ high-vol strong uptrend
+                if code == "511260.SH":
+                    r = np.full(len(dates), 0.0008) + rng.normal(0.0, 0.001, size=len(dates))
+                elif code == "159981.SZ":
+                    r = np.full(len(dates), 0.0040) + rng.normal(0.0, 0.020, size=len(dates))
+                else:
+                    r = np.full(len(dates), -0.0010)
+                nav = np.cumprod(1.0 + r)
+                df = pd.DataFrame(
+                    {
+                        "unit_nav": nav,
+                        "tr_ret": r,
+                        "tr_nav": nav,
+                        "mkt_open": nav,
+                        "mkt_close": nav,
+                        "premium_pct": np.zeros(len(dates)),
+                    },
+                    index=pd.DatetimeIndex(dates, name="datetime"),
+                )
+                df.to_parquet(tmp_dir / f"{code}.parquet", engine="pyarrow")
+
+            cfg_ew = SmallCapMLConfig(
+                macro_etf_dir=tmp_dir, shield_pool="domestic_plus_energy", shield_weighting="ew"
+            )
+            cfg_iv = SmallCapMLConfig(
+                macro_etf_dir=tmp_dir, shield_pool="domestic_plus_energy", shield_weighting="inv_vol"
+            )
+            _, w_ew, _ = build_macro_shield(dates, cfg_ew)
+            _, w_iv, _ = build_macro_shield(dates, cfg_iv)
+            # In inv_vol mode, low-vol Treasury receives strictly higher weight than high-vol Energy Chemical
+            self.assertAlmostEqual(float(w_ew["511260.SH"].iloc[-1]), 0.5, places=6)
+            self.assertGreater(float(w_iv["511260.SH"].iloc[-1]), float(w_iv["159981.SZ"].iloc[-1]))
+
+    def test_export_latest_rebalance_signals_combines_equity_and_shield(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from myquant.equities import SmallCapMLConfig, SmallCapMLResult, export_latest_rebalance_signals
+
+        dates = pd.date_range("2025-01-02", periods=2, freq="B", tz="UTC")
+        eq_w = np.array([[0.0, 0.0], [0.25, 0.25]], dtype=np.float64)
+        sh_w = pd.DataFrame({"511260.SH": [1.0, 0.6], "518880.SH": [0.0, 0.4]}, index=dates)
+        res = SmallCapMLResult(
+            config=SmallCapMLConfig(),
+            dates=dates,
+            symbols=["000001.SZ", "000002.SZ"],
+            daily=pd.DataFrame(index=dates),
+            equity_weights=eq_w,
+            shield_weights=sh_w,
+            metrics_full={},
+            metrics_is={},
+            metrics_oos={},
+            metrics_equity_only={},
+            yearly_returns=pd.Series(dtype=float),
+            annual_turnover=0.0,
+            orders_per_week=0.0,
+            model_ic_summary=pd.DataFrame(),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_csv = Path(tmp) / "latest_target_weights.csv"
+            df = export_latest_rebalance_signals(res, out_csv)
+            self.assertTrue(out_csv.exists())
+            self.assertEqual(len(df), 4)
+            self.assertAlmostEqual(float(df["target_weight"].sum()), 1.0, places=6)
+            etf_map = dict(zip(df.loc[df["asset_type"] == "macro_etf", "symbol"], df.loc[df["asset_type"] == "macro_etf", "target_weight"]))
+            self.assertAlmostEqual(etf_map["511260.SH"], 0.30, places=6)
+            self.assertAlmostEqual(etf_map["518880.SH"], 0.20, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

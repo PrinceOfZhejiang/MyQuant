@@ -11,7 +11,7 @@ import pandas as pd
 from scipy.special import logit, ndtri
 
 from myquant.equities.config import SmallCapMLConfig
-from myquant.equities.features import fast_cs_rank, safe_row_mean
+from myquant.equities.features import PackedFeatureMatrix, fast_cs_rank, safe_row_mean
 
 
 def build_open_to_open_target(
@@ -115,7 +115,7 @@ def build_beta_ind_residual_target(
 
 
 def gather_causal_training_samples(
-    feat_stack: np.ndarray,
+    feat_stack: np.ndarray | PackedFeatureMatrix,
     train_mask: np.ndarray,
     tgt: np.ndarray,
     vol20: np.ndarray,
@@ -136,6 +136,7 @@ def gather_causal_training_samples(
     tr_start = max(0, tr_end - train_window)
     tr_days = np.arange(tr_start, tr_end, stride)
 
+    is_packed = isinstance(feat_stack, PackedFeatureMatrix)
     x_list: list[np.ndarray] = []
     y_raw_list: list[np.ndarray] = []
     y_shp_list: list[np.ndarray] = []
@@ -143,10 +144,23 @@ def gather_causal_training_samples(
     grp_list: list[int] = []
 
     for td in tr_days:
-        idx = np.flatnonzero(train_mask[td] & np.isfinite(tgt[td]))
-        n = len(idx)
-        if n < min_daily_obs:
-            continue
+        if is_packed:
+            a, b = int(feat_stack.offsets[td]), int(feat_stack.offsets[td + 1])
+            if b - a < min_daily_obs:
+                continue
+            cols = feat_stack.col_s[a:b]
+            ok = train_mask[td, cols] & np.isfinite(tgt[td, cols])
+            n = int(np.sum(ok))
+            if n < min_daily_obs:
+                continue
+            idx = cols[ok]
+            x_day = feat_stack.values[a:b][ok]
+        else:
+            idx = np.flatnonzero(train_mask[td] & np.isfinite(tgt[td]))
+            n = len(idx)
+            if n < min_daily_obs:
+                continue
+            x_day = feat_stack[td, idx, :]
         yd = tgt[td, idx]
         y_exc = np.clip(yd - np.mean(yd), -0.20, 0.30)
 
@@ -156,7 +170,7 @@ def gather_causal_training_samples(
         y_shp = np.clip(y_shp_raw - np.mean(y_shp_raw), -4.5, 5.5)
 
         decay = float(np.exp(-np.log(2.0) * float(tr_end - td) / half_life))
-        x_list.append(feat_stack[td, idx, :])
+        x_list.append(x_day)
         y_raw_list.append(y_exc)
         y_shp_list.append(y_shp)
         w_row_list.append(np.full(n, decay, dtype=np.float64))
@@ -184,8 +198,50 @@ def _compute_refit_boundaries(dates: pd.DatetimeIndex, refit_months: int) -> lis
     return refit_starts
 
 
+def _predict_step_models(
+    X_stack: np.ndarray | PackedFeatureMatrix,
+    pred_mask: np.ndarray,
+    step_models: dict[str, list[lgb.Booster]],
+    out: dict[str, np.ndarray],
+    t_start: int,
+    t_end: int,
+    num_threads: int,
+) -> None:
+    """Predict walk-forward block `[t_start, t_end)` on dense or packed feature storage."""
+    if isinstance(X_stack, PackedFeatureMatrix):
+        a0, a1 = int(X_stack.offsets[t_start]), int(X_stack.offsets[t_end])
+        if a1 <= a0:
+            return
+        Xt_blk = X_stack.values[a0:a1]
+        for key, bs in step_models.items():
+            pred = np.zeros(a1 - a0, dtype=np.float64)
+            for b in bs:
+                pred += b.predict(Xt_blk, num_threads=num_threads)
+            pred32 = (pred / float(len(bs))).astype(np.float32)
+            for t in range(t_start, t_end):
+                ta, tb = int(X_stack.offsets[t]), int(X_stack.offsets[t + 1])
+                if tb <= ta:
+                    continue
+                cols = X_stack.col_s[ta:tb]
+                ok = pred_mask[t, cols]
+                if np.any(ok):
+                    out[key][t, cols[ok]] = pred32[ta - a0 : tb - a0][ok]
+        return
+
+    for t in range(t_start, t_end):
+        idx = np.flatnonzero(pred_mask[t])
+        if len(idx) == 0:
+            continue
+        Xt = X_stack[t, idx, :]
+        for key, bs in step_models.items():
+            pred = np.zeros(len(idx), dtype=np.float64)
+            for b in bs:
+                pred += b.predict(Xt, num_threads=num_threads)
+            out[key][t, idx] = (pred / float(len(bs))).astype(np.float32)
+
+
 def run_walkforward_gbdt(
-    X_stack: np.ndarray,
+    X_stack: np.ndarray | PackedFeatureMatrix,
     train_mask: np.ndarray,
     pred_mask: np.ndarray,
     targets: dict[int, np.ndarray],
@@ -265,15 +321,22 @@ def run_walkforward_gbdt(
             X, y_raw, y_shp, w_row, _ = packed
             seeds = tuple(101 + k * 7 + h + 402 * s for s in range(n_seeds))
 
+            ds = lgb.Dataset(
+                X,
+                label=y_raw,
+                weight=w_row,
+                params={"max_bin": 63, "verbose": -1, "num_threads": num_threads},
+                free_raw_data=False,
+            ).construct()
             for obj_nm in objs:
                 if obj_nm == "huber_raw":
-                    ds = lgb.Dataset(X, label=y_raw, weight=w_row, free_raw_data=False)
+                    ds.set_label(y_raw)
                     p_obj = {**base_p, "objective": "huber", "alpha": 0.06}
                 elif obj_nm == "l2_raw":
-                    ds = lgb.Dataset(X, label=y_raw, weight=w_row, free_raw_data=False)
+                    ds.set_label(y_raw)
                     p_obj = {**base_p, "objective": "regression"}
                 elif obj_nm == "l2_shp":
-                    ds = lgb.Dataset(X, label=y_shp, weight=w_row, free_raw_data=False)
+                    ds.set_label(y_shp)
                     p_obj = {**base_p, "objective": "regression"}
                 else:
                     raise ValueError(f"Unknown GBDT objective: {obj_nm}")
@@ -286,19 +349,10 @@ def run_walkforward_gbdt(
                     for sd in seeds
                 ]
                 step_models[f"{obj_nm}_h{h}"] = bs
-                del ds
+            del ds
 
         if step_models:
-            for t in range(max(t0, predict_start_idx), t1):
-                idx = np.flatnonzero(pred_mask[t])
-                if len(idx) == 0:
-                    continue
-                Xt = X_stack[t, idx, :]
-                for key, bs in step_models.items():
-                    pred = np.zeros(len(idx), dtype=np.float64)
-                    for b in bs:
-                        pred += b.predict(Xt, num_threads=num_threads)
-                    out[key][t, idx] = (pred / float(len(bs))).astype(np.float32)
+            _predict_step_models(X_stack, pred_mask, step_models, out, max(t0, predict_start_idx), t1, num_threads)
 
         if verbose and ((k + 1) % 9 == 0 or k == n_steps - 1):
             print(
@@ -311,7 +365,7 @@ def run_walkforward_gbdt(
 
 
 def run_walkforward_asym_binary_gbdt(
-    X_stack: np.ndarray,
+    X_stack: np.ndarray | PackedFeatureMatrix,
     train_mask: np.ndarray,
     pred_mask: np.ndarray,
     targets: dict[int, np.ndarray],
@@ -403,8 +457,15 @@ def run_walkforward_asym_binary_gbdt(
                 pos += g
 
             seeds = tuple(307 + k * 7 + h + 402 * s for s in range(n_seeds))
+            ds = lgb.Dataset(
+                X,
+                label=y_top15,
+                weight=w_row,
+                params={"max_bin": 63, "verbose": -1, "num_threads": num_threads},
+                free_raw_data=False,
+            ).construct()
             for hd, y_bin in (("top15", y_top15), ("bot20", y_bot20)):
-                ds = lgb.Dataset(X, label=y_bin, weight=w_row, free_raw_data=False)
+                ds.set_label(y_bin)
                 bs = [
                     lgb.train(
                         {**base_p, "seed": sd, "feature_fraction_seed": sd, "bagging_seed": sd},
@@ -414,19 +475,10 @@ def run_walkforward_asym_binary_gbdt(
                     for sd in seeds
                 ]
                 step_models[f"{hd}_h{h}"] = bs
-                del ds
+            del ds
 
         if step_models:
-            for t in range(max(t0, predict_start_idx), t1):
-                idx = np.flatnonzero(pred_mask[t])
-                if len(idx) == 0:
-                    continue
-                Xt = X_stack[t, idx, :]
-                for key, bs in step_models.items():
-                    pred = np.zeros(len(idx), dtype=np.float64)
-                    for b in bs:
-                        pred += b.predict(Xt, num_threads=num_threads)
-                    out[key][t, idx] = (pred / float(len(bs))).astype(np.float32)
+            _predict_step_models(X_stack, pred_mask, step_models, out, max(t0, predict_start_idx), t1, num_threads)
 
         if verbose and ((k + 1) % 9 == 0 or k == n_steps - 1):
             print(
@@ -492,7 +544,7 @@ def probit_rank_score(score: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def train_smallcap_ml_ensemble(
-    X_features: np.ndarray,
+    X_features: np.ndarray | PackedFeatureMatrix,
     sc40_mask: np.ndarray,
     targets: dict[int, np.ndarray],
     vol20: np.ndarray,
@@ -503,6 +555,9 @@ def train_smallcap_ml_ensemble(
     verbose: bool = True,
 ) -> dict[str, np.ndarray]:
     """Train the 3 orthogonal tree models serially and compute the Probit ensemble score."""
+    lgbm_ff = 0.45 if cfg.feature_set == "extended" else 0.50
+    et_ff = 0.35 if cfg.feature_set == "extended" else 0.40
+
     if verbose:
         print("[1/3] Training lgbm_regression (shallow regularized GBDT, beta+industry residual)...", flush=True)
     p_lgbm = run_walkforward_gbdt(
@@ -518,7 +573,7 @@ def train_smallcap_ml_ensemble(
         max_depth=3,
         num_leaves=12,
         min_data_in_leaf=200,
-        feature_fraction=0.50,
+        feature_fraction=lgbm_ff,
         lambda_l2=120.0,
         n_rounds=105,
         n_seeds=cfg.n_seeds,
@@ -547,7 +602,7 @@ def train_smallcap_ml_ensemble(
         max_depth=4,
         num_leaves=16,
         min_data_in_leaf=250,
-        feature_fraction=0.40,
+        feature_fraction=et_ff,
         lambda_l2=150.0,
         n_rounds=130,
         n_seeds=cfg.n_seeds,
@@ -580,7 +635,7 @@ def train_smallcap_ml_ensemble(
         max_depth=4,
         num_leaves=16,
         min_data_in_leaf=250,
-        feature_fraction=0.40,
+        feature_fraction=et_ff,
         lambda_l2=150.0,
         n_rounds=130,
         n_seeds=cfg.n_seeds,

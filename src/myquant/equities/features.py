@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import gc
 
 import numpy as np
@@ -100,6 +101,32 @@ SMALLCAP_FEATURE_NAMES: list[str] = (
     + FUNDAMENTAL_ACCEL_FEATURES
 )
 
+EXTENDED_REALWORLD_FEATURES: list[str] = [
+    "pit_bp_calc",
+    "ind_rel_val_bp",
+    "ind_rel_val_sp",
+    "ind_rel_val_ep",
+    "ind_rel_pit_cash_conv",
+    "ind_rel_pit_roe_ann",
+    "inv_peg",
+    "pit_npm_chg_yoy",
+    "pit_np_yoy",
+    "pit_np_qoq",
+    "pit_rev_qoq",
+    "pit_prof_streak",
+    "pit_cash_conv",
+    "log_days_since_ipo",
+    "neg_lhb_inst_20d",
+    "neg_lhb_total_heat_20d",
+    "is_main_board",
+    "neg_turn_spike_20_60",
+    "ind_rel_neg_vol_20d",
+    "ind_rel_neg_turn_20d",
+    "amt_stability_20d",
+]
+
+EXTENDED_SMALLCAP_FEATURE_NAMES: list[str] = SMALLCAP_FEATURE_NAMES + EXTENDED_REALWORLD_FEATURES
+
 
 def safe_row_mean(arr2d: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """Compute row-wise mean over valid entries within `mask`, returning 0.0 on empty rows."""
@@ -128,6 +155,28 @@ def fast_cs_rank(
         counts = np.sum(valid, axis=1, keepdims=True)
         ranks = np.where(valid & (counts > 0), ranks / np.where(counts > 0, counts, 1.0), np.nan)
     return ranks
+
+
+def fast_cs_industry_rank(
+    arr: np.ndarray,
+    mask: np.ndarray,
+    ind_codes: np.ndarray,
+    n_ind: int,
+    *,
+    min_obs: int = 5,
+) -> np.ndarray:
+    """Cross-sectional percentile rank computed strictly within each industry per date."""
+    out = np.full(arr.shape, np.nan, dtype=np.float64)
+    for g in range(n_ind):
+        cols = np.flatnonzero(ind_codes == g)
+        if len(cols) < min_obs:
+            continue
+        sub = arr[:, cols]
+        sub_m = mask[:, cols] & np.isfinite(sub)
+        rk = fast_cs_rank(sub, mask=sub_m, pct=True)
+        cnt = np.sum(sub_m, axis=1, keepdims=True)
+        out[:, cols] = np.where(cnt >= min_obs, rk, np.nan)
+    return out
 
 
 def fast_rowwise_corr(x: np.ndarray, y: np.ndarray, *, min_obs: int = 20) -> np.ndarray:
@@ -587,17 +636,39 @@ def compute_price_volume_microstructure_factors(
     return f
 
 
-def build_smallcap_feature_tensor(
+@dataclass(frozen=True)
+class PackedFeatureMatrix:
+    """Low-RAM CSR-packed feature matrix storing only active mask cells (4x smaller than dense 3D)."""
+
+    values: np.ndarray
+    offsets: np.ndarray
+    row_t: np.ndarray
+    col_s: np.ndarray
+    shape_ts: tuple[int, int]
+    feature_names: tuple[str, ...]
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.shape_ts[0], self.shape_ts[1], int(self.values.shape[1]))
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.values.nbytes + self.offsets.nbytes + self.row_t.nbytes + self.col_s.nbytes)
+
+
+def _populate_smallcap_features(
+    write_col,
     panel_data: dict[str, np.ndarray],
     hetero_data: dict[str, np.ndarray],
     hetero_extra_data: dict[str, np.ndarray],
     base_mask: np.ndarray,
     sc40_mask: np.ndarray,
     pv_mv: np.ndarray,
-) -> np.ndarray:
-    """Build staged low-RAM float32 (T, N, 64) causal feature tensor ranked inside `sc40_mask`."""
+    *,
+    feature_set: str = "core",
+) -> None:
+    """Compute staged causal features and invoke `write_col(col_idx, arr2d, rank_cs=...)`."""
     n_t, n_s = base_mask.shape
-    X = np.empty((n_t, n_s, len(SMALLCAP_FEATURE_NAMES)), dtype=np.float32)
     pv_idx = {fn: j for j, fn in enumerate(PRICE_VOLUME_BASE_FEATURES)}
 
     # Stage 1a: core price-volume factors (26), written and freed before trend factors
@@ -605,14 +676,14 @@ def build_smallcap_feature_tensor(
     d_pv["val_circ_mv"] = pv_mv
     f_base = compute_price_volume_base_factors(d_pv, base_mask)
     for fn in list(f_base):
-        X[:, :, pv_idx[fn]] = fast_cs_rank(f_base.pop(fn), mask=sc40_mask, pct=True).astype(np.float32)
+        write_col(pv_idx[fn], f_base.pop(fn), rank_cs=True)
     del f_base
     gc.collect()
 
     # Stage 1b: trend and industry-momentum factors (7)
     f_trend = compute_price_volume_trend_factors(d_pv, base_mask)
     for fn in list(f_trend):
-        X[:, :, pv_idx[fn]] = fast_cs_rank(f_trend.pop(fn), mask=sc40_mask, pct=True).astype(np.float32)
+        write_col(pv_idx[fn], f_trend.pop(fn), rank_cs=True)
     del f_trend
     gc.collect()
 
@@ -620,7 +691,7 @@ def build_smallcap_feature_tensor(
     f_micro = compute_price_volume_microstructure_factors(d_pv, base_mask)
     for j, fn in enumerate(PRICE_VOLUME_MICROSTRUCTURE_FEATURES):
         arr = f_micro.pop(fn).astype(np.float64)
-        X[:, :, 52 + j] = fast_cs_rank(arr, mask=sc40_mask & np.isfinite(arr), pct=True).astype(np.float32)
+        write_col(52 + j, arr, rank_cs=True)
         del arr
     del f_micro, d_pv
     gc.collect()
@@ -630,10 +701,7 @@ def build_smallcap_feature_tensor(
     sparse_set = set(EARNINGS_FORECAST_SPARSE_FEATURES)
     for j, fn in enumerate(FUNDAMENTAL_BASE_FEATURES):
         arr = val_map.pop(fn) if fn in val_map else hetero_data[fn].astype(np.float64)
-        if fn in sparse_set:
-            X[:, :, 33 + j] = arr.astype(np.float32)
-        else:
-            X[:, :, 33 + j] = fast_cs_rank(arr, mask=sc40_mask & np.isfinite(arr), pct=True).astype(np.float32)
+        write_col(33 + j, arr, rank_cs=(fn not in sparse_set))
         del arr
     del val_map
     gc.collect()
@@ -655,9 +723,228 @@ def build_smallcap_feature_tensor(
     del mv_safe
     for j, fn in enumerate(FUNDAMENTAL_ACCEL_FEATURES):
         arr = pit_extra_map.pop(fn)
-        X[:, :, 60 + j] = fast_cs_rank(arr, mask=sc40_mask & np.isfinite(arr), pct=True).astype(np.float32)
+        write_col(60 + j, arr, rank_cs=True)
         del arr
     del pit_extra_map
     gc.collect()
 
+    if feature_set == "core":
+        return
+
+    # Stage 5: 21 validated real-world features (within-industry ranks, PIT B/P, QoQ growth,
+    # contrarian Dragon-Tiger mania, IPO age, turnover spikes, and amount stability)
+    ext_idx = {fn: 64 + j for j, fn in enumerate(EXTENDED_REALWORLD_FEATURES)}
+    sw_l1 = panel_data["sw_l1"]
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
+
+    def _put_ext(fn: str, arr: np.ndarray, *, rank_cs: bool = True) -> None:
+        write_col(ext_idx[fn], arr if rank_cs else np.where(sc40_mask, arr, np.nan), rank_cs=rank_cs)
+
+    # 5a. Within-industry valuation yields, inv_peg, listing age, and board indicator
+    val_map2 = compute_core_valuation_factors(panel_data)
+    _put_ext("ind_rel_val_bp", fast_cs_industry_rank(val_map2["val_bp"], sc40_mask, ind_codes, n_ind), rank_cs=False)
+    _put_ext("ind_rel_val_sp", fast_cs_industry_rank(val_map2["val_sp"], sc40_mask, ind_codes, n_ind), rank_cs=False)
+    _put_ext("ind_rel_val_ep", fast_cs_industry_rank(val_map2["val_ep_ttm"], sc40_mask, ind_codes, n_ind), rank_cs=False)
+    del val_map2
+
+    if "val_peg" in panel_data:
+        peg = panel_data["val_peg"].astype(np.float64)
+        inv_peg = np.where(
+            np.isfinite(peg) & (peg > 0.05) & (peg < 20.0),
+            1.0 / np.where(peg > 0.05, peg, 1.0),
+            np.nan,
+        )
+        del peg
+    else:
+        inv_peg = np.full((n_t, n_s), np.nan, dtype=np.float64)
+    _put_ext("inv_peg", inv_peg, rank_cs=True)
+    del inv_peg
+
+    if "days_since_ipo" in panel_data:
+        ipo = panel_data["days_since_ipo"].astype(np.float64)
+        _put_ext("log_days_since_ipo", np.log(np.maximum(ipo, 1.0)), rank_cs=True)
+        del ipo
+    else:
+        _put_ext("log_days_since_ipo", np.full((n_t, n_s), np.nan, dtype=np.float64), rank_cs=False)
+
+    if "board" in panel_data:
+        is_main = np.broadcast_to((panel_data["board"] == "main").astype(np.float64)[None, :], (n_t, n_s))
+    else:
+        is_main = np.ones((n_t, n_s), dtype=np.float64)
+    _put_ext("is_main_board", is_main, rank_cs=False)
+    del is_main
+    gc.collect()
+
+    # 5b. Within-industry volatility/turnover, turnover spike penalty, and amount stability
+    traded = panel_data["traded"].astype(bool)
+    ret_a = np.where(traded & np.isfinite(panel_data["returns"]), panel_data["returns"].astype(np.float64), np.nan)
+    vol20 = rolling_std(ret_a, 20, min_p=10)
+    _put_ext("ind_rel_neg_vol_20d", fast_cs_industry_rank(-vol20, sc40_mask, ind_codes, n_ind), rank_cs=False)
+    del ret_a, vol20
+
+    turn_raw = panel_data["turnover_rate"].astype(np.float64)
+    turn_a = np.where(traded & np.isfinite(turn_raw) & (turn_raw > 0.0), turn_raw, np.nan)
+    del turn_raw
+    turn_m20 = rolling_mean(turn_a, 20, min_p=10)
+    _put_ext("ind_rel_neg_turn_20d", fast_cs_industry_rank(-turn_m20, sc40_mask, ind_codes, n_ind), rank_cs=False)
+    turn_m60 = rolling_mean(turn_a, 60, min_p=30)
+    turn_max20 = rolling_max(turn_a, 20, min_p=10)
+    neg_turn_spike = -np.log(
+        np.where((turn_max20 > 0.0) & (turn_m60 > 0.0), turn_max20 / np.where(turn_m60 > 0.0, turn_m60, 1.0), np.nan)
+    )
+    _put_ext("neg_turn_spike_20_60", neg_turn_spike, rank_cs=True)
+    del turn_a, turn_m20, turn_m60, turn_max20, neg_turn_spike
+
+    amt_raw = panel_data["amount"].astype(np.float64)
+    log_amt = np.where(
+        traded & np.isfinite(amt_raw) & (amt_raw > 0.0),
+        np.log(np.where(amt_raw > 0.0, amt_raw, 1.0)),
+        np.nan,
+    )
+    del amt_raw
+    _put_ext("amt_stability_20d", -rolling_std(log_amt, 20, min_p=10), rank_cs=True)
+    del log_amt
+    gc.collect()
+
+    # 5c. Unused PIT fundamental growth, profitability streak, cash conversion, and contrarian LHB mania
+    def _opt_arr(store: dict[str, np.ndarray], key: str) -> np.ndarray:
+        return store[key].astype(np.float64) if key in store else np.full((n_t, n_s), np.nan, dtype=np.float64)
+
+    _put_ext(
+        "ind_rel_pit_roe_ann",
+        fast_cs_industry_rank(_opt_arr(hetero_data, "pit_roe_ann"), sc40_mask, ind_codes, n_ind),
+        rank_cs=False,
+    )
+    _put_ext("pit_np_yoy", _opt_arr(hetero_data, "pit_np_yoy"), rank_cs=True)
+    _put_ext("pit_np_qoq", _opt_arr(hetero_data, "pit_np_qoq"), rank_cs=True)
+    _put_ext("pit_rev_qoq", _opt_arr(hetero_data, "pit_rev_qoq"), rank_cs=True)
+
+    lhb_i20 = _opt_arr(hetero_data, "lhb_inst_net_20d")
+    lhb_hm20 = _opt_arr(hetero_data, "lhb_neg_hotmoney_20d")
+    _put_ext("neg_lhb_inst_20d", -lhb_i20, rank_cs=True)
+    if "lhb_inst_net_20d" in hetero_data or "lhb_neg_hotmoney_20d" in hetero_data:
+        neg_lhb_heat = -(np.abs(np.nan_to_num(lhb_i20, nan=0.0)) + np.abs(np.nan_to_num(lhb_hm20, nan=0.0)))
+        _put_ext("neg_lhb_total_heat_20d", neg_lhb_heat, rank_cs=True)
+        del neg_lhb_heat
+    else:
+        _put_ext("neg_lhb_total_heat_20d", np.full((n_t, n_s), np.nan, dtype=np.float64), rank_cs=False)
+    del lhb_i20, lhb_hm20
+
+    close_p = panel_data["close"].astype(np.float64)
+    bvps = _opt_arr(hetero_extra_data, "pit_bvps")
+    pit_bp = np.where((bvps > 0.0) & (close_p > 0.0), bvps / np.where(close_p > 0.0, close_p, 1.0), np.nan)
+    _put_ext("pit_bp_calc", pit_bp, rank_cs=True)
+    del close_p, bvps, pit_bp
+
+    cash_conv = _opt_arr(hetero_extra_data, "pit_cash_conv")
+    _put_ext("pit_cash_conv", cash_conv, rank_cs=True)
+    _put_ext("ind_rel_pit_cash_conv", fast_cs_industry_rank(cash_conv, sc40_mask, ind_codes, n_ind), rank_cs=False)
+    del cash_conv
+
+    _put_ext("pit_npm_chg_yoy", _opt_arr(hetero_extra_data, "pit_npm_chg_yoy"), rank_cs=True)
+    _put_ext("pit_prof_streak", _opt_arr(hetero_extra_data, "pit_prof_streak"), rank_cs=True)
+    gc.collect()
+
+
+def build_smallcap_feature_tensor(
+    panel_data: dict[str, np.ndarray],
+    hetero_data: dict[str, np.ndarray],
+    hetero_extra_data: dict[str, np.ndarray],
+    base_mask: np.ndarray,
+    sc40_mask: np.ndarray,
+    pv_mv: np.ndarray,
+    *,
+    feature_set: str = "core",
+) -> np.ndarray:
+    """Build dense float32 `(T, N, F)` causal feature tensor ranked inside `sc40_mask`.
+
+    Supports `feature_set="core"` (64 features) and `feature_set="extended"` (85 features).
+    """
+    if feature_set not in ("core", "extended"):
+        raise ValueError(f"Unsupported feature_set: {feature_set}")
+    n_t, n_s = base_mask.shape
+    names = EXTENDED_SMALLCAP_FEATURE_NAMES if feature_set == "extended" else SMALLCAP_FEATURE_NAMES
+    X = np.empty((n_t, n_s, len(names)), dtype=np.float32)
+
+    def _write_dense(col_idx: int, arr2d: np.ndarray, *, rank_cs: bool = True) -> None:
+        if rank_cs:
+            X[:, :, col_idx] = fast_cs_rank(arr2d, mask=sc40_mask & np.isfinite(arr2d), pct=True).astype(np.float32)
+        else:
+            X[:, :, col_idx] = arr2d.astype(np.float32)
+
+    _populate_smallcap_features(
+        _write_dense,
+        panel_data,
+        hetero_data,
+        hetero_extra_data,
+        base_mask,
+        sc40_mask,
+        pv_mv,
+        feature_set=feature_set,
+    )
     return X
+
+
+def build_packed_smallcap_features(
+    panel_data: dict[str, np.ndarray],
+    hetero_data: dict[str, np.ndarray],
+    hetero_extra_data: dict[str, np.ndarray],
+    base_mask: np.ndarray,
+    sc40_mask: np.ndarray,
+    pv_mv: np.ndarray,
+    *,
+    feature_set: str = "extended",
+) -> PackedFeatureMatrix:
+    """Build low-RAM packed float32 feature matrix storing only active `sc40_mask` rows."""
+    if feature_set not in ("core", "extended"):
+        raise ValueError(f"Unsupported feature_set: {feature_set}")
+    names = tuple(EXTENDED_SMALLCAP_FEATURE_NAMES if feature_set == "extended" else SMALLCAP_FEATURE_NAMES)
+    n_t = sc40_mask.shape[0]
+    row_t, col_s = np.nonzero(sc40_mask)
+    counts = np.sum(sc40_mask, axis=1, dtype=np.int64)
+    offsets = np.zeros(n_t + 1, dtype=np.int64)
+    np.cumsum(counts, out=offsets[1:])
+    n_valid = len(row_t)
+    values = np.empty((n_valid, len(names)), dtype=np.float32)
+
+    def _write_packed(col_idx: int, arr2d: np.ndarray, *, rank_cs: bool = True) -> None:
+        vals = arr2d[row_t, col_s].astype(np.float64)
+        if not rank_cs:
+            values[:, col_idx] = vals.astype(np.float32)
+            return
+        out_col = np.full(n_valid, np.nan, dtype=np.float32)
+        for t in range(n_t):
+            a, b = int(offsets[t]), int(offsets[t + 1])
+            if b <= a:
+                continue
+            v = vals[a:b]
+            ok = np.isfinite(v)
+            cnt = int(np.sum(ok))
+            if cnt == 0:
+                continue
+            safe = np.where(ok, v, np.inf)
+            order = np.argsort(safe, kind="mergesort")
+            ranks = np.empty(b - a, dtype=np.float64)
+            ranks[order] = np.arange(1, b - a + 1, dtype=np.float64) / float(cnt)
+            out_col[a:b] = np.where(ok, ranks, np.nan).astype(np.float32)
+        values[:, col_idx] = out_col
+
+    _populate_smallcap_features(
+        _write_packed,
+        panel_data,
+        hetero_data,
+        hetero_extra_data,
+        base_mask,
+        sc40_mask,
+        pv_mv,
+        feature_set=feature_set,
+    )
+    return PackedFeatureMatrix(
+        values=values,
+        offsets=offsets,
+        row_t=row_t.astype(np.int32),
+        col_s=col_s.astype(np.int32),
+        shape_ts=sc40_mask.shape,
+        feature_names=names,
+    )

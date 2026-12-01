@@ -8,8 +8,11 @@ from typing import Literal
 
 from myquant.core.utils import PROJECT_ROOT
 
+FeatureSet = Literal["core", "extended"]
+LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
 ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend"]
 ShieldExecution = Literal["market_open", "tr_nav"]
+ShieldWeighting = Literal["ew", "inv_vol"]
 
 DEFAULT_EQUITY_DATA_DIR = PROJECT_ROOT / "data" / "processed" / "equities"
 DEFAULT_MACRO_ETF_DIR = PROJECT_ROOT / "data" / "raw" / "etfs" / "macro"
@@ -41,6 +44,9 @@ class SmallCapMLConfig:
     max_recent_limit_ups_5d: int = 2
     exclude_yjyg_landmine: bool = True
 
+    # Feature specification: "extended" (85 real-world features) or "core" (64 baseline features)
+    feature_set: FeatureSet = "extended"
+
     # Walk-forward 3-model ensemble weights:
     # (lgbm_regression, extratrees_regression, extratrees_asymmetric_classifier)
     model_weights: tuple[float, float, float] = (0.35, 0.35, 0.30)
@@ -61,13 +67,22 @@ class SmallCapMLConfig:
     max_ind_weight: float = 0.30
     check_every: int = 1
 
-    # Market bear-regime filter & April earnings shield
+    # Market bear-regime filter, April earnings shield, and causal liquidity state machine
     bear_min_dwell: int = 3
     april_scale: float = 0.0
+    liquidity_regime_mode: LiquidityRegimeMode = "margin_open"
+    liquidity_z_window: int = 120
+    liquidity_ignite_z: float = 1.8
+    market_amount_ignite_z: float = 1.5
+    liquidity_capitulation_margin_chg20: float = -0.05
+    liquidity_capitulation_rebound_z: float = 0.5
+    liquidity_frozen_z: float = -1.0
+    liquidity_frozen_scale: float = 0.5
 
     # Pure-domestic macro ETF defensive shield
-    shield_pool: ShieldPool = "domestic_core"
+    shield_pool: ShieldPool = "domestic_plus_energy"
     shield_exec: ShieldExecution = "market_open"
+    shield_weighting: ShieldWeighting = "inv_vol"
     shield_top_k: int = 2
     shield_hold_buf: int = 3
     shield_rebal_weeks: int = 2
@@ -93,6 +108,8 @@ class SmallCapMLConfig:
             raise ValueError("min_close must be positive")
         if not (0.0 < self.smallcap_mv_pct <= 1.0):
             raise ValueError("smallcap_mv_pct must lie in (0, 1]")
+        if self.feature_set not in ("core", "extended"):
+            raise ValueError(f"Unsupported feature_set: {self.feature_set}")
         if len(self.model_weights) != 3 or abs(sum(self.model_weights) - 1.0) > 1e-6:
             raise ValueError("model_weights must be a 3-tuple summing to 1.0")
         if len(self.horizons) != len(self.horizon_weights) or abs(sum(self.horizon_weights) - 1.0) > 1e-6:
@@ -105,10 +122,18 @@ class SmallCapMLConfig:
             raise ValueError("refit_months must be >= 1 and train_window >= 160")
         if self.n_seeds < 1 or self.num_threads < 1:
             raise ValueError("n_seeds and num_threads must be >= 1")
+        if self.liquidity_regime_mode not in ("margin_open", "margin_lag1", "market_amount", "off"):
+            raise ValueError(f"Unsupported liquidity_regime_mode: {self.liquidity_regime_mode}")
+        if self.liquidity_z_window < 20:
+            raise ValueError("liquidity_z_window must be >= 20")
+        if not (0.0 <= self.liquidity_frozen_scale <= 1.0):
+            raise ValueError("liquidity_frozen_scale must lie in [0, 1]")
         if self.shield_pool not in ("domestic_core", "domestic_plus_energy", "bond_gold_trend"):
             raise ValueError(f"Unsupported shield_pool: {self.shield_pool}")
         if self.shield_exec not in ("market_open", "tr_nav"):
             raise ValueError(f"Unsupported shield_exec: {self.shield_exec}")
+        if self.shield_weighting not in ("ew", "inv_vol"):
+            raise ValueError(f"Unsupported shield_weighting: {self.shield_weighting}")
 
     @property
     def effective_shield_cost_bps(self) -> float:

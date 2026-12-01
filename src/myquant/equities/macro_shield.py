@@ -201,6 +201,84 @@ def compute_bear_regime(
     )
 
 
+def compute_liquidity_regime_signals(
+    n_days: int,
+    *,
+    mode: str = "margin_open",
+    margin_balance: np.ndarray | None = None,
+    margin_buy: np.ndarray | None = None,
+    amount: np.ndarray | None = None,
+    traded: np.ndarray | None = None,
+    z_window: int = 120,
+    min_periods: int = 40,
+    ignite_z: float = 1.8,
+    market_amount_ignite_z: float = 1.5,
+    capitulation_margin_chg20: float = -0.05,
+    capitulation_rebound_z: float = 0.5,
+    frozen_z: float = -1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute strictly causal `(bear_fast_exit, frozen_liquidity)` A-share liquidity signals.
+
+    Modes:
+    - `"margin_open"`: Uses day-t exchange margin_buy / margin_balance (published ~08:30 AM BJT
+      on day t+1, strictly prior to 09:30 next_open execution).
+    - `"margin_lag1"`: Applies an extra 1-day publication lag for ultra-conservative alignment.
+    - `"market_amount"`: Pure 15:00 close total market turnover ignition (zero margin dependency).
+    - `"off"`: Disabled (returns all-False masks).
+    """
+    bear_fast_exit = np.zeros(n_days, dtype=bool)
+    frozen_liquidity = np.zeros(n_days, dtype=bool)
+    if mode == "off" or n_days == 0:
+        return bear_fast_exit, frozen_liquidity
+    if mode not in ("margin_open", "margin_lag1", "market_amount"):
+        raise ValueError(f"Unsupported liquidity_regime_mode: {mode}")
+
+    mp = min(z_window, max(10, min_periods))
+
+    if mode == "market_amount":
+        if amount is None:
+            return bear_fast_exit, frozen_liquidity
+        amt_arr = np.asarray(amount, dtype=np.float64)
+        if traded is not None:
+            tot_amt = np.nansum(np.where(np.asarray(traded, dtype=bool), amt_arr, 0.0), axis=1)
+        else:
+            tot_amt = np.nansum(np.where(np.isfinite(amt_arr) & (amt_arr > 0.0), amt_arr, 0.0), axis=1)
+        log_amt = pd.Series(tot_amt).where(tot_amt > 0.0, np.nan).apply(np.log)
+        mu = log_amt.rolling(z_window, min_periods=mp).mean()
+        sd = log_amt.rolling(z_window, min_periods=mp).std()
+        amt_z = ((log_amt - mu) / sd.replace(0.0, np.nan)).to_numpy(dtype=np.float64)
+        bear_fast_exit = np.isfinite(amt_z) & (amt_z > market_amount_ignite_z)
+        return bear_fast_exit, frozen_liquidity
+
+    if margin_balance is None or margin_buy is None:
+        return bear_fast_exit, frozen_liquidity
+
+    m_bal = pd.Series(np.asarray(margin_balance, dtype=np.float64)).replace(0.0, np.nan)
+    m_buy = pd.Series(np.asarray(margin_buy, dtype=np.float64))
+    ratio = m_buy / m_bal
+    mu = ratio.rolling(z_window, min_periods=mp).mean()
+    sd = ratio.rolling(z_window, min_periods=mp).std()
+    mbuy_z = (ratio - mu) / sd.replace(0.0, np.nan)
+    margin_chg20 = m_bal / m_bal.shift(20) - 1.0
+
+    if mode == "margin_lag1":
+        mbuy_z = mbuy_z.shift(1)
+        margin_chg20 = margin_chg20.shift(1)
+
+    z_arr = mbuy_z.to_numpy(dtype=np.float64)
+    chg_arr = margin_chg20.to_numpy(dtype=np.float64)
+    ignite = np.isfinite(z_arr) & (z_arr > ignite_z)
+    cap_rebound = (
+        np.isfinite(chg_arr)
+        & (chg_arr < capitulation_margin_chg20)
+        & np.isfinite(z_arr)
+        & (z_arr > capitulation_rebound_z)
+    )
+    bear_fast_exit = ignite | cap_rebound
+    frozen_liquidity = np.isfinite(z_arr) & (z_arr < frozen_z)
+    return bear_fast_exit, frozen_liquidity
+
+
 def build_bond_gold_trend_shield(
     bond_r: np.ndarray,
     gold_r: np.ndarray,
@@ -422,7 +500,7 @@ def build_macro_shield(
         ma_w=cfg.shield_ma_window,
         entry_prem_cap=cfg.shield_entry_prem_cap,
         hold_prem_cap=cfg.shield_hold_prem_cap,
-        weighting="ew",
+        weighting=cfg.shield_weighting,
     )
     ret_exec = ret_oo if cfg.shield_exec == "market_open" else ret_tr
     sh_ret, ann_to = simulate_etf_shield(w_df, ret_exec, cost_bps=cost_bps)

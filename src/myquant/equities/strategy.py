@@ -15,7 +15,7 @@ from myquant.core.panel import MarketPanel
 from myquant.core.utils import ensure_utc
 from myquant.equities.config import SmallCapMLConfig
 from myquant.equities.features import (
-    build_smallcap_feature_tensor,
+    build_packed_smallcap_features,
     fast_cs_rank,
     fast_rowwise_corr,
     rolling_mean,
@@ -23,6 +23,7 @@ from myquant.equities.features import (
 from myquant.equities.macro_shield import (
     build_macro_shield,
     compute_bear_regime,
+    compute_liquidity_regime_signals,
     overlay_idle_cash_with_etf,
 )
 from myquant.equities.models import (
@@ -192,12 +193,22 @@ def apply_regime_state_machine(
     *,
     april_mask: np.ndarray | None = None,
     april_scale: float = 0.0,
+    bear_fast_exit: np.ndarray | None = None,
+    frozen_liquidity: np.ndarray | None = None,
+    frozen_scale: float = 0.5,
 ) -> np.ndarray:
-    """Scale equity exposure to 0 during bear regime and by `april_scale` during April."""
+    """Scale equity exposure by bear regime, April filter, and causal liquidity signals."""
+    effective_bear = (
+        np.asarray(bear_mask, dtype=bool) & (~np.asarray(bear_fast_exit, dtype=bool))
+        if bear_fast_exit is not None
+        else np.asarray(bear_mask, dtype=bool)
+    )
     scale = np.ones(equity_weights.shape[0], dtype=np.float64)
+    if frozen_liquidity is not None:
+        scale = np.where(np.asarray(frozen_liquidity, dtype=bool), float(frozen_scale), scale)
     if april_mask is not None:
-        scale = np.where(april_mask, april_scale, scale)
-    scale = np.where(bear_mask, 0.0, scale)
+        scale = np.where(np.asarray(april_mask, dtype=bool), float(april_scale), scale)
+    scale = np.where(effective_bear, 0.0, scale)
     return equity_weights * scale[:, None]
 
 
@@ -305,12 +316,50 @@ def run_smallcap_ml_backtest(
 
     if verbose:
         print(
-            f"Starting small-cap ML backtest (shield={cfg.shield_pool}, exec={cfg.shield_exec}, "
-            f"eval={cfg.eval_start}..{cfg.eval_end or 'latest'}, n_seeds={cfg.n_seeds})...",
+            f"Starting small-cap ML backtest (features={cfg.feature_set}, "
+            f"liquidity={cfg.liquidity_regime_mode}, shield={cfg.shield_pool}/{cfg.shield_weighting}, "
+            f"exec={cfg.shield_exec}, eval={cfg.eval_start}..{cfg.eval_end or 'latest'}, "
+            f"n_seeds={cfg.n_seeds})...",
             flush=True,
         )
 
-    panel_data, hetero_data, hetero_extra_data, all_dates = load_equity_research_data(cfg)
+    for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required equity research file not found: {p}")
+
+    needed_panel_keys = {
+        "dates_ns",
+        "symbols",
+        "sw_l1",
+        "board",
+        "days_since_ipo",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "returns",
+        "volatility",
+        "traded",
+        "eligible",
+        "turnover_rate",
+        "outstanding_share",
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "margin_balance",
+        "margin_buy",
+        "bench_000852_SH",
+        "bench_932000_CSI",
+    }
+    with np.load(cfg.panel_path, allow_pickle=False) as zp:
+        panel_data = {k: zp[k] for k in zp.files if k in needed_panel_keys}
+    all_dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
     symbols = [str(s) for s in panel_data["symbols"]]
     sw_l1 = panel_data["sw_l1"]
     uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
@@ -331,34 +380,47 @@ def run_smallcap_ml_backtest(
         0 if start_ts <= pd.Timestamp("2018-01-01", tz="UTC") else max(0, first_eval_idx - 35)
     )
 
-    # 1. Strictly causal universe (zero static ST lookahead)
-    univ: CausalUniverseMasks = build_causal_liquid_universe(
-        panel_data, hetero_data, hetero_extra_data, all_dates, cfg
-    )
-    if verbose:
-        print(
-            f"  Causal tradable small-cap universe avg size: "
-            f"{univ.tradable_universe[eval_mask].sum(axis=1).mean():.0f} stocks/day "
-            f"({time.time() - t0:.1f}s)",
-            flush=True,
+    # 1-2. Stream hetero archives lazily (zero full-archive decompression into RAM)
+    with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(
+        cfg.hetero_extra_path, allow_pickle=True
+    ) as zh2:
+        univ: CausalUniverseMasks = build_causal_liquid_universe(
+            panel_data, zh1, zh2, all_dates, cfg
+        )
+        if verbose:
+            print(
+                f"  Causal tradable small-cap universe avg size: "
+                f"{univ.tradable_universe[eval_mask].sum(axis=1).mean():.0f} stocks/day "
+                f"({time.time() - t0:.1f}s)",
+                flush=True,
+            )
+
+        X_features = build_packed_smallcap_features(
+            panel_data,
+            zh1,
+            zh2,
+            univ.base_liquid,
+            univ.smallcap_pool,
+            univ.pv_mv,
+            feature_set=cfg.feature_set,
         )
 
-    # 2. Staged low-RAM 64-feature float32 tensor
-    X_features = build_smallcap_feature_tensor(
-        panel_data,
-        hetero_data,
-        hetero_extra_data,
-        univ.base_liquid,
-        univ.smallcap_pool,
-        univ.pv_mv,
-    )
-    del hetero_data, hetero_extra_data
-    for unused_key in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb", "val_ps", "val_pcf", "val_peg"):
+    for unused_key in (
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "board",
+        "days_since_ipo",
+    ):
         panel_data.pop(unused_key, None)
     gc.collect()
     if verbose:
         print(
-            f"  Feature tensor ready: shape={X_features.shape}, size={X_features.nbytes / 1e9:.2f} GB "
+            f"  Feature matrix ready: shape={X_features.shape}, size={X_features.nbytes / 1e9:.2f} GB "
             f"({time.time() - t0:.1f}s)",
             flush=True,
         )
@@ -398,7 +460,7 @@ def run_smallcap_ml_backtest(
     oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
     model_ic_df = _summarize_model_ics(scores, univ.smallcap_pool, tgt_o10, ind_o10, eval_mask, is_slice, oos_slice)
 
-    # 5. Daily buffered top-K portfolio + bear regime + April shield
+    # 5. Daily buffered top-K portfolio + bear regime + April shield + causal liquidity regime
     sc_ensemble = scores["probit_ensemble"]
     sc_smooth = rolling_mean(sc_ensemble, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sc_ensemble
     w_topk = build_buffered_topk_weights(
@@ -421,9 +483,32 @@ def run_smallcap_ml_backtest(
         univ.limit_down,
         min_dwell=cfg.bear_min_dwell,
     )
+    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+        len(all_dates),
+        mode=cfg.liquidity_regime_mode,
+        margin_balance=panel_data.get("margin_balance"),
+        margin_buy=panel_data.get("margin_buy"),
+        amount=panel_data.get("amount"),
+        traded=traded,
+        z_window=cfg.liquidity_z_window,
+        ignite_z=cfg.liquidity_ignite_z,
+        market_amount_ignite_z=cfg.market_amount_ignite_z,
+        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
+        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
+        frozen_z=cfg.liquidity_frozen_z,
+    )
     is_april = np.asarray(all_dates.month == 4, dtype=bool)
-    active_eq = (~in_bear) & ((~is_april) | (cfg.april_scale > 0.0))
-    w_final = apply_regime_state_machine(w_topk, in_bear, april_mask=is_april, april_scale=cfg.april_scale)
+    effective_bear = in_bear & (~bear_fast_exit)
+    active_eq = (~effective_bear) & ((~is_april) | (cfg.april_scale > 0.0))
+    w_final = apply_regime_state_machine(
+        w_topk,
+        in_bear,
+        april_mask=is_april,
+        april_scale=cfg.april_scale,
+        bear_fast_exit=bear_fast_exit,
+        frozen_liquidity=frozen_liq,
+        frozen_scale=cfg.liquidity_frozen_scale,
+    )
 
     # 6. Realistic A-share equity simulation (next_open, 100-share lots, ADV cap, causal limits)
     bench_1000 = panel_data["bench_000852_SH"][eval_mask] if "bench_000852_SH" in panel_data else None
@@ -482,6 +567,9 @@ def run_smallcap_ml_backtest(
             "equity_nav": np.cumprod(1.0 + eq_ret),
             "total_nav": np.cumprod(1.0 + tot_ret),
             "in_bear": in_bear[eval_mask],
+            "bear_fast_exit": bear_fast_exit[eval_mask],
+            "effective_bear": effective_bear[eval_mask],
+            "frozen_liquidity": frozen_liq[eval_mask],
             "is_april": is_april[eval_mask],
             "active_equity": active_eq[eval_mask],
         },
@@ -501,18 +589,7 @@ def run_smallcap_ml_backtest(
 
     sh_weights_eval = sh_weights_all.loc[eval_dates].copy()
 
-    if save_dir is not None:
-        out_dir = Path(save_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        daily.to_csv(out_dir / "smallcap_ml_daily_nav.csv")
-        yr_ret.to_frame().to_csv(out_dir / "smallcap_ml_yearly_returns.csv")
-        sh_weights_eval.to_csv(out_dir / "smallcap_ml_shield_weights.csv")
-        model_ic_df.to_csv(out_dir / "smallcap_ml_model_ic.csv", index=False)
-
-    if verbose:
-        print(f"Small-cap ML backtest completed in {time.time() - t0:.1f}s.", flush=True)
-
-    return SmallCapMLResult(
+    result = SmallCapMLResult(
         config=cfg,
         dates=eval_dates,
         symbols=symbols,
@@ -528,3 +605,72 @@ def run_smallcap_ml_backtest(
         orders_per_week=orders_wk,
         model_ic_summary=model_ic_df,
     )
+
+    if save_dir is not None:
+        out_dir = Path(save_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        daily.to_csv(out_dir / "smallcap_ml_daily_nav.csv")
+        yr_ret.to_frame().to_csv(out_dir / "smallcap_ml_yearly_returns.csv")
+        sh_weights_eval.to_csv(out_dir / "smallcap_ml_shield_weights.csv")
+        model_ic_df.to_csv(out_dir / "smallcap_ml_model_ic.csv", index=False)
+        export_latest_rebalance_signals(result, out_dir / "latest_target_weights.csv")
+
+    if verbose:
+        print(f"Small-cap ML backtest completed in {time.time() - t0:.1f}s.", flush=True)
+
+    return result
+
+
+def export_latest_rebalance_signals(
+    result: SmallCapMLResult,
+    output_path: Path | str | None = None,
+    *,
+    min_weight: float = 1e-4,
+) -> pd.DataFrame:
+    """Export latest trading day combined equity + macro ETF target weights for execution or paper trading."""
+    if len(result.dates) == 0:
+        df = pd.DataFrame(columns=["signal_date", "symbol", "asset_type", "target_weight"])
+        if output_path is not None:
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            df.to_csv(output_path, index=False)
+        return df
+
+    last_date = result.dates[-1].strftime("%Y-%m-%d")
+    eq_w = np.asarray(result.equity_weights[-1], dtype=np.float64)
+    eq_w = np.where(np.isfinite(eq_w) & (eq_w > min_weight), eq_w, 0.0)
+    eq_sum = float(np.sum(eq_w))
+    idle_cash = max(0.0, 1.0 - eq_sum)
+
+    rows: list[dict[str, object]] = []
+    for idx in np.flatnonzero(eq_w > min_weight):
+        rows.append(
+            {
+                "signal_date": last_date,
+                "symbol": result.symbols[int(idx)],
+                "asset_type": "equity",
+                "target_weight": round(float(eq_w[int(idx)]), 6),
+            }
+        )
+
+    if idle_cash > min_weight and not result.shield_weights.empty:
+        sh_row = result.shield_weights.iloc[-1]
+        for sym, w_val in sh_row.items():
+            eff_w = idle_cash * float(w_val)
+            if np.isfinite(eff_w) and eff_w > min_weight:
+                rows.append(
+                    {
+                        "signal_date": last_date,
+                        "symbol": str(sym),
+                        "asset_type": "macro_etf",
+                        "target_weight": round(eff_w, 6),
+                    }
+                )
+
+    df = pd.DataFrame(rows, columns=["signal_date", "symbol", "asset_type", "target_weight"])
+    if not df.empty:
+        df = df.sort_values(["asset_type", "target_weight"], ascending=[True, False]).reset_index(drop=True)
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(out_p, index=False)
+    return df

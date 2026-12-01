@@ -19,10 +19,28 @@ def parse_args() -> argparse.Namespace:
         description="Run causal China A-share small-cap ML equity backtest with domestic macro ETF shield."
     )
     parser.add_argument(
+        "--features",
+        choices=("extended", "core"),
+        default="extended",
+        help="Feature set: extended (85 real-world features) or core (64 baseline features).",
+    )
+    parser.add_argument(
+        "--liquidity-mode",
+        choices=("margin_open", "margin_lag1", "market_amount", "off"),
+        default="margin_open",
+        help="Causal A-share liquidity regime mode (default: margin_open).",
+    )
+    parser.add_argument(
         "--shield",
-        choices=("domestic_core", "domestic_plus_energy", "bond_gold_trend"),
-        default="domestic_core",
-        help="Macro ETF defensive shield pool (default: domestic_core).",
+        choices=("domestic_plus_energy", "domestic_core", "bond_gold_trend"),
+        default="domestic_plus_energy",
+        help="Macro ETF defensive shield pool (default: domestic_plus_energy).",
+    )
+    parser.add_argument(
+        "--shield-weighting",
+        choices=("inv_vol", "ew"),
+        default="inv_vol",
+        help="Macro ETF shield allocation weighting (default: inv_vol).",
     )
     parser.add_argument(
         "--exec",
@@ -38,11 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-close", type=float, default=2.5, help="Min stock close price in RMB.")
     parser.add_argument("--slippage-bps", type=float, default=8.0, help="One-way equity slippage in bps.")
     parser.add_argument("--n-seeds", type=int, default=2, help="Random seeds per LightGBM refit.")
+    parser.add_argument("--num-threads", type=int, default=4, help="LightGBM worker threads.")
     parser.add_argument(
         "--save-dir",
         type=Path,
         default=DEFAULT_EQUITY_OUTPUT_DIR,
-        help="Output directory for daily NAV and summary CSVs.",
+        help="Output directory for daily NAV, latest signals, and summary CSVs.",
     )
     parser.add_argument("--no-save", action="store_true", help="Do not write output CSV files.")
     return parser.parse_args()
@@ -59,8 +78,12 @@ def main() -> None:
         eval_end=args.end,
         min_amt_20d=args.min_amt,
         min_close=args.min_close,
+        feature_set=args.features,
+        liquidity_regime_mode=args.liquidity_mode,
         n_seeds=args.n_seeds,
+        num_threads=args.num_threads,
         shield_pool=args.shield,
+        shield_weighting=args.shield_weighting,
         shield_exec=args.shield_exec,
         initial_capital=args.capital,
         slippage_bps=args.slippage_bps,
@@ -72,7 +95,10 @@ def main() -> None:
     pd.set_option("display.width", 180)
 
     print("\n" + "=" * 110)
-    print(f"SMALL-CAP ML (BUFFERED TOP-{cfg.top_k} + {cfg.shield_pool} [{cfg.shield_exec}]) - MODEL O10 RANKIC")
+    print(
+        f"SMALL-CAP ML ({cfg.feature_set} | {cfg.liquidity_regime_mode} | "
+        f"{cfg.shield_pool}/{cfg.shield_weighting} [{cfg.shield_exec}]) - MODEL O10 RANKIC"
+    )
     print("=" * 110)
     print(res.model_ic_summary.to_string(index=False))
 
@@ -97,11 +123,11 @@ def main() -> None:
     print("CALENDAR YEAR RETURNS (%)")
     print("=" * 110)
     yr_df = pd.DataFrame([res.yearly_returns.to_dict()])
-    yr_df.insert(0, "Strategy", f"smallcap_ml_{cfg.shield_pool}")
+    yr_df.insert(0, "Strategy", f"smallcap_ml_{cfg.feature_set}_{cfg.shield_pool}")
     print(yr_df.to_string(index=False))
 
     if save_dir is not None:
-        print(f"\nSaved backtest CSV artifacts to: {save_dir}")
+        print(f"\nSaved backtest CSVs and latest_target_weights.csv to: {save_dir}")
 
 
 if __name__ == "__main__":
