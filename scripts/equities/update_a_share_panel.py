@@ -445,6 +445,11 @@ def update_macro_etf_parquets(
         add_df.index.name = "datetime"
         merged = pd.concat([old_df, add_df], axis=0)
         merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        # Normalize mixed datetime.date / str / NaN object columns so pyarrow never fails
+        merged["净值日期"] = pd.DatetimeIndex(merged.index).strftime("%Y-%m-%d").astype(str)
+        for col in merged.columns:
+            if col in ("申购状态", "赎回状态") or merged[col].dtype == object:
+                merged[col] = merged[col].fillna("").astype(str)
         tmp_pq = path.with_suffix(".tmp.parquet")
         merged.to_parquet(tmp_pq, engine="pyarrow")
         os.replace(tmp_pq, path)
