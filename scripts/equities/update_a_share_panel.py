@@ -1,0 +1,1112 @@
+"""Gap-aware incremental updater for MyQuant A-share research panels and macro ETF parquets.
+
+Designed to run identically on both Kaggle Notebooks and local machines:
+1. `--check-connectivity`: 10-second probe of all domestic A-share data endpoints
+   (Sina, EastMoney, SSE/SZSE Margin, Macro ETF NAV, PIT Financials/YJYG/GDHS/LHB).
+2. Automatic gap detection: inspects the last date stored in `research_panel_2018_2026.npz`
+   and backfills ALL missing trading days up to the latest completed A-share session
+   (whether 1 day, 5 days, or 1 month behind).
+3. Same-day margin patch: if the panel already has yesterday's OHLCV but official
+   exchange margin (`margin_balance`, `margin_buy`) was still NaN (e.g. run at night),
+   a morning run at 08:50-09:05 BJT patches yesterday's margin in seconds.
+4. Atomic `.tmp.npz -> os.replace` writes so interrupted runs never corrupt existing data.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+import gc
+import json
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+import akshare as ak
+import numpy as np
+import pandas as pd
+
+from myquant.core.data_loader import fetch_akshare_history, normalize_ohlcv
+from myquant.equities.config import (
+    DEFAULT_EQUITY_DATA_DIR,
+    DEFAULT_MACRO_ETF_DIR,
+)
+from myquant.equities.data import BENCHMARK_INDICES, fetch_a_share_index_history
+from myquant.equities.macro_shield import DOMESTIC_MACRO_ETFS
+from myquant.equities.universe import build_causal_limit_masks
+
+DEFAULT_PANEL_PATH = DEFAULT_EQUITY_DATA_DIR / "research_panel_2018_2026.npz"
+DEFAULT_HETERO_PATH = DEFAULT_EQUITY_DATA_DIR / "hetero_pit_factors_2018_2026.npz"
+DEFAULT_HETERO_EXTRA_PATH = DEFAULT_EQUITY_DATA_DIR / "hetero_pit_extra_2018_2026.npz"
+
+BENCHMARK_KEY_MAP: dict[str, str] = {
+    "000300.SH": "bench_000300_SH",
+    "000905.SH": "bench_000905_SH",
+    "000852.SH": "bench_000852_SH",
+    "932000.CSI": "bench_932000_CSI",
+    "000001.SH": "bench_000001_SH",
+    "399006.SZ": "bench_399006_SZ",
+}
+
+BJT = timezone(timedelta(hours=8))
+
+
+def _now_bjt() -> datetime:
+    return datetime.now(BJT)
+
+
+def _normalize_code_to_symbol(code: str, symbol_lookup: dict[str, str]) -> str | None:
+    s = str(code).strip()
+    if s in symbol_lookup:
+        return symbol_lookup[s]
+    digits = "".join(ch for ch in s if ch.isdigit()).zfill(6)
+    return symbol_lookup.get(digits)
+
+
+def _build_symbol_lookup(symbols: np.ndarray) -> tuple[dict[str, int], dict[str, str]]:
+    sym_to_idx: dict[str, int] = {}
+    code_to_sym: dict[str, str] = {}
+    for i, raw in enumerate(symbols):
+        sym = str(raw)
+        sym_to_idx[sym] = i
+        code_to_sym[sym] = sym
+        code = sym.split(".")[0]
+        code_to_sym[code] = sym
+    return sym_to_idx, code_to_sym
+
+
+def _save_npz_atomic(path: Path, payload: dict[str, np.ndarray], *, compressed: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.stem}.tmp.npz")
+    if compressed:
+        np.savez_compressed(tmp_path, **payload)
+    else:
+        np.savez(tmp_path, **payload)
+    os.replace(tmp_path, path)
+
+
+def run_connectivity_check() -> dict[str, dict[str, Any]]:
+    """Probe all domestic A-share endpoints and print a concise PASS/FAIL latency table."""
+    today = _now_bjt()
+    start_10d = (today - timedelta(days=14)).strftime("%Y%m%d")
+    end_str = today.strftime("%Y%m%d")
+    q_date = _latest_quarter_end_str(today)
+
+    probes: list[tuple[str, Any]] = [
+        (
+            "Sina A-Share OHLCV (600519.SH)",
+            lambda: fetch_akshare_history(
+                "600519.SH",
+                datetime(today.year, today.month, today.day, tzinfo=timezone.utc) - timedelta(days=14),
+                datetime(today.year, today.month, today.day, tzinfo=timezone.utc) + timedelta(days=1),
+            ),
+        ),
+        (
+            "Sina Benchmark Index (000001.SH)",
+            lambda: fetch_a_share_index_history(
+                "000001.SH",
+                datetime(today.year, today.month, today.day, tzinfo=timezone.utc) - timedelta(days=14),
+                datetime(today.year, today.month, today.day, tzinfo=timezone.utc) + timedelta(days=1),
+            ),
+        ),
+        ("EastMoney A-Share Spot + Valuation", lambda: ak.stock_zh_a_spot_em()),
+        ("SSE Official Margin (stock_margin_sse)", lambda: ak.stock_margin_sse(start_date=start_10d, end_date=end_str)),
+        ("SZSE Official Margin (stock_margin_szse)", lambda: ak.stock_margin_szse(date=(today - timedelta(days=3)).strftime("%Y%m%d"))),
+        ("SSE Jin10 Mirror Margin (stock_margin_sse_js)", lambda: ak.stock_margin_sse_js()),
+        ("EastMoney Margin Summary (stock_margin_account_info)", lambda: ak.stock_margin_account_info()),
+        (
+            "EastMoney Macro ETF Hist (511260)",
+            lambda: ak.fund_etf_hist_em(symbol="511260", period="daily", start_date=start_10d, end_date=end_str, adjust=""),
+        ),
+        (
+            "EastMoney Macro ETF NAV (511260)",
+            lambda: ak.fund_open_fund_info_em(symbol="511260", indicator="单位净值走势"),
+        ),
+        (f"EastMoney PIT Earnings Report ({q_date})", lambda: ak.stock_yjbb_em(date=q_date)),
+        ("EastMoney Shareholder Count (gdhs)", lambda: ak.stock_zh_a_gdhs(symbol="最新")),
+        ("EastMoney LHB Inst Stats", lambda: ak.stock_lhb_jgmmtj_em(start_date=start_10d, end_date=end_str)),
+    ]
+
+    print("=" * 96)
+    print(f"MYQUANT DOMESTIC A-SHARE CONNECTIVITY CHECK (BJT: {today.strftime('%Y-%m-%d %H:%M:%S')})")
+    print("=" * 96)
+    results: dict[str, dict[str, Any]] = {}
+    for name, fn in probes:
+        t0 = time.perf_counter()
+        try:
+            df = fn()
+            dt_s = time.perf_counter() - t0
+            n_rows = int(len(df)) if df is not None else 0
+            status = "PASS" if n_rows > 0 else "EMPTY"
+            results[name] = {"status": status, "rows": n_rows, "sec": round(dt_s, 2)}
+            print(f"  [{status:<5s}] {name:<48s} | rows={n_rows:<6d} | {dt_s:5.2f}s", flush=True)
+        except Exception as exc:
+            dt_s = time.perf_counter() - t0
+            err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            results[name] = {"status": "FAIL", "error": err, "sec": round(dt_s, 2)}
+            print(f"  [FAIL ] {name:<48s} | {dt_s:5.2f}s | {err}", flush=True)
+    print("=" * 96)
+    return results
+
+
+def _latest_quarter_end_str(dt: datetime) -> str:
+    y, m = dt.year, dt.month
+    if m <= 3:
+        return f"{y - 1}1231"
+    if m <= 6:
+        return f"{y}0331"
+    if m <= 9:
+        return f"{y}0630"
+    return f"{y}0930"
+
+
+def _recent_quarter_ends(dt: datetime, n: int = 2) -> list[str]:
+    q_ends = ["0331", "0630", "0930", "1231"]
+    cands: list[str] = []
+    for y in (dt.year, dt.year - 1):
+        for q in reversed(q_ends):
+            s = f"{y}{q}"
+            if pd.Timestamp(s) <= pd.Timestamp(dt.strftime("%Y%m%d")):
+                cands.append(s)
+    return cands[:n]
+
+
+def _default_target_date_bjt() -> pd.Timestamp:
+    """Latest completed A-share trading session date (before 15:15 BJT -> yesterday)."""
+    now = _now_bjt()
+    if now.hour < 15 or (now.hour == 15 and now.minute < 15):
+        d = (now - timedelta(days=1)).date()
+    else:
+        d = now.date()
+    return pd.Timestamp(d, tz="UTC")
+
+
+def _discover_missing_trading_dates(
+    last_panel_date: pd.Timestamp,
+    target_end: pd.Timestamp,
+) -> tuple[list[pd.Timestamp], dict[str, pd.DataFrame]]:
+    """Query benchmark index history to discover exact completed A-share trading days after last_panel_date."""
+    start_dt = (last_panel_date - timedelta(days=5)).to_pydatetime()
+    end_dt = (target_end + timedelta(days=1)).to_pydatetime()
+    bench_dfs: dict[str, pd.DataFrame] = {}
+
+    for sym in BENCHMARK_INDICES:
+        try:
+            df = fetch_a_share_index_history(sym, start_dt, end_dt)
+            if df is not None and not df.empty:
+                bench_dfs[sym] = df
+        except Exception as exc:
+            print(f"[WARN] Benchmark fetch failed for {sym}: {exc}", flush=True)
+
+    cal_df = bench_dfs.get("000001.SH") or bench_dfs.get("000300.SH")
+    if cal_df is None or cal_df.empty:
+        # Fallback to liquid blue-chip Sina daily bar calendar
+        cal_df = normalize_ohlcv(fetch_akshare_history("600519.SH", start_dt, end_dt))
+    if cal_df is None or cal_df.empty:
+        return [], bench_dfs
+
+    idx = pd.DatetimeIndex(cal_df.index)
+    idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    idx = idx.normalize().unique().sort_values()
+    missing = [d for d in idx if last_panel_date < d <= target_end]
+    return missing, bench_dfs
+
+
+def update_macro_etf_parquets(
+    etf_dir: Path,
+    target_end: pd.Timestamp,
+) -> dict[str, str]:
+    """Incrementally update all 7 pure-domestic macro ETF parquets with price + NAV + premium."""
+    etf_dir.mkdir(parents=True, exist_ok=True)
+    last_dates: dict[str, str] = {}
+    end_str = target_end.strftime("%Y%m%d")
+
+    for sym in DOMESTIC_MACRO_ETFS:
+        path = etf_dir / f"{sym}.parquet"
+        code = sym.split(".")[0]
+        old_df = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+        if not old_df.empty:
+            if not isinstance(old_df.index, pd.DatetimeIndex):
+                old_df.index = pd.to_datetime(old_df["净值日期"])
+            old_df.index = (
+                old_df.index.tz_localize("UTC")
+                if old_df.index.tz is None
+                else old_df.index.tz_convert("UTC")
+            )
+            old_df = old_df.sort_index()
+            last_dt = old_df.index[-1]
+        else:
+            last_dt = pd.Timestamp("2017-01-01", tz="UTC")
+
+        start_str = (last_dt - timedelta(days=10)).strftime("%Y%m%d")
+        try:
+            px_raw = ak.fund_etf_hist_em(
+                symbol=code, period="daily", start_date=start_str, end_date=end_str, adjust=""
+            )
+            nav_raw = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
+            acc_raw = ak.fund_open_fund_info_em(symbol=code, indicator="累计净值走势")
+        except Exception as exc:
+            print(f"[WARN] Macro ETF update failed for {sym}: {exc}", flush=True)
+            if not old_df.empty:
+                last_dates[sym] = str(old_df.index[-1].date())
+            continue
+
+        if px_raw is None or px_raw.empty:
+            if not old_df.empty:
+                last_dates[sym] = str(old_df.index[-1].date())
+            continue
+
+        px = px_raw.rename(
+            columns={"日期": "dt", "开盘": "mkt_open", "收盘": "mkt_close", "成交量": "mkt_volume"}
+        )
+        px["dt"] = pd.to_datetime(px["dt"]).dt.tz_localize("UTC").dt.normalize()
+        px = px[["dt", "mkt_open", "mkt_close", "mkt_volume"]].drop_duplicates("dt").set_index("dt").sort_index()
+        for c in ("mkt_open", "mkt_close", "mkt_volume"):
+            px[c] = pd.to_numeric(px[c], errors="coerce")
+
+        nav = pd.DataFrame()
+        if nav_raw is not None and not nav_raw.empty:
+            nav = nav_raw.rename(columns={"净值日期": "dt", "单位净值": "unit_nav", "日增长率": "daily_ret_pct"})
+            nav["dt"] = pd.to_datetime(nav["dt"]).dt.tz_localize("UTC").dt.normalize()
+            nav = nav[["dt", "unit_nav", "daily_ret_pct"]].drop_duplicates("dt").set_index("dt").sort_index()
+            nav["unit_nav"] = pd.to_numeric(nav["unit_nav"], errors="coerce")
+            nav["daily_ret_pct"] = pd.to_numeric(nav["daily_ret_pct"], errors="coerce")
+
+        acc = pd.Series(dtype=float)
+        if acc_raw is not None and not acc_raw.empty:
+            acc_df = acc_raw.rename(columns={"净值日期": "dt", "累计净值": "acc_nav"})
+            acc_df["dt"] = pd.to_datetime(acc_df["dt"]).dt.tz_localize("UTC").dt.normalize()
+            acc = pd.to_numeric(acc_df.drop_duplicates("dt").set_index("dt")["acc_nav"], errors="coerce")
+
+        new_dts = [d for d in px.index if d > last_dt and d <= target_end]
+        if not new_dts:
+            if not old_df.empty:
+                last_dates[sym] = str(old_df.index[-1].date())
+            continue
+
+        prev_tr_nav = float(old_df["tr_nav"].iloc[-1]) if (not old_df.empty and "tr_nav" in old_df.columns) else 1.0
+        rows: list[dict[str, Any]] = []
+        for d in new_dts:
+            mo = float(px.loc[d, "mkt_open"])
+            mc = float(px.loc[d, "mkt_close"])
+            mv = float(px.loc[d, "mkt_volume"])
+            unav = float(nav.loc[d, "unit_nav"]) if (not nav.empty and d in nav.index and pd.notna(nav.loc[d, "unit_nav"])) else mc
+            dret_pct = float(nav.loc[d, "daily_ret_pct"]) if (not nav.empty and d in nav.index and pd.notna(nav.loc[d, "daily_ret_pct"])) else np.nan
+            anav = float(acc.loc[d]) if (not acc.empty and d in acc.index and pd.notna(acc.loc[d])) else unav
+
+            if np.isfinite(dret_pct):
+                tr_r = dret_pct / 100.0
+            else:
+                prev_mc = float(old_df["mkt_close"].iloc[-1]) if not old_df.empty else mc
+                tr_r = (mc / prev_mc - 1.0) if prev_mc > 0.0 else 0.0
+                dret_pct = tr_r * 100.0
+            prev_tr_nav = prev_tr_nav * (1.0 + tr_r)
+            prem = (mc / unav - 1.0) if unav > 0.0 else 0.0
+            rows.append(
+                {
+                    "datetime": d,
+                    "净值日期": d.strftime("%Y-%m-%d"),
+                    "单位净值": unav,
+                    "累计净值": anav,
+                    "日增长率": dret_pct,
+                    "申购状态": "场内买入",
+                    "赎回状态": "场内卖出",
+                    "unit_nav": unav,
+                    "acc_nav": anav,
+                    "daily_ret_pct": dret_pct,
+                    "tr_ret": tr_r,
+                    "tr_nav": prev_tr_nav,
+                    "mkt_open": mo,
+                    "mkt_close": mc,
+                    "mkt_volume": mv,
+                    "premium_pct": prem,
+                }
+            )
+
+        add_df = pd.DataFrame(rows).set_index("datetime")
+        add_df.index.name = "datetime"
+        merged = pd.concat([old_df, add_df], axis=0)
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        tmp_pq = path.with_suffix(".tmp.parquet")
+        merged.to_parquet(tmp_pq, engine="pyarrow")
+        os.replace(tmp_pq, path)
+        last_dates[sym] = str(merged.index[-1].date())
+        print(f"  [ETF] {sym}: +{len(new_dts)} days -> latest {last_dates[sym]}", flush=True)
+
+    return last_dates
+
+
+def _to_1e8_rmb(val: float) -> float:
+    """Normalize RMB margin figure (Yuan vs 1e8 RMB / Yi Yuan) into 1e8 RMB units."""
+    if not np.isfinite(val):
+        return np.nan
+    return val / 1e8 if abs(val) > 1e5 else val
+
+
+def _fetch_margin_series(
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    *,
+    wait_seconds: int = 0,
+) -> pd.DataFrame:
+    """Fetch official A-share market margin prioritizing direct exchange APIs (08:30-08:45 BJT).
+
+    Priority:
+      1. Direct official exchange APIs: SSE (`stock_margin_sse`, with Jin10 `stock_margin_sse_js`
+         mirror fallback) + SZSE (`stock_margin_szse`) + optional BSE (`stock_margin_bse`).
+         These hit sse.com.cn / szse.cn / bse.cn directly and publish earliest (~08:30-08:45 BJT;
+         Friday SZSE/BSE publishes Monday morning).
+      2. EastMoney / CSDC summary (`stock_margin_account_info`, ~09:00-09:30 BJT) used only for
+         historical backfill and `avg_collateral_ratio` without overwriting fresher exchange sums.
+    """
+    window_start = start_date - timedelta(days=7)
+    s_str = window_start.strftime("%Y%m%d")
+    e_str = end_date.strftime("%Y%m%d")
+
+    def _query_sse_direct() -> pd.DataFrame:
+        sse_rows: dict[pd.Timestamp, tuple[float, float]] = {}
+        try:
+            sse_df = ak.stock_margin_sse(start_date=s_str, end_date=e_str)
+            if sse_df is not None and not sse_df.empty:
+                dt_col = next((c for c in sse_df.columns if "日期" in c), None)
+                bal_col = next((c for c in sse_df.columns if "融资余额" in c), None)
+                buy_col = next((c for c in sse_df.columns if "融资买入" in c), None)
+                if dt_col and bal_col and buy_col:
+                    for _, r in sse_df.iterrows():
+                        d = pd.to_datetime(r[dt_col], errors="coerce")
+                        if pd.isna(d):
+                            continue
+                        dt = d.tz_localize("UTC").normalize() if d.tzinfo is None else d.tz_convert("UTC").normalize()
+                        b = _to_1e8_rmb(float(pd.to_numeric(r[bal_col], errors="coerce")))
+                        m = _to_1e8_rmb(float(pd.to_numeric(r[buy_col], errors="coerce")))
+                        if np.isfinite(b) and np.isfinite(m):
+                            sse_rows[dt] = (b, m)
+        except Exception as exc:
+            print(f"[WARN] Direct SSE margin query failed: {exc}", flush=True)
+
+        # Jin10 SSE mirror fallback/supplement if SSE direct missed `end_date` or failed
+        if (end_date not in sse_rows) and hasattr(ak, "stock_margin_sse_js"):
+            try:
+                js_df = ak.stock_margin_sse_js()
+                if js_df is not None and not js_df.empty and "日期" in js_df.columns:
+                    dts = pd.to_datetime(js_df["日期"], errors="coerce")
+                    mask = dts.notna() & (dts >= window_start.tz_localize(None)) & (dts <= end_date.tz_localize(None))
+                    for _, r in js_df.loc[mask].iterrows():
+                        dt = pd.to_datetime(r["日期"]).tz_localize("UTC").normalize()
+                        if dt in sse_rows:
+                            continue
+                        b = _to_1e8_rmb(float(pd.to_numeric(r.get("融资余额"), errors="coerce")))
+                        m = _to_1e8_rmb(float(pd.to_numeric(r.get("融资买入额"), errors="coerce")))
+                        if np.isfinite(b) and np.isfinite(m):
+                            sse_rows[dt] = (b, m)
+            except Exception as exc:
+                print(f"[WARN] Jin10 SSE margin mirror failed: {exc}", flush=True)
+
+        if not sse_rows:
+            return pd.DataFrame(columns=["sse_bal", "sse_buy"])
+        df_out = pd.DataFrame(
+            [{"dt": k, "sse_bal": v[0], "sse_buy": v[1]} for k, v in sorted(sse_rows.items())]
+        ).set_index("dt")
+        return df_out
+
+    def _query_once() -> pd.DataFrame:
+        out = pd.DataFrame(columns=["margin_balance", "margin_buy", "avg_collateral_ratio"])
+
+        # 1. Direct official exchange APIs FIRST (SSE + SZSE + optional BSE, 08:30-08:45 BJT)
+        sse_df = _query_sse_direct()
+        if not sse_df.empty:
+            for d in sse_df.index:
+                d_str = d.strftime("%Y%m%d")
+                try:
+                    sz_df = ak.stock_margin_szse(date=d_str)
+                    if sz_df is None or sz_df.empty:
+                        continue
+                    sz_bal_s = pd.to_numeric(sz_df.get("融资余额"), errors="coerce").dropna()
+                    sz_buy_s = pd.to_numeric(sz_df.get("融资买入额"), errors="coerce").dropna()
+                    if sz_bal_s.empty or sz_buy_s.empty:
+                        continue
+                    sz_b = _to_1e8_rmb(float(sz_bal_s.iloc[0]))
+                    sz_m = _to_1e8_rmb(float(sz_buy_s.iloc[0]))
+                    if not (np.isfinite(sz_b) and np.isfinite(sz_m)):
+                        continue
+                except Exception:
+                    continue
+
+                bse_b = 0.0
+                bse_m = 0.0
+                if hasattr(ak, "stock_margin_bse"):
+                    try:
+                        bse_df = ak.stock_margin_bse(date=d_str)
+                        if bse_df is not None and not bse_df.empty:
+                            bb = pd.to_numeric(bse_df.get("融资余额"), errors="coerce").dropna()
+                            bm = pd.to_numeric(bse_df.get("融资买入额"), errors="coerce").dropna()
+                            if not bb.empty and np.isfinite(bb.iloc[0]):
+                                bse_b = _to_1e8_rmb(float(bb.iloc[0]))
+                            if not bm.empty and np.isfinite(bm.iloc[0]):
+                                bse_m = _to_1e8_rmb(float(bm.iloc[0]))
+                    except Exception:
+                        pass
+
+                out.loc[d, "margin_balance"] = float(sse_df.loc[d, "sse_bal"]) + sz_b + bse_b
+                out.loc[d, "margin_buy"] = float(sse_df.loc[d, "sse_buy"]) + sz_m + bse_m
+                out.loc[d, "avg_collateral_ratio"] = np.nan
+
+        # 2. EastMoney / CSDC summary for historical backfill and avg_collateral_ratio
+        try:
+            df_csdc = ak.stock_margin_account_info()
+            if df_csdc is not None and not df_csdc.empty and "日期" in df_csdc.columns:
+                df_c = df_csdc.copy()
+                df_c["dt"] = pd.to_datetime(df_c["日期"]).dt.tz_localize("UTC").dt.normalize()
+                df_c = df_c.drop_duplicates("dt").set_index("dt").sort_index()
+                c_bal = pd.to_numeric(df_c.get("融资余额"), errors="coerce").map(_to_1e8_rmb)
+                c_buy = pd.to_numeric(df_c.get("融资买入额"), errors="coerce").map(_to_1e8_rmb)
+                c_col = pd.to_numeric(df_c.get("平均维持担保比例"), errors="coerce")
+                em_df = pd.DataFrame(
+                    {"margin_balance": c_bal, "margin_buy": c_buy, "avg_collateral_ratio": c_col},
+                    index=df_c.index,
+                )
+                if out.empty:
+                    out = em_df
+                else:
+                    # Preserve fresher direct-exchange totals; fill gaps and avg_collateral_ratio from EastMoney
+                    out = out.combine_first(em_df)
+        except Exception as exc:
+            print(f"[WARN] EastMoney/CSDC margin summary failed: {exc}", flush=True)
+
+        return out.sort_index()
+
+    df_m = _query_once()
+    deadline = time.time() + max(0, int(wait_seconds))
+    while time.time() < deadline:
+        if (not df_m.empty) and (end_date in df_m.index) and pd.notna(df_m.loc[end_date, "margin_balance"]):
+            break
+        print(
+            f"  [MARGIN] Waiting for {end_date.date()} official exchange margin publication (retrying in 20s)...",
+            flush=True,
+        )
+        time.sleep(20)
+        df_m = _query_once()
+    return df_m
+
+
+def _fetch_spot_valuation_snapshot(code_to_sym: dict[str, str]) -> pd.DataFrame:
+    """Fetch single-call EastMoney A-share spot + valuation snapshot indexed by canonical symbol."""
+    try:
+        raw = ak.stock_zh_a_spot_em()
+    except Exception as exc:
+        print(f"[WARN] EastMoney spot snapshot failed: {exc}", flush=True)
+        return pd.DataFrame()
+    if raw is None or raw.empty or "代码" not in raw.columns:
+        return pd.DataFrame()
+
+    rows: dict[str, dict[str, float]] = {}
+    for _, r in raw.iterrows():
+        sym = _normalize_code_to_symbol(r["代码"], code_to_sym)
+        if sym is None:
+            continue
+        rows[sym] = {
+            "open": float(pd.to_numeric(r.get("今开"), errors="coerce")),
+            "high": float(pd.to_numeric(r.get("最高"), errors="coerce")),
+            "low": float(pd.to_numeric(r.get("最低"), errors="coerce")),
+            "close": float(pd.to_numeric(r.get("最新价"), errors="coerce")),
+            "volume": float(pd.to_numeric(r.get("成交量"), errors="coerce")) * 100.0,  # lots -> shares
+            "amount": float(pd.to_numeric(r.get("成交额"), errors="coerce")),
+            "turnover_rate": float(pd.to_numeric(r.get("换手率"), errors="coerce")),
+            "val_total_mv": float(pd.to_numeric(r.get("总市值"), errors="coerce")),
+            "val_circ_mv": float(pd.to_numeric(r.get("流通市值"), errors="coerce")),
+            "val_pe_ttm": float(pd.to_numeric(r.get("市盈率-动态"), errors="coerce")),
+            "val_pb": float(pd.to_numeric(r.get("市净率"), errors="coerce")),
+        }
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def _fetch_multiday_ohlcv(
+    symbols: list[str],
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    *,
+    max_workers: int = 8,
+) -> dict[str, pd.DataFrame]:
+    """Multi-threaded incremental Sina OHLCV fetch covering all missing trading days."""
+    s_dt = (start_date - timedelta(days=5)).to_pydatetime()
+    e_dt = (end_date + timedelta(days=1)).to_pydatetime()
+    out: dict[str, pd.DataFrame] = {}
+
+    # Warm up Sina JS engine on one symbol sequentially before spawning threads
+    if symbols:
+        try:
+            df0 = normalize_ohlcv(fetch_akshare_history(symbols[0], s_dt, e_dt))
+            if not df0.empty:
+                out[symbols[0]] = df0
+        except Exception:
+            pass
+
+    def _worker(sym: str) -> tuple[str, pd.DataFrame | None]:
+        for attempt in range(2):
+            try:
+                raw = fetch_akshare_history(sym, s_dt, e_dt)
+                df = normalize_ohlcv(raw)
+                return sym, df if not df.empty else None
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.5)
+        return sym, None
+
+    t0 = time.perf_counter()
+    rem = symbols[1:]
+    done = 1 if symbols else 0
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        futs = {pool.submit(_worker, sym): sym for sym in rem}
+        for fut in as_completed(futs):
+            sym, df = fut.result()
+            if df is not None:
+                out[sym] = df
+            done += 1
+            if done % 1000 == 0 or done == len(symbols):
+                print(
+                    f"  [OHLCV] {done}/{len(symbols)} symbols fetched ({len(out)} ok, {time.perf_counter()-t0:.1f}s)",
+                    flush=True,
+                )
+    return out
+
+
+def append_panel_rows(
+    panel_dict: dict[str, np.ndarray],
+    hetero_dict: dict[str, np.ndarray],
+    extra_dict: dict[str, np.ndarray],
+    new_dates: list[pd.Timestamp],
+    new_ohlcv: dict[str, np.ndarray],
+    *,
+    new_valuation: dict[str, np.ndarray] | None = None,
+    new_margin: dict[str, np.ndarray] | None = None,
+    new_benchmarks: dict[str, np.ndarray] | None = None,
+    hetero_updates: dict[str, np.ndarray] | None = None,
+    extra_updates: dict[str, np.ndarray] | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Pure, deterministic array merger that appends `k` new trading days with exact schema parity."""
+    k = len(new_dates)
+    if k == 0:
+        return dict(panel_dict), dict(hetero_dict), dict(extra_dict)
+
+    old_dates_ns = panel_dict["dates_ns"].astype(np.int64)
+    old_t = int(old_dates_ns.shape[0])
+    n_s = int(panel_dict["symbols"].shape[0])
+    new_ns = np.array([int(pd.Timestamp(d).tz_convert("UTC").normalize().value) for d in new_dates], dtype=np.int64)
+    all_dates_ns = np.concatenate([old_dates_ns, new_ns])
+    all_dates = pd.DatetimeIndex(pd.to_datetime(all_dates_ns, unit="ns", utc=True))
+
+    out_panel: dict[str, np.ndarray] = {}
+    for key, arr in panel_dict.items():
+        if key == "dates_ns":
+            out_panel[key] = all_dates_ns
+        elif arr.ndim == 1 and arr.shape[0] == n_s:
+            out_panel[key] = arr.copy()
+        elif arr.ndim == 1 and arr.shape[0] == old_t:
+            pad = np.full(k, np.nan, dtype=arr.dtype)
+            if new_margin and key in new_margin:
+                pad = new_margin[key].astype(arr.dtype)
+            elif new_benchmarks and key in new_benchmarks:
+                pad = new_benchmarks[key].astype(arr.dtype)
+            out_panel[key] = np.concatenate([arr, pad])
+        elif arr.ndim == 2 and arr.shape == (old_t, n_s):
+            if key in new_ohlcv:
+                pad = new_ohlcv[key].astype(arr.dtype)
+            elif new_valuation and key in new_valuation:
+                pad = new_valuation[key].astype(arr.dtype)
+            elif arr.dtype == np.bool_:
+                pad = np.zeros((k, n_s), dtype=np.bool_)
+            else:
+                pad = np.full((k, n_s), np.nan, dtype=arr.dtype)
+            out_panel[key] = np.vstack([arr, pad])
+        else:
+            out_panel[key] = arr.copy()
+
+    # Recompute derived causal fields across the newly appended tail (using prior 25-day context)
+    ctx_lo = max(0, old_t - 25)
+    close_tail = out_panel["close"][ctx_lo:].astype(np.float64)
+    open_tail = out_panel["open"][ctx_lo:].astype(np.float64)
+    high_tail = out_panel["high"][ctx_lo:].astype(np.float64)
+    low_tail = out_panel["low"][ctx_lo:].astype(np.float64)
+    vol_tail = out_panel["volume"][ctx_lo:].astype(np.float64)
+    traded_tail = np.isfinite(close_tail) & (close_tail > 0.0) & np.isfinite(vol_tail) & (vol_tail > 0.0)
+    out_panel["traded"][old_t:] = traded_tail[old_t - ctx_lo :]
+
+    prev_c = np.vstack([np.full((1, n_s), np.nan), close_tail[:-1]])
+    ret_tail = np.where(traded_tail & np.isfinite(prev_c) & (prev_c > 0.0), close_tail / prev_c - 1.0, np.nan)
+    out_panel["returns"][old_t:] = ret_tail[old_t - ctx_lo :].astype(np.float32)
+
+    # 20-day rolling volatility
+    for t_rel in range(old_t - ctx_lo, close_tail.shape[0]):
+        w_lo = max(0, t_rel - 19)
+        win = ret_tail[w_lo : t_rel + 1]
+        cnt = np.sum(np.isfinite(win), axis=0)
+        mean_w = np.sum(np.where(np.isfinite(win), win, 0.0), axis=0) / np.maximum(cnt, 1)
+        var_w = np.sum(np.where(np.isfinite(win), (win - mean_w) ** 2, 0.0), axis=0) / np.maximum(cnt - 1, 1)
+        out_panel["volatility"][ctx_lo + t_rel] = np.where(cnt >= 10, np.sqrt(np.maximum(var_w, 0.0)), np.nan).astype(np.float32)
+
+    # Increment days_since_ipo by calendar day delta from previous row
+    last_ipo_days = out_panel["days_since_ipo"][old_t - 1].astype(np.float32)
+    base_d = all_dates[old_t - 1]
+    for i, d in enumerate(new_dates):
+        delta_days = float((pd.Timestamp(d).tz_convert("UTC").normalize() - base_d).days)
+        out_panel["days_since_ipo"][old_t + i] = np.where(np.isfinite(last_ipo_days), last_ipo_days + delta_days, np.nan)
+
+    # Forward-fill outstanding_share & scale valuation if missing on new rows
+    prev_out_sh = out_panel["outstanding_share"][old_t - 1]
+    for i in range(k):
+        row_idx = old_t + i
+        cur_sh = out_panel["outstanding_share"][row_idx]
+        out_panel["outstanding_share"][row_idx] = np.where(np.isfinite(cur_sh) & (cur_sh > 0.0), cur_sh, prev_out_sh)
+        prev_out_sh = out_panel["outstanding_share"][row_idx]
+        # Fill turnover_rate if missing from volume / outstanding_share
+        cur_tr = out_panel["turnover_rate"][row_idx]
+        imp_tr = np.where(
+            out_panel["traded"][row_idx] & np.isfinite(prev_out_sh) & (prev_out_sh > 0.0),
+            out_panel["volume"][row_idx] / np.maximum(prev_out_sh, 1.0) * 100.0,
+            np.nan,
+        )
+        out_panel["turnover_rate"][row_idx] = np.where(np.isfinite(cur_tr), cur_tr, imp_tr).astype(np.float32)
+
+        # Fill missing valuation multiples proportionally by close ratio from prior day
+        c_now = out_panel["close"][row_idx].astype(np.float64)
+        c_prv = out_panel["close"][row_idx - 1].astype(np.float64)
+        ratio = np.where(np.isfinite(c_now) & np.isfinite(c_prv) & (c_prv > 0.0), c_now / c_prv, 1.0)
+        for vkey in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb", "val_ps", "val_pcf", "val_peg"):
+            if vkey in out_panel:
+                cur_v = out_panel[vkey][row_idx]
+                prv_v = out_panel[vkey][row_idx - 1].astype(np.float64)
+                scaled = (prv_v * ratio).astype(np.float32)
+                out_panel[vkey][row_idx] = np.where(np.isfinite(cur_v), cur_v, scaled)
+
+    # Recompute exact causal price limits on the tail
+    st_arr = np.broadcast_to(out_panel["is_st"].astype(bool)[None, :], close_tail.shape)
+    lu, ld, luo, ldo = build_causal_limit_masks(
+        open_tail,
+        close_tail,
+        out_panel["board"],
+        st_arr,
+        all_dates[ctx_lo:],
+        traded=traded_tail,
+    )
+    sl_new = slice(old_t - ctx_lo, None)
+    out_panel["limit_up"][old_t:] = lu[sl_new]
+    out_panel["limit_down"][old_t:] = ld[sl_new]
+    out_panel["limit_up_open"][old_t:] = luo[sl_new]
+    out_panel["limit_down_open"][old_t:] = ldo[sl_new]
+    out_panel["eligible"][old_t:] = out_panel["traded"][old_t:] & (out_panel["days_since_ipo"][old_t:] >= 60.0)
+
+    # Extend hetero_pit_factors & hetero_pit_extra (forward-fill persistent PIT states + overlay fresh events)
+    decay_zero_keys = {
+        "lhb_inst_net_5d",
+        "lhb_inst_net_20d",
+        "lhb_inst_net_60d",
+        "lhb_inst_cnt_diff_20d",
+        "lhb_neg_hotmoney_20d",
+        "pit_fresh_earn_drift",
+        "yjyg_fresh_surprise",
+        "gdhs_fresh_drop",
+    }
+
+    def _extend_hetero(src: dict[str, np.ndarray], updates: dict[str, np.ndarray] | None) -> dict[str, np.ndarray]:
+        dst: dict[str, np.ndarray] = {}
+        for key, arr in src.items():
+            if key == "dates_ns":
+                dst[key] = all_dates_ns
+            elif arr.ndim == 2 and arr.shape == (old_t, n_s):
+                if updates and key in updates:
+                    pad = updates[key].astype(arr.dtype)
+                elif key in decay_zero_keys:
+                    # Decay transient event indicators smoothly if no new event
+                    pad = np.repeat(arr[-1:] * np.float32(0.85), k, axis=0).astype(arr.dtype)
+                else:
+                    pad = np.repeat(arr[-1:], k, axis=0).astype(arr.dtype)
+                dst[key] = np.vstack([arr, pad])
+            else:
+                dst[key] = arr.copy()
+        return dst
+
+    out_hetero = _extend_hetero(hetero_dict, hetero_updates)
+    out_extra = _extend_hetero(extra_dict, extra_updates)
+    return out_panel, out_hetero, out_extra
+
+
+def _overlay_latest_hetero_events(
+    out_hetero: dict[str, np.ndarray],
+    out_extra: dict[str, np.ndarray],
+    code_to_sym: dict[str, str],
+    sym_to_idx: dict[str, int],
+    new_dates: list[pd.Timestamp],
+) -> None:
+    """Best-effort overlay of freshly announced LHB / GDHS / YJYG / YJBB onto newly appended rows."""
+    if not new_dates:
+        return
+    k = len(new_dates)
+    old_t = out_hetero["pit_np_yoy"].shape[0] - k
+    start_str = (new_dates[0] - timedelta(days=30)).strftime("%Y%m%d")
+    end_str = new_dates[-1].strftime("%Y%m%d")
+
+    # 1. Institutional Dragon-Tiger List (LHB)
+    try:
+        lhb = ak.stock_lhb_jgmmtj_em(start_date=start_str, end_date=end_str)
+        if lhb is not None and not lhb.empty and "代码" in lhb.columns and "上榜日期" in lhb.columns:
+            lhb = lhb.copy()
+            lhb["dt"] = pd.to_datetime(lhb["上榜日期"], errors="coerce").dt.tz_localize("UTC").dt.normalize()
+            net_col = next((c for c in lhb.columns if "机构买入净额" in c or "净买额" in c), None)
+            if net_col:
+                lhb["net_val"] = pd.to_numeric(lhb[net_col], errors="coerce").fillna(0.0)
+                for i, d in enumerate(new_dates):
+                    win20 = lhb[(lhb["dt"] > d - timedelta(days=30)) & (lhb["dt"] <= d)]
+                    win5 = lhb[(lhb["dt"] > d - timedelta(days=7)) & (lhb["dt"] <= d)]
+                    for sub, key in ((win5, "lhb_inst_net_5d"), (win20, "lhb_inst_net_20d")):
+                        if key in out_hetero and not sub.empty:
+                            agg = sub.groupby("代码")["net_val"].sum()
+                            for code, val in agg.items():
+                                sym = _normalize_code_to_symbol(code, code_to_sym)
+                                if sym and sym in sym_to_idx:
+                                    out_hetero[key][old_t + i, sym_to_idx[sym]] = np.float32(val / 1e8)
+                print(f"  [LHB] Overlaid institutional Dragon-Tiger List ({len(lhb)} records).", flush=True)
+    except Exception as exc:
+        print(f"[WARN] LHB overlay skipped: {exc}", flush=True)
+
+    # 2. Shareholder Count (GDHS)
+    try:
+        gdhs = ak.stock_zh_a_gdhs(symbol="最新")
+        if gdhs is not None and not gdhs.empty and "代码" in gdhs.columns:
+            chg_col = next((c for c in gdhs.columns if "增减比例" in c or "较上期变化" in c), None)
+            ann_col = next((c for c in gdhs.columns if "公告日期" in c), None)
+            if chg_col:
+                for _, r in gdhs.iterrows():
+                    sym = _normalize_code_to_symbol(r["代码"], code_to_sym)
+                    if not sym or sym not in sym_to_idx:
+                        continue
+                    chg = pd.to_numeric(r.get(chg_col), errors="coerce")
+                    if pd.isna(chg):
+                        continue
+                    ann_dt = pd.to_datetime(r.get(ann_col), errors="coerce") if ann_col else pd.NaT
+                    if pd.notna(ann_dt):
+                        ann_dt = ann_dt.tz_localize("UTC").normalize() if ann_dt.tzinfo is None else ann_dt.tz_convert("UTC").normalize()
+                    j = sym_to_idx[sym]
+                    for i, d in enumerate(new_dates):
+                        if pd.isna(ann_dt) or ann_dt <= d:
+                            out_hetero["gdhs_neg_chg_pct"][old_t + i, j] = np.float32(-float(chg) / 100.0)
+                            if pd.notna(ann_dt) and (d - ann_dt).days <= 10 and float(chg) < 0.0:
+                                out_hetero["gdhs_fresh_drop"][old_t + i, j] = np.float32(-float(chg) / 100.0)
+                print(f"  [GDHS] Overlaid latest shareholder counts ({len(gdhs)} rows).", flush=True)
+    except Exception as exc:
+        print(f"[WARN] GDHS overlay skipped: {exc}", flush=True)
+
+    # 3. Earnings Forecasts (YJYG — critical for negative landmine filter!)
+    for q_str in _recent_quarter_ends(new_dates[-1].to_pydatetime(), n=2):
+        try:
+            yjyg = ak.stock_yjyg_em(date=q_str)
+            if yjyg is None or yjyg.empty or "股票代码" not in yjyg.columns:
+                continue
+            ann_col = next((c for c in yjyg.columns if "公告日期" in c), None)
+            pct_col = next((c for c in yjyg.columns if "业绩变动幅度" in c), None)
+            typ_col = next((c for c in yjyg.columns if "预告类型" in c), None)
+            if not ann_col:
+                continue
+            for _, r in yjyg.iterrows():
+                sym = _normalize_code_to_symbol(r["股票代码"], code_to_sym)
+                if not sym or sym not in sym_to_idx:
+                    continue
+                ann_dt = pd.to_datetime(r.get(ann_col), errors="coerce")
+                if pd.isna(ann_dt):
+                    continue
+                ann_dt = ann_dt.tz_localize("UTC").normalize() if ann_dt.tzinfo is None else ann_dt.tz_convert("UTC").normalize()
+                if ann_dt < new_dates[0] - timedelta(days=45):
+                    continue
+                pct = pd.to_numeric(r.get(pct_col), errors="coerce") if pct_col else np.nan
+                typ = str(r.get(typ_col, "")) if typ_col else ""
+                is_neg = any(tag in typ for tag in ("首亏", "续亏", "预减", "略减")) or (pd.notna(pct) and float(pct) < -30.0)
+                j = sym_to_idx[sym]
+                for i, d in enumerate(new_dates):
+                    if ann_dt <= d:
+                        if pd.notna(pct):
+                            out_hetero["yjyg_chg_pct"][old_t + i, j] = np.float32(float(pct) / 100.0)
+                        out_hetero["yjyg_neg_landmine"][old_t + i, j] = np.float32(1.0 if is_neg else 0.0)
+                        if (d - ann_dt).days <= 15 and pd.notna(pct) and float(pct) > 0.0:
+                            out_hetero["yjyg_fresh_surprise"][old_t + i, j] = np.float32(float(pct) / 100.0)
+            print(f"  [YJYG] Overlaid earnings forecasts for {q_str} ({len(yjyg)} rows).", flush=True)
+        except Exception as exc:
+            print(f"[WARN] YJYG overlay skipped for {q_str}: {exc}", flush=True)
+
+    # 4. PIT Quarterly Financial Reports (YJBB)
+    for q_str in _recent_quarter_ends(new_dates[-1].to_pydatetime(), n=1):
+        try:
+            yjbb = ak.stock_yjbb_em(date=q_str)
+            if yjbb is None or yjbb.empty or "股票代码" not in yjbb.columns:
+                continue
+            ann_col = next((c for c in yjbb.columns if "最新公告日期" in c or "公告日期" in c), None)
+            np_yoy_col = next((c for c in yjbb.columns if "净利润-同比增长" in c), None)
+            rev_yoy_col = next((c for c in yjbb.columns if "营业总收入-同比增长" in c), None)
+            roe_col = next((c for c in yjbb.columns if "净资产收益率" in c), None)
+            gm_col = next((c for c in yjbb.columns if "销售毛利率" in c), None)
+            if not ann_col:
+                continue
+            for _, r in yjbb.iterrows():
+                sym = _normalize_code_to_symbol(r["股票代码"], code_to_sym)
+                if not sym or sym not in sym_to_idx:
+                    continue
+                ann_dt = pd.to_datetime(r.get(ann_col), errors="coerce")
+                if pd.isna(ann_dt):
+                    continue
+                ann_dt = ann_dt.tz_localize("UTC").normalize() if ann_dt.tzinfo is None else ann_dt.tz_convert("UTC").normalize()
+                if ann_dt < new_dates[0] - timedelta(days=45):
+                    continue
+                j = sym_to_idx[sym]
+                v_np = pd.to_numeric(r.get(np_yoy_col), errors="coerce") if np_yoy_col else np.nan
+                v_rev = pd.to_numeric(r.get(rev_yoy_col), errors="coerce") if rev_yoy_col else np.nan
+                v_roe = pd.to_numeric(r.get(roe_col), errors="coerce") if roe_col else np.nan
+                v_gm = pd.to_numeric(r.get(gm_col), errors="coerce") if gm_col else np.nan
+                for i, d in enumerate(new_dates):
+                    if ann_dt <= d:
+                        if pd.notna(v_np):
+                            out_hetero["pit_np_yoy"][old_t + i, j] = np.float32(float(v_np) / 100.0)
+                        if pd.notna(v_rev):
+                            out_hetero["pit_rev_yoy"][old_t + i, j] = np.float32(float(v_rev) / 100.0)
+                        if pd.notna(v_roe):
+                            out_hetero["pit_roe_ann"][old_t + i, j] = np.float32(float(v_roe) / 100.0)
+                        if pd.notna(v_gm):
+                            out_hetero["pit_gm"][old_t + i, j] = np.float32(float(v_gm) / 100.0)
+            print(f"  [YJBB] Overlaid quarterly financial reports for {q_str} ({len(yjbb)} rows).", flush=True)
+        except Exception as exc:
+            print(f"[WARN] YJBB overlay skipped for {q_str}: {exc}", flush=True)
+
+
+def update_all_data(
+    *,
+    panel_path: Path = DEFAULT_PANEL_PATH,
+    hetero_path: Path = DEFAULT_HETERO_PATH,
+    extra_path: Path = DEFAULT_HETERO_EXTRA_PATH,
+    etf_dir: Path = DEFAULT_MACRO_ETF_DIR,
+    target_end: pd.Timestamp | None = None,
+    max_workers: int = 8,
+    margin_wait_sec: int = 0,
+    compressed: bool = True,
+    status_out: Path | None = None,
+) -> dict[str, Any]:
+    """Run full gap-aware incremental update across panels, margin, benchmarks, and 7 macro ETFs."""
+    t0 = time.perf_counter()
+    target_dt = target_end if target_end is not None else _default_target_date_bjt()
+    print(f"Starting gap-aware panel update (target completed session <= {target_dt.date()})...", flush=True)
+
+    with np.load(panel_path, allow_pickle=False) as zp:
+        panel_dict = {k: zp[k] for k in zp.files}
+    with np.load(hetero_path, allow_pickle=False) as zh:
+        hetero_dict = {k: zh[k] for k in zh.files}
+    with np.load(extra_path, allow_pickle=False) as ze:
+        extra_dict = {k: ze[k] for k in ze.files}
+
+    dates = pd.DatetimeIndex(pd.to_datetime(panel_dict["dates_ns"], unit="ns", utc=True))
+    last_date = dates[-1]
+    symbols = [str(s) for s in panel_dict["symbols"]]
+    sym_to_idx, code_to_sym = _build_symbol_lookup(panel_dict["symbols"])
+    print(f"Loaded existing panel: {len(dates)} days x {len(symbols)} symbols (last date: {last_date.date()})", flush=True)
+
+    # Always refresh the 7 macro ETFs up to target_dt
+    etf_dates = update_macro_etf_parquets(etf_dir, target_dt)
+
+    missing_dates, bench_dfs = _discover_missing_trading_dates(last_date, target_dt)
+    print(f"Detected {len(missing_dates)} missing trading day(s): {[str(d.date()) for d in missing_dates]}", flush=True)
+
+    margin_df = _fetch_margin_series(
+        last_date,
+        missing_dates[-1] if missing_dates else last_date,
+        wait_seconds=margin_wait_sec,
+    )
+    # Match margin unit scale to existing panel (panel stores Yuan or 亿元? Auto-detect from last valid value!)
+    fin_m = panel_dict["margin_balance"][np.isfinite(panel_dict["margin_balance"])]
+    panel_m_ref = float(fin_m[-1]) if fin_m.size > 0 else 1.5e12
+    if not margin_df.empty and margin_df["margin_balance"].notna().any():
+        api_m_ref = float(margin_df["margin_balance"].dropna().iloc[-1])
+        if panel_m_ref > 1e8 and api_m_ref < 1e7:
+            margin_df["margin_balance"] = margin_df["margin_balance"] * 1e8
+            margin_df["margin_buy"] = margin_df["margin_buy"] * 1e8
+        elif panel_m_ref < 1e7 and api_m_ref > 1e8:
+            margin_df["margin_balance"] = margin_df["margin_balance"] / 1e8
+            margin_df["margin_buy"] = margin_df["margin_buy"] / 1e8
+
+    patched_margin = False
+    if not missing_dates:
+        # Patch NaN margin on the existing tail (e.g. yesterday run at night, margin now published at 08:50)
+        for idx_back in range(max(0, len(dates) - 5), len(dates)):
+            d = dates[idx_back]
+            if d in margin_df.index:
+                for col in ("margin_balance", "margin_buy", "avg_collateral_ratio"):
+                    val = margin_df.loc[d, col]
+                    if pd.notna(val) and (not np.isfinite(panel_dict[col][idx_back])):
+                        panel_dict[col][idx_back] = float(val)
+                        patched_margin = True
+        if patched_margin:
+            _save_npz_atomic(panel_path, panel_dict, compressed=compressed)
+            print("Patched newly published official margin values on existing tail.", flush=True)
+        latest_margin_ok = bool(np.isfinite(panel_dict["margin_balance"][-1]) and np.isfinite(panel_dict["margin_buy"][-1]))
+        status = {
+            "last_panel_date": str(dates[-1].date()),
+            "missing_days_filled": 0,
+            "margin_fresh": latest_margin_ok,
+            "margin_patched": patched_margin,
+            "etf_last_dates": etf_dates,
+            "elapsed_sec": round(time.perf_counter() - t0, 1),
+        }
+        if status_out is not None:
+            status_out.parent.mkdir(parents=True, exist_ok=True)
+            status_out.write_text(json.dumps(status, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Panel already up to date ({status['last_panel_date']}). Margin fresh={latest_margin_ok}.", flush=True)
+        return status
+
+    k = len(missing_dates)
+    n_s = len(symbols)
+    new_ohlcv = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("open", "high", "low", "close", "volume", "amount", "turnover_rate")}
+    new_val = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb")}
+
+    spot_df = _fetch_spot_valuation_snapshot(code_to_sym)
+    use_fast_spot = (k == 1) and (not spot_df.empty) and (len(spot_df) > 3500)
+
+    if use_fast_spot:
+        print(f"  [FAST-PATH] Filling 1 missing day ({missing_dates[0].date()}) via single-call A-share spot snapshot ({len(spot_df)} stocks).", flush=True)
+        for sym, row in spot_df.iterrows():
+            j = sym_to_idx.get(sym)
+            if j is None:
+                continue
+            for col in ("open", "high", "low", "close", "volume", "amount", "turnover_rate"):
+                new_ohlcv[col][0, j] = np.float32(row[col])
+            for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
+                new_val[col][0, j] = np.float32(row[col])
+    else:
+        print(f"  [BACKFILL] Fetching {k} missing trading days via multi-threaded Sina history...", flush=True)
+        hist_map = _fetch_multiday_ohlcv(symbols, missing_dates[0], missing_dates[-1], max_workers=max_workers)
+        date_to_pos = {d: i for i, d in enumerate(missing_dates)}
+        for sym, df in hist_map.items():
+            j = sym_to_idx.get(sym)
+            if j is None:
+                continue
+            for d, row in df.iterrows():
+                dn = pd.Timestamp(d).tz_convert("UTC").normalize()
+                pos = date_to_pos.get(dn)
+                if pos is None:
+                    continue
+                new_ohlcv["open"][pos, j] = np.float32(row["open"])
+                new_ohlcv["high"][pos, j] = np.float32(row["high"])
+                new_ohlcv["low"][pos, j] = np.float32(row["low"])
+                new_ohlcv["close"][pos, j] = np.float32(row["close"])
+                new_ohlcv["volume"][pos, j] = np.float32(row["volume"])
+                if "amount" in row and pd.notna(row["amount"]):
+                    new_ohlcv["amount"][pos, j] = np.float32(row["amount"])
+                else:
+                    new_ohlcv["amount"][pos, j] = np.float32(float(row["close"]) * float(row["volume"]))
+                if "turnover" in row and pd.notna(row["turnover"]):
+                    tr_v = float(row["turnover"])
+                    new_ohlcv["turnover_rate"][pos, j] = np.float32(tr_v * 100.0 if tr_v <= 1.0 else tr_v)
+        # Anchor newest day valuation from spot snapshot if available
+        if not spot_df.empty:
+            for sym, row in spot_df.iterrows():
+                j = sym_to_idx.get(sym)
+                if j is None:
+                    continue
+                for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
+                    new_val[col][-1, j] = np.float32(row[col])
+
+    # Align benchmarks & margin onto missing_dates
+    new_bench: dict[str, np.ndarray] = {}
+    for sym, bkey in BENCHMARK_KEY_MAP.items():
+        arr = np.full(k, np.nan, dtype=np.float64)
+        bdf = bench_dfs.get(sym)
+        if bdf is not None and not bdf.empty:
+            bidx = pd.DatetimeIndex(bdf.index)
+            bidx = bidx.tz_localize("UTC") if bidx.tz is None else bidx.tz_convert("UTC")
+            s_close = pd.Series(pd.to_numeric(bdf["close"], errors="coerce").to_numpy(), index=bidx.normalize())
+            s_close = s_close[~s_close.index.duplicated(keep="last")]
+            for i, d in enumerate(missing_dates):
+                if d in s_close.index:
+                    arr[i] = float(s_close.loc[d])
+        new_bench[bkey] = arr
+
+    new_margin: dict[str, np.ndarray] = {}
+    for col in ("margin_balance", "margin_buy", "avg_collateral_ratio"):
+        arr = np.full(k, np.nan, dtype=np.float64)
+        if not margin_df.empty and col in margin_df.columns:
+            for i, d in enumerate(missing_dates):
+                if d in margin_df.index and pd.notna(margin_df.loc[d, col]):
+                    arr[i] = float(margin_df.loc[d, col])
+        new_margin[col] = arr
+
+    out_panel, out_hetero, out_extra = append_panel_rows(
+        panel_dict,
+        hetero_dict,
+        extra_dict,
+        missing_dates,
+        new_ohlcv,
+        new_valuation=new_val,
+        new_margin=new_margin,
+        new_benchmarks=new_bench,
+    )
+    del panel_dict, hetero_dict, extra_dict
+    gc.collect()
+
+    _overlay_latest_hetero_events(out_hetero, out_extra, code_to_sym, sym_to_idx, missing_dates)
+
+    print("Saving updated .npz archives atomically...", flush=True)
+    _save_npz_atomic(panel_path, out_panel, compressed=compressed)
+    _save_npz_atomic(hetero_path, out_hetero, compressed=compressed)
+    _save_npz_atomic(extra_path, out_extra, compressed=compressed)
+
+    latest_margin_ok = bool(np.isfinite(out_panel["margin_balance"][-1]) and np.isfinite(out_panel["margin_buy"][-1]))
+    status = {
+        "last_panel_date": str(missing_dates[-1].date()),
+        "missing_days_filled": k,
+        "margin_fresh": latest_margin_ok,
+        "etf_last_dates": etf_dates,
+        "elapsed_sec": round(time.perf_counter() - t0, 1),
+    }
+    if status_out is not None:
+        status_out.parent.mkdir(parents=True, exist_ok=True)
+        status_out.write_text(json.dumps(status, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print(
+        f"Update complete in {status['elapsed_sec']}s | Latest date={status['last_panel_date']} | "
+        f"+{k} days | Margin fresh={latest_margin_ok}",
+        flush=True,
+    )
+    return status
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Gap-aware incremental updater for MyQuant A-share data archives.")
+    p.add_argument("--check-connectivity", action="store_true", help="Run 10s domestic endpoint connectivity check only.")
+    p.add_argument("--panel-path", type=Path, default=DEFAULT_PANEL_PATH)
+    p.add_argument("--hetero-path", type=Path, default=DEFAULT_HETERO_PATH)
+    p.add_argument("--extra-path", type=Path, default=DEFAULT_HETERO_EXTRA_PATH)
+    p.add_argument("--etf-dir", type=Path, default=DEFAULT_MACRO_ETF_DIR)
+    p.add_argument("--end-date", default=None, help="Target inclusive session date YYYY-MM-DD (default: latest completed BJT session).")
+    p.add_argument("--max-workers", type=int, default=8)
+    p.add_argument("--margin-wait-sec", type=int, default=0, help="Optional retry window (seconds) waiting for 08:50 BJT margin.")
+    p.add_argument("--fast-uncompressed", action="store_true", help="Write uncompressed .npz (faster I/O on Kaggle SSD).")
+    p.add_argument("--status-out", type=Path, default=Path("outputs/equities/smallcap_ml/update_status.json"))
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.check_connectivity:
+        run_connectivity_check()
+        return
+    target = pd.Timestamp(args.end_date, tz="UTC").normalize() if args.end_date else None
+    update_all_data(
+        panel_path=args.panel_path,
+        hetero_path=args.hetero_path,
+        extra_path=args.extra_path,
+        etf_dir=args.etf_dir,
+        target_end=target,
+        max_workers=args.max_workers,
+        margin_wait_sec=args.margin_wait_sec,
+        compressed=not args.fast_uncompressed,
+        status_out=args.status_out,
+    )
+
+
+if __name__ == "__main__":
+    main()

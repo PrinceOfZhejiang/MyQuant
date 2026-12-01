@@ -1,75 +1,237 @@
-"""Lightweight Tonghuashun SuperMind paper-trading receiver for local MyQuant signals.
+"""Lightweight Tonghuashun SuperMind paper-trading receiver & account-state exporter.
 
-Workflow:
-1. Run local MyQuant backtest/signal export to generate `latest_target_weights.csv`.
-2. Upload `latest_target_weights.csv` to your SuperMind Research workspace root.
-3. Paste this script into a SuperMind Python paper-trading strategy (<50 MB RAM).
-   - `before_trading` loads target weights prior to market open.
-   - `open_auction` (09:26) sells exits/trims first so cash settles immediately.
-   - `handle_bar` (09:30) buys new entries/adds with a 2.5% drift buffer.
+Closed-Loop Workflow (Zero Performance Compromise — 100% Full 85-Feature 3-Tree Strategy):
+1. Every trading day at 15:30 (`after_trading`), this script exports your real settled
+   positions, cash, total equity, and tracked `hold_days` into `current_account_state.csv`
+   in the SuperMind Research root (and prints it in the log for easy copy-paste).
+2. Next morning (08:45-09:05 BJT, right after SSE/SZSE publish official margin at 08:30-08:45),
+   pass `current_account_state.csv` (optional) into Kaggle `kaggle_daily_full_pipeline.ipynb`
+   to generate `latest_target_weights.csv`.
+3. Upload `latest_target_weights.csv` to the SuperMind Research root anytime before 09:24 BJT:
+   - `before_trading` (09:00) pre-loads target weights if already uploaded.
+   - `open_auction` (09:26) reloads `latest_target_weights.csv` (catching uploads up to 09:24)
+     and executes exits/trims first so cash settles immediately.
+   - `handle_bar` (09:30) executes buys/adds using settled cash with a 2.5% drift buffer.
 """
 
-from __future__ import annotations
+try:
+    from mindgo_api import *  # noqa: F401, F403
+except ImportError:
+    pass
 
-import os
+import datetime
 import pandas as pd
 
 SIGNAL_CSV_PATH = "latest_target_weights.csv"
+ACCOUNT_STATE_CSV_PATH = "current_account_state.csv"
 REBALANCE_DRIFT_BUFFER = 0.025
 
 
+def _log_info(msg):
+    try:
+        log.info(msg)  # noqa: F821
+    except Exception:
+        print("[INFO]", msg)
+
+
+def _log_warn(msg):
+    try:
+        log.warn(msg)  # noqa: F821
+    except Exception:
+        print("[WARN]", msg)
+
+
+def _current_date_str(context):
+    try:
+        return get_datetime().strftime("%Y-%m-%d")  # noqa: F821
+    except Exception:
+        dt = getattr(context, "current_dt", None)
+        if dt is not None:
+            return dt.strftime("%Y-%m-%d")
+        return datetime.datetime.now().strftime("%Y-%m-%d")
+
+
 def init(context):
-    set_benchmark("000852.SH")
-    set_commission(PerShare(type="stock", cost=0.00025))
-    set_slippage(PriceSlippage(0.0016))
+    enable_open_bar()  # noqa: F821
+    set_benchmark("000852.SH")  # noqa: F821
+    set_commission(PerShare(type="stock", cost=0.00025, min_trade_cost=0.0))  # noqa: F821
+    set_slippage(PriceSlippage(0.0016))  # noqa: F821
+    set_volume_limit(daily=0.05, minute=0.5)  # noqa: F821
     context.target_weights = {}
+    context.last_signal_date = ""
+    context.hold_days = {}
+
+
+def _load_target_weights(context, stage_name):
+    """Load latest target weights CSV; keeps previous positions untouched if missing/malformed."""
+    try:
+        df = pd.read_csv(SIGNAL_CSV_PATH)
+    except Exception as exc:
+        _log_warn("[%s] Unable to read %s (%s); holding current positions." % (stage_name, SIGNAL_CSV_PATH, exc))
+        return False
+
+    if df.empty or "symbol" not in df.columns or "target_weight" not in df.columns:
+        _log_warn("[%s] Signal CSV is empty or malformed; holding current positions." % stage_name)
+        return False
+
+    weights = {}
+    for sym, w in zip(df["symbol"], df["target_weight"]):
+        if pd.notna(w) and float(w) > 1e-4:
+            weights[str(sym).strip()] = float(w)
+
+    if not weights:
+        _log_warn("[%s] Signal CSV contains zero positive weights; holding current positions." % stage_name)
+        return False
+
+    sig_date = ""
+    if "signal_date" in df.columns and df["signal_date"].notna().any():
+        sig_date = str(df["signal_date"].dropna().iloc[0])
+
+    context.target_weights = weights
+    context.last_signal_date = sig_date
+    _log_info(
+        "[%s] Loaded %d target positions from %s (signal_date=%s, total_w=%.4f)."
+        % (stage_name, len(weights), SIGNAL_CSV_PATH, sig_date or "N/A", sum(weights.values()))
+    )
+    return True
 
 
 def before_trading(context):
     context.target_weights = {}
-    if not os.path.exists(SIGNAL_CSV_PATH):
-        log.warn(f"Signal CSV not found: {SIGNAL_CSV_PATH}; holding current positions.")
-        return
-    df = pd.read_csv(SIGNAL_CSV_PATH)
-    if df.empty or "symbol" not in df.columns or "target_weight" not in df.columns:
-        log.warn("Signal CSV is empty or malformed; holding current positions.")
-        return
-    context.target_weights = {
-        str(sym).strip(): float(w)
-        for sym, w in zip(df["symbol"], df["target_weight"])
-        if pd.notna(w) and float(w) > 1e-4
-    }
-    log.info(f"Loaded {len(context.target_weights)} target positions from {SIGNAL_CSV_PATH}.")
+    _load_target_weights(context, "before_trading")
 
 
-def _current_weights(context) -> dict[str, float]:
+def _get_positions(context):
+    stock_acct = getattr(context.portfolio, "stock_account", None)
+    if stock_acct is not None and hasattr(stock_acct, "positions"):
+        return stock_acct.positions
+    return getattr(context.portfolio, "positions", {})
+
+
+def _get_available_cash(context):
+    stock_acct = getattr(context.portfolio, "stock_account", None)
+    if stock_acct is not None and hasattr(stock_acct, "available_cash"):
+        return float(stock_acct.available_cash)
+    return float(getattr(context.portfolio, "available_cash", getattr(context.portfolio, "cash", 0.0)))
+
+
+def _current_weights(context):
     total_val = float(context.portfolio.portfolio_value)
     if total_val <= 0.0:
         return {}
-    return {
-        str(sym): float(pos.market_value) / total_val
-        for sym, pos in context.portfolio.stock_account.positions.items()
-        if float(pos.amount) > 0
-    }
+    out = {}
+    for sym, pos in _get_positions(context).items():
+        amt = float(getattr(pos, "amount", 0.0))
+        if amt > 0.0:
+            out[str(sym)] = float(getattr(pos, "market_value", 0.0)) / total_val
+    return out
+
+
+def _is_tradable_bar(bar_dict, sym, side):
+    """Best-effort guard against suspended or limit-locked bars."""
+    if not bar_dict:
+        return True
+    try:
+        bar = bar_dict[sym]
+    except Exception:
+        return True
+    if getattr(bar, "is_paused", False):
+        return False
+    px = float(getattr(bar, "open", 0.0) or getattr(bar, "close", 0.0) or 0.0)
+    if px <= 0.0:
+        return True
+    hi_lim = float(getattr(bar, "high_limit", 0.0) or 0.0)
+    lo_lim = float(getattr(bar, "low_limit", 0.0) or 0.0)
+    if side == "buy" and hi_lim > 0.0 and px >= hi_lim * 0.998:
+        return False
+    if side == "sell" and lo_lim > 0.0 and px <= lo_lim * 1.002:
+        return False
+    return True
 
 
 def open_auction(context, bar_dict):
-    """Execute sells and weight reductions first at 09:26 so cash frees up before 09:30 buys."""
+    """Reload latest CSV right before 09:26 auction, then execute sells/trims first."""
+    _load_target_weights(context, "open_auction")
     if not context.target_weights:
         return
     curr_w = _current_weights(context)
     for sym, w_now in curr_w.items():
         w_tgt = context.target_weights.get(sym, 0.0)
         if w_tgt == 0.0 or (w_now - w_tgt) > REBALANCE_DRIFT_BUFFER:
-            order_target_percent(sym, w_tgt)
+            if _is_tradable_bar(bar_dict, sym, side="sell"):
+                order_target_percent(sym, w_tgt)  # noqa: F821
 
 
 def handle_bar(context, bar_dict):
-    """Execute buys and weight increases at 09:30 using settled proceeds."""
+    """Execute buys and weight additions at 09:30 using settled proceeds."""
+    if not context.target_weights:
+        _load_target_weights(context, "handle_bar")
     if not context.target_weights:
         return
     curr_w = _current_weights(context)
     for sym, w_tgt in context.target_weights.items():
         w_now = curr_w.get(sym, 0.0)
         if (w_tgt - w_now) > REBALANCE_DRIFT_BUFFER:
-            order_target_percent(sym, w_tgt)
+            if _is_tradable_bar(bar_dict, sym, side="buy"):
+                order_target_percent(sym, w_tgt)  # noqa: F821
+
+
+def after_trading(context):
+    """Track real holding days and export settled account state CSV for next-day Kaggle run."""
+    as_of = _current_date_str(context)
+    total_val = float(getattr(context.portfolio, "portfolio_value", 0.0))
+    avail_cash = _get_available_cash(context)
+    positions = _get_positions(context)
+
+    prev_hold = dict(getattr(context, "hold_days", {}))
+    new_hold = {}
+    rows = []
+
+    for sym, pos in sorted(positions.items()):
+        amt = float(getattr(pos, "amount", 0.0))
+        if amt <= 0.0:
+            continue
+        sym_str = str(sym).strip()
+        mv = float(getattr(pos, "market_value", 0.0))
+        w = (mv / total_val) if total_val > 0.0 else 0.0
+        days_held = int(prev_hold.get(sym_str, 0)) + 1
+        new_hold[sym_str] = days_held
+        rows.append(
+            {
+                "as_of_date": as_of,
+                "portfolio_value": round(total_val, 2),
+                "available_cash": round(avail_cash, 2),
+                "symbol": sym_str,
+                "amount": int(round(amt)),
+                "market_value": round(mv, 2),
+                "current_weight": round(w, 6),
+                "hold_days": days_held,
+            }
+        )
+
+    context.hold_days = new_hold
+
+    if not rows:
+        rows.append(
+            {
+                "as_of_date": as_of,
+                "portfolio_value": round(total_val, 2),
+                "available_cash": round(avail_cash, 2),
+                "symbol": "CASH",
+                "amount": 0,
+                "market_value": round(avail_cash, 2),
+                "current_weight": 1.0 if total_val > 0.0 else 0.0,
+                "hold_days": 0,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    try:
+        df.to_csv(ACCOUNT_STATE_CSV_PATH, index=False)
+        _log_info(
+            "[after_trading] Exported %d positions to %s (equity=%.2f, cash=%.2f)."
+            % (len(new_hold), ACCOUNT_STATE_CSV_PATH, total_val, avail_cash)
+        )
+    except Exception as exc:
+        _log_warn("[after_trading] Could not write %s (%s); printing CSV to log instead." % (ACCOUNT_STATE_CSV_PATH, exc))
+    _log_info("[ACCOUNT_STATE_CSV_BEGIN]\n" + df.to_csv(index=False).strip() + "\n[ACCOUNT_STATE_CSV_END]")

@@ -618,6 +618,284 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             self.assertAlmostEqual(etf_map["511260.SH"], 0.30, places=6)
             self.assertAlmostEqual(etf_map["518880.SH"], 0.20, places=6)
 
+    def test_append_panel_rows_multiday_gap_backfill(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        old_dates = pd.date_range("2026-11-02", periods=15, freq="B", tz="UTC")
+        new_dates = list(pd.date_range("2026-11-23", periods=3, freq="B", tz="UTC"))
+        n_old, n_s = len(old_dates), 2
+        close0 = np.full((n_old, n_s), 10.0, dtype=np.float32)
+        panel = {
+            "dates_ns": old_dates.asi8.astype(np.int64),
+            "symbols": np.array(["000001.SZ", "600000.SH"]),
+            "sw_l1": np.array(["Bank", "Bank"]),
+            "board": np.array(["main", "main"]),
+            "tier": np.array(["core", "core"]),
+            "is_st": np.array([False, False]),
+            "days_since_ipo": np.full((n_old, n_s), 500.0, dtype=np.float32),
+            "open": close0.copy(),
+            "high": close0.copy(),
+            "low": close0.copy(),
+            "close": close0.copy(),
+            "volume": np.full((n_old, n_s), 1e6, dtype=np.float32),
+            "amount": np.full((n_old, n_s), 1e7, dtype=np.float32),
+            "returns": np.zeros((n_old, n_s), dtype=np.float32),
+            "volatility": np.full((n_old, n_s), 0.01, dtype=np.float32),
+            "traded": np.ones((n_old, n_s), dtype=bool),
+            "eligible": np.ones((n_old, n_s), dtype=bool),
+            "limit_up": np.zeros((n_old, n_s), dtype=bool),
+            "limit_down": np.zeros((n_old, n_s), dtype=bool),
+            "limit_up_open": np.zeros((n_old, n_s), dtype=bool),
+            "limit_down_open": np.zeros((n_old, n_s), dtype=bool),
+            "turnover_rate": np.full((n_old, n_s), 1.0, dtype=np.float32),
+            "outstanding_share": np.full((n_old, n_s), 1e8, dtype=np.float32),
+            "margin_balance": np.full(n_old, 1.5e12, dtype=np.float64),
+            "margin_buy": np.full(n_old, 1.0e11, dtype=np.float64),
+            "avg_collateral_ratio": np.full(n_old, 260.0, dtype=np.float64),
+            "val_total_mv": np.full((n_old, n_s), 1e9, dtype=np.float32),
+            "val_circ_mv": np.full((n_old, n_s), 1e9, dtype=np.float32),
+            "val_pe_ttm": np.full((n_old, n_s), 20.0, dtype=np.float32),
+            "val_pb": np.full((n_old, n_s), 2.0, dtype=np.float32),
+            "bench_000300_SH": np.full(n_old, 4000.0, dtype=np.float64),
+        }
+        hetero = {
+            "dates_ns": old_dates.asi8.astype(np.int64),
+            "symbols": panel["symbols"].copy(),
+            "pit_np_yoy": np.full((n_old, n_s), 0.2, dtype=np.float32),
+            "lhb_inst_net_5d": np.full((n_old, n_s), 1.0, dtype=np.float32),
+        }
+        extra = {"pit_npm": np.full((n_old, n_s), 0.1, dtype=np.float32)}
+
+        new_c = np.array([[10.5, 11.0], [10.5, 11.0], [11.0, 12.1]], dtype=np.float32)
+        new_ohlcv = {
+            "open": new_c,
+            "high": new_c,
+            "low": new_c,
+            "close": new_c,
+            "volume": np.full((3, n_s), 2e6, dtype=np.float32),
+            "amount": new_c * 2e6,
+            "turnover_rate": np.full((3, n_s), 2.0, dtype=np.float32),
+        }
+        out_p, out_h, out_e = mod.append_panel_rows(
+            panel,
+            hetero,
+            extra,
+            new_dates,
+            new_ohlcv,
+            new_margin={"margin_balance": np.array([1.6e12, 1.61e12, np.nan])},
+        )
+        self.assertEqual(out_p["close"].shape, (n_old + 3, n_s))
+        self.assertAlmostEqual(float(out_p["returns"][n_old, 0]), 0.05, places=5)
+        self.assertTrue(bool(out_p["limit_up"][n_old, 1]))  # +10% main board hit limit_up
+        self.assertAlmostEqual(float(out_p["val_pe_ttm"][n_old, 0]), 21.0, places=4)  # scaled by 10.5/10.0
+        self.assertGreater(float(out_p["days_since_ipo"][-1, 0]), 500.0)
+        self.assertAlmostEqual(float(out_h["pit_np_yoy"][-1, 0]), 0.2, places=5)
+        self.assertAlmostEqual(float(out_h["lhb_inst_net_5d"][-1, 0]), 0.85, places=5)
+        self.assertEqual(out_e["pit_npm"].shape, (n_old + 3, n_s))
+
+    def test_supermind_signal_receiver_reloads_late_csv_at_open_auction(self) -> None:
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "supermind_signal_receiver",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "supermind_signal_receiver.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        orders: list[tuple[str, float]] = []
+        mod.enable_open_bar = lambda: None
+        mod.set_benchmark = lambda x: None
+        mod.PerShare = lambda **kw: kw
+        mod.set_commission = lambda x: None
+        mod.PriceSlippage = lambda x: x
+        mod.set_slippage = lambda x: None
+        mod.set_volume_limit = lambda **kw: None
+        mod.order_target_percent = lambda s, w: orders.append((s, round(float(w), 4)))
+
+        class _Pos:
+            def __init__(self, amt: float, mv: float) -> None:
+                self.amount = amt
+                self.market_value = mv
+
+        class _Port:
+            portfolio_value = 100000.0
+            positions = {"000001.SZ": _Pos(1000.0, 50000.0)}
+
+        class _Ctx:
+            portfolio = _Port()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "latest_target_weights.csv"
+            mod.SIGNAL_CSV_PATH = str(csv_path)
+            ctx = _Ctx()
+            mod.init(ctx)
+            # At 09:00 before_trading, CSV has not been uploaded yet
+            mod.before_trading(ctx)
+            self.assertEqual(ctx.target_weights, {})
+            # User uploads CSV at 09:15 (before 09:24 deadline)
+            pd.DataFrame(
+                [
+                    {"signal_date": "2026-11-30", "symbol": "511260.SH", "target_weight": 0.60},
+                    {"signal_date": "2026-11-30", "symbol": "518880.SH", "target_weight": 0.40},
+                ]
+            ).to_csv(csv_path, index=False)
+            # At 09:26 open_auction: reloads CSV and sells 000001.SZ first
+            mod.open_auction(ctx, {})
+            self.assertEqual(orders, [("000001.SZ", 0.0)])
+            # At 09:30 handle_bar: buys 511260.SH and 518880.SH
+            mod.handle_bar(ctx, {})
+            self.assertEqual(orders, [("000001.SZ", 0.0), ("511260.SH", 0.6), ("518880.SH", 0.4)])
+
+            # At 15:30 after_trading: exports real settled positions + hold_days
+            acct_csv = Path(tmp) / "current_account_state.csv"
+            mod.ACCOUNT_STATE_CSV_PATH = str(acct_csv)
+            ctx.portfolio.available_cash = 50000.0
+            mod.after_trading(ctx)
+            self.assertTrue(acct_csv.exists())
+            self.assertEqual(ctx.hold_days, {"000001.SZ": 1})
+            df_state = pd.read_csv(acct_csv)
+            self.assertEqual(
+                list(df_state.columns),
+                [
+                    "as_of_date",
+                    "portfolio_value",
+                    "available_cash",
+                    "symbol",
+                    "amount",
+                    "market_value",
+                    "current_weight",
+                    "hold_days",
+                ],
+            )
+            self.assertEqual(df_state.loc[0, "symbol"], "000001.SZ")
+            self.assertEqual(int(df_state.loc[0, "hold_days"]), 1)
+            self.assertAlmostEqual(float(df_state.loc[0, "portfolio_value"]), 100000.0, places=2)
+            # Second session increments hold_days to 2
+            mod.after_trading(ctx)
+            self.assertEqual(ctx.hold_days, {"000001.SZ": 2})
+
+    def test_select_single_step_from_real_holdings_honors_hold_days_and_buffer(self) -> None:
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "generate_daily_signals",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "generate_daily_signals.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # 12 stocks across 6 industries; top_k=5, sell_buffer_k=8, min_hold_days=10, max_ind_weight=0.40 (max 2/ind)
+        symbols = [f"0000{i:02d}.SZ" for i in range(1, 13)]
+        sw_l1 = np.array([f"IND_{i // 2}" for i in range(12)], dtype="U8")
+        # Scores descending from index 0 (rank 1) to index 11 (rank 12)
+        scores = np.linspace(12.0, 1.0, 12)
+        tradable = np.ones(12, dtype=bool)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acct_path = Path(tmp) / "current_account_state.csv"
+            pd.DataFrame(
+                [
+                    # Rank 11 (> buffer 8), hold_days=4 (< 10) -> MUST STAY (locked)
+                    {
+                        "as_of_date": "2026-11-30",
+                        "portfolio_value": 250000.0,
+                        "available_cash": 10000.0,
+                        "symbol": symbols[10],
+                        "amount": 1000,
+                        "market_value": 50000.0,
+                        "current_weight": 0.2,
+                        "hold_days": 4,
+                    },
+                    # Rank 12 (> buffer 8), hold_days=12 (>= 10) -> MUST SELL
+                    {
+                        "as_of_date": "2026-11-30",
+                        "portfolio_value": 250000.0,
+                        "available_cash": 10000.0,
+                        "symbol": symbols[11],
+                        "amount": 1000,
+                        "market_value": 50000.0,
+                        "current_weight": 0.2,
+                        "hold_days": 12,
+                    },
+                    # Rank 7 (<= buffer 8), hold_days=15 (>= 10) -> MUST STAY (inside buffer)
+                    {
+                        "as_of_date": "2026-11-30",
+                        "portfolio_value": 250000.0,
+                        "available_cash": 10000.0,
+                        "symbol": symbols[6],
+                        "amount": 1000,
+                        "market_value": 50000.0,
+                        "current_weight": 0.2,
+                        "hold_days": 15,
+                    },
+                    # Held macro ETF -> safely ignored in equity selection
+                    {
+                        "as_of_date": "2026-11-30",
+                        "portfolio_value": 250000.0,
+                        "available_cash": 10000.0,
+                        "symbol": "511260.SH",
+                        "amount": 500,
+                        "market_value": 50000.0,
+                        "current_weight": 0.2,
+                        "hold_days": 2,
+                    },
+                ]
+            ).to_csv(acct_path, index=False)
+
+            state = mod.load_account_state_csv(acct_path)
+            self.assertAlmostEqual(state["portfolio_value"], 250000.0, places=2)
+            self.assertEqual(state["hold_days"][symbols[10]], 4)
+            self.assertEqual(state["hold_days"][symbols[11]], 12)
+
+            w = mod.select_single_step_from_holdings(
+                scores,
+                tradable,
+                symbols,
+                sw_l1,
+                state["hold_days"],
+                top_k=5,
+                sell_buffer_k=8,
+                max_ind_weight=0.40,
+                min_hold_days=10,
+            )
+            chosen = {symbols[i] for i in np.flatnonzero(w > 0)}
+            # Expect kept: symbols[6], symbols[10]; dropped: symbols[11]; filled top 3: symbols[0], [1], [2]
+            self.assertEqual(chosen, {symbols[0], symbols[1], symbols[2], symbols[6], symbols[10]})
+            self.assertAlmostEqual(float(w.sum()), 1.0, places=6)
+
+    def test_to_1e8_rmb_normalizes_exchange_margin_units(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_units",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        self.assertAlmostEqual(mod._to_1e8_rmb(1.05e12), 10500.0, places=4)  # SSE Yuan -> 1e8 RMB
+        self.assertAlmostEqual(mod._to_1e8_rmb(10200.5), 10200.5, places=4)  # SZSE already 1e8 RMB
+        self.assertAlmostEqual(mod._to_1e8_rmb(3.5e8), 3.5, places=4)  # BSE Yuan -> 1e8 RMB
+        self.assertTrue(np.isnan(mod._to_1e8_rmb(np.nan)))
+
 
 if __name__ == "__main__":
     unittest.main()
