@@ -21,12 +21,14 @@ import gc
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
 import akshare as ak
 import numpy as np
 import pandas as pd
+import requests
 
 from myquant.core.data_loader import fetch_akshare_history, normalize_ohlcv
 from myquant.equities.config import (
@@ -77,6 +79,18 @@ def _build_symbol_lookup(symbols: np.ndarray) -> tuple[dict[str, int], dict[str,
     return sym_to_idx, code_to_sym
 
 
+def _canonical_to_tx_code(symbol: str) -> str | None:
+    """Convert canonical symbol (e.g. `600519.SH`, `000001.SZ`, `430047.BJ`) to Tencent code (`sh600519`)."""
+    s = str(symbol).strip().upper()
+    if "." not in s:
+        return None
+    code, mkt = s.split(".", 1)
+    prefix = {"SH": "sh", "SZ": "sz", "BJ": "bj"}.get(mkt)
+    if prefix is None or not code.isdigit():
+        return None
+    return f"{prefix}{code}"
+
+
 def _save_npz_atomic(path: Path, payload: dict[str, np.ndarray], *, compressed: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.stem}.tmp.npz")
@@ -104,6 +118,10 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
             ),
         ),
         (
+            "Tencent A-Share OHLCV (stock_zh_a_hist_tx)",
+            lambda: ak.stock_zh_a_hist_tx(symbol="sh600519", start_date=start_10d, end_date=end_str, adjust=""),
+        ),
+        (
             "Sina Benchmark Index (000001.SH)",
             lambda: fetch_a_share_index_history(
                 "000001.SH",
@@ -111,10 +129,14 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
                 datetime(today.year, today.month, today.day, tzinfo=timezone.utc) + timedelta(days=1),
             ),
         ),
-        ("EastMoney A-Share Spot + Valuation", lambda: ak.stock_zh_a_spot_em()),
+        (
+            "Tencent Batch Spot + Valuation (qt.gtimg.cn)",
+            lambda: _fetch_tencent_spot_snapshot(["600519.SH", "000001.SZ", "300750.SZ"], max_workers=1),
+        ),
         ("SSE Official Margin (stock_margin_sse)", lambda: ak.stock_margin_sse(start_date=start_10d, end_date=end_str)),
-        ("SZSE Official Margin (stock_margin_szse)", lambda: ak.stock_margin_szse(date=(today - timedelta(days=3)).strftime("%Y%m%d"))),
         ("SSE Jin10 Mirror Margin (stock_margin_sse_js)", lambda: ak.stock_margin_sse_js()),
+        ("SZSE Jin10 Mirror Margin (stock_margin_szse_js)", lambda: ak.stock_margin_szse_js()),
+        ("SZSE Direct Margin [optional] (stock_margin_szse)", lambda: ak.stock_margin_szse(date=(today - timedelta(days=3)).strftime("%Y%m%d"))),
         ("EastMoney Margin Summary (stock_margin_account_info)", lambda: ak.stock_margin_account_info()),
         (
             "EastMoney Macro ETF Hist (511260)",
@@ -129,9 +151,9 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
         ("EastMoney LHB Inst Stats", lambda: ak.stock_lhb_jgmmtj_em(start_date=start_10d, end_date=end_str)),
     ]
 
-    print("=" * 96)
+    print("=" * 98)
     print(f"MYQUANT DOMESTIC A-SHARE CONNECTIVITY CHECK (BJT: {today.strftime('%Y-%m-%d %H:%M:%S')})")
-    print("=" * 96)
+    print("=" * 98)
     results: dict[str, dict[str, Any]] = {}
     for name, fn in probes:
         t0 = time.perf_counter()
@@ -141,13 +163,37 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
             n_rows = int(len(df)) if df is not None else 0
             status = "PASS" if n_rows > 0 else "EMPTY"
             results[name] = {"status": status, "rows": n_rows, "sec": round(dt_s, 2)}
-            print(f"  [{status:<5s}] {name:<48s} | rows={n_rows:<6d} | {dt_s:5.2f}s", flush=True)
+            print(f"  [{status:<5s}] {name:<52s} | rows={n_rows:<6d} | {dt_s:5.2f}s", flush=True)
         except Exception as exc:
             dt_s = time.perf_counter() - t0
             err = f"{type(exc).__name__}: {str(exc)[:80]}"
             results[name] = {"status": "FAIL", "error": err, "sec": round(dt_s, 2)}
-            print(f"  [FAIL ] {name:<48s} | {dt_s:5.2f}s | {err}", flush=True)
-    print("=" * 96)
+            print(f"  [FAIL ] {name:<52s} | {dt_s:5.2f}s | {err}", flush=True)
+    print("=" * 98)
+
+    def _ok(k: str) -> bool:
+        return results.get(k, {}).get("status") == "PASS"
+
+    readiness = {
+        "Equity OHLCV": _ok("Sina A-Share OHLCV (600519.SH)") or _ok("Tencent A-Share OHLCV (stock_zh_a_hist_tx)"),
+        "Spot + Valuation": _ok("Tencent Batch Spot + Valuation (qt.gtimg.cn)"),
+        "SSE+SZSE Margin": (
+            (_ok("SSE Official Margin (stock_margin_sse)") or _ok("SSE Jin10 Mirror Margin (stock_margin_sse_js)"))
+            and (
+                _ok("SZSE Jin10 Mirror Margin (stock_margin_szse_js)")
+                or _ok("SZSE Direct Margin [optional] (stock_margin_szse)")
+            )
+        )
+        or _ok("EastMoney Margin Summary (stock_margin_account_info)"),
+        "Macro ETF Shield": _ok("EastMoney Macro ETF Hist (511260)") and _ok("EastMoney Macro ETF NAV (511260)"),
+        "PIT Factors": _ok(f"EastMoney PIT Earnings Report ({q_date})")
+        and _ok("EastMoney Shareholder Count (gdhs)")
+        and _ok("EastMoney LHB Inst Stats"),
+    }
+    all_ready = all(readiness.values())
+    print("CATEGORY READINESS:", " | ".join(f"{k}={'OK' if v else 'MISS'}" for k, v in readiness.items()))
+    print(f"OVERALL KAGGLE PIPELINE READY: {'YES (100% FULL POWER)' if all_ready else 'PARTIAL - CHECK MISSING CATEGORIES'}")
+    print("=" * 98)
     return results
 
 
@@ -411,34 +457,60 @@ def _fetch_margin_series(
         ).set_index("dt")
         return df_out
 
+    def _query_szse_map(target_dates: pd.DatetimeIndex) -> dict[pd.Timestamp, tuple[float, float]]:
+        sz_rows: dict[pd.Timestamp, tuple[float, float]] = {}
+        # Try Jin10 SZSE mirror FIRST in a single fast JSON request (~1.5s, works on overseas/Kaggle IPs)
+        if hasattr(ak, "stock_margin_szse_js"):
+            try:
+                js_df = ak.stock_margin_szse_js()
+                if js_df is not None and not js_df.empty and "日期" in js_df.columns:
+                    dts = pd.to_datetime(js_df["日期"], errors="coerce")
+                    mask = dts.notna() & (dts >= window_start.tz_localize(None)) & (dts <= end_date.tz_localize(None))
+                    for _, r in js_df.loc[mask].iterrows():
+                        dt = pd.to_datetime(r["日期"]).tz_localize("UTC").normalize()
+                        b = _to_1e8_rmb(float(pd.to_numeric(r.get("融资余额"), errors="coerce")))
+                        m = _to_1e8_rmb(float(pd.to_numeric(r.get("融资买入额"), errors="coerce")))
+                        if np.isfinite(b) and np.isfinite(m):
+                            sz_rows[dt] = (b, m)
+            except Exception as exc:
+                print(f"[WARN] Jin10 SZSE margin mirror failed: {exc}", flush=True)
+
+        # Supplement any still-missing date (e.g. freshest 08:35 BJT) via direct szse.cn; abort on first network error
+        missing_sz = [d for d in target_dates if d not in sz_rows]
+        for d in missing_sz:
+            try:
+                sz_df = ak.stock_margin_szse(date=d.strftime("%Y%m%d"))
+                if sz_df is None or sz_df.empty:
+                    continue
+                sz_bal_s = pd.to_numeric(sz_df.get("融资余额"), errors="coerce").dropna()
+                sz_buy_s = pd.to_numeric(sz_df.get("融资买入额"), errors="coerce").dropna()
+                if sz_bal_s.empty or sz_buy_s.empty:
+                    continue
+                sz_b = _to_1e8_rmb(float(sz_bal_s.iloc[0]))
+                sz_m = _to_1e8_rmb(float(sz_buy_s.iloc[0]))
+                if np.isfinite(sz_b) and np.isfinite(sz_m):
+                    sz_rows[d] = (sz_b, sz_m)
+            except Exception:
+                break
+        return sz_rows
+
     def _query_once() -> pd.DataFrame:
         out = pd.DataFrame(columns=["margin_balance", "margin_buy", "avg_collateral_ratio"])
 
-        # 1. Direct official exchange APIs FIRST (SSE + SZSE + optional BSE, 08:30-08:45 BJT)
+        # 1. Exchange / Jin10 mirror APIs FIRST (SSE + SZSE + optional BSE, 08:30-08:45 BJT)
         sse_df = _query_sse_direct()
         if not sse_df.empty:
+            sz_map = _query_szse_map(sse_df.index)
+            bse_enabled = hasattr(ak, "stock_margin_bse")
             for d in sse_df.index:
-                d_str = d.strftime("%Y%m%d")
-                try:
-                    sz_df = ak.stock_margin_szse(date=d_str)
-                    if sz_df is None or sz_df.empty:
-                        continue
-                    sz_bal_s = pd.to_numeric(sz_df.get("融资余额"), errors="coerce").dropna()
-                    sz_buy_s = pd.to_numeric(sz_df.get("融资买入额"), errors="coerce").dropna()
-                    if sz_bal_s.empty or sz_buy_s.empty:
-                        continue
-                    sz_b = _to_1e8_rmb(float(sz_bal_s.iloc[0]))
-                    sz_m = _to_1e8_rmb(float(sz_buy_s.iloc[0]))
-                    if not (np.isfinite(sz_b) and np.isfinite(sz_m)):
-                        continue
-                except Exception:
+                if d not in sz_map:
                     continue
-
+                sz_b, sz_m = sz_map[d]
                 bse_b = 0.0
                 bse_m = 0.0
-                if hasattr(ak, "stock_margin_bse"):
+                if bse_enabled:
                     try:
-                        bse_df = ak.stock_margin_bse(date=d_str)
+                        bse_df = ak.stock_margin_bse(date=d.strftime("%Y%m%d"))
                         if bse_df is not None and not bse_df.empty:
                             bb = pd.to_numeric(bse_df.get("融资余额"), errors="coerce").dropna()
                             bm = pd.to_numeric(bse_df.get("融资买入额"), errors="coerce").dropna()
@@ -447,7 +519,7 @@ def _fetch_margin_series(
                             if not bm.empty and np.isfinite(bm.iloc[0]):
                                 bse_m = _to_1e8_rmb(float(bm.iloc[0]))
                     except Exception:
-                        pass
+                        bse_enabled = False
 
                 out.loc[d, "margin_balance"] = float(sse_df.loc[d, "sse_bal"]) + sz_b + bse_b
                 out.loc[d, "margin_buy"] = float(sse_df.loc[d, "sse_buy"]) + sz_m + bse_m
@@ -491,8 +563,117 @@ def _fetch_margin_series(
     return df_m
 
 
-def _fetch_spot_valuation_snapshot(code_to_sym: dict[str, str]) -> pd.DataFrame:
-    """Fetch single-call EastMoney A-share spot + valuation snapshot indexed by canonical symbol."""
+def _parse_tencent_quote_text(text: str, tx_to_sym: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Parse raw `qt.gtimg.cn` response payload into panel-aligned OHLCV + valuation rows."""
+    rows: dict[str, dict[str, Any]] = {}
+    for tx_code, payload in re.findall(r'v_([A-Za-z0-9_]+)="(.*?)";', text, re.S):
+        sym = tx_to_sym.get(tx_code.lower())
+        if sym is None:
+            continue
+        fields = payload.split("~")
+        if len(fields) < 47:
+            continue
+
+        def _f(idx: int) -> float:
+            try:
+                v = float(fields[idx])
+                return v if np.isfinite(v) else np.nan
+            except Exception:
+                return np.nan
+
+        close_v = _f(3)
+        open_v = _f(5)
+        high_v = _f(33)
+        low_v = _f(34)
+        vol_lots = _f(36) if np.isfinite(_f(36)) else _f(6)
+        amt_wan = _f(37)
+        turn_pct = _f(38)
+        pe_ttm = _f(39)
+        circ_yi = _f(44)
+        total_yi = _f(45)
+        pb = _f(46)
+        q_ts = str(fields[30]).strip()
+        q_date = q_ts[:8] if len(q_ts) >= 8 and q_ts[:8].isdigit() else ""
+
+        if not (np.isfinite(close_v) and close_v > 0.0):
+            continue
+        rows[sym] = {
+            "open": open_v if (np.isfinite(open_v) and open_v > 0.0) else close_v,
+            "high": high_v if (np.isfinite(high_v) and high_v > 0.0) else close_v,
+            "low": low_v if (np.isfinite(low_v) and low_v > 0.0) else close_v,
+            "close": close_v,
+            "volume": vol_lots * 100.0 if np.isfinite(vol_lots) else np.nan,  # lots -> shares
+            "amount": amt_wan * 10000.0 if np.isfinite(amt_wan) else np.nan,  # 1e4 RMB -> RMB
+            "turnover_rate": turn_pct / 100.0 if np.isfinite(turn_pct) else np.nan,  # % -> decimal fraction
+            "val_total_mv": total_yi * 1e8 if np.isfinite(total_yi) else np.nan,  # 1e8 RMB -> RMB
+            "val_circ_mv": circ_yi * 1e8 if np.isfinite(circ_yi) else np.nan,  # 1e8 RMB -> RMB
+            "val_pe_ttm": pe_ttm,
+            "val_pb": pb,
+            "quote_date": q_date,
+        }
+    return rows
+
+
+def _fetch_tencent_spot_snapshot(
+    symbols: list[str],
+    *,
+    batch_size: int = 60,
+    max_workers: int = 8,
+    timeout: float = 10.0,
+) -> pd.DataFrame:
+    """Fetch A-share spot OHLCV + PE/PB/MV snapshot via Tencent `qt.gtimg.cn` (works on overseas IPs)."""
+    tx_to_sym: dict[str, str] = {}
+    tx_codes: list[str] = []
+    for sym in symbols:
+        tx = _canonical_to_tx_code(sym)
+        if tx is not None:
+            tx_to_sym[tx] = sym
+            tx_codes.append(tx)
+    if not tx_codes:
+        return pd.DataFrame()
+
+    batches = [tx_codes[i : i + batch_size] for i in range(0, len(tx_codes), batch_size)]
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    def _fetch_batch(batch: list[str]) -> dict[str, dict[str, Any]]:
+        url = "https://qt.gtimg.cn/q=" + ",".join(batch)
+        for attempt in range(2):
+            try:
+                r = requests.get(url, headers=headers, timeout=timeout)
+                r.raise_for_status()
+                r.encoding = "gbk"
+                return _parse_tencent_quote_text(r.text, tx_to_sym)
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.4)
+        return {}
+
+    merged: dict[str, dict[str, Any]] = {}
+    if max_workers <= 1 or len(batches) <= 1:
+        for b in batches:
+            merged.update(_fetch_batch(b))
+    else:
+        with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+            for res in pool.map(_fetch_batch, batches):
+                merged.update(res)
+    return pd.DataFrame.from_dict(merged, orient="index")
+
+
+def _fetch_spot_valuation_snapshot(
+    code_to_sym: dict[str, str],
+    *,
+    symbols: list[str] | None = None,
+    max_workers: int = 8,
+) -> pd.DataFrame:
+    """Fetch A-share spot + valuation snapshot (Tencent batch primary; EastMoney push2 fallback)."""
+    if symbols:
+        try:
+            tx_df = _fetch_tencent_spot_snapshot(symbols, max_workers=max_workers)
+            if not tx_df.empty:
+                return tx_df
+        except Exception as exc:
+            print(f"[WARN] Tencent batch spot snapshot failed: {exc}", flush=True)
+
     try:
         raw = ak.stock_zh_a_spot_em()
     except Exception as exc:
@@ -501,11 +682,12 @@ def _fetch_spot_valuation_snapshot(code_to_sym: dict[str, str]) -> pd.DataFrame:
     if raw is None or raw.empty or "代码" not in raw.columns:
         return pd.DataFrame()
 
-    rows: dict[str, dict[str, float]] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for _, r in raw.iterrows():
         sym = _normalize_code_to_symbol(r["代码"], code_to_sym)
         if sym is None:
             continue
+        turn_pct = float(pd.to_numeric(r.get("换手率"), errors="coerce"))
         rows[sym] = {
             "open": float(pd.to_numeric(r.get("今开"), errors="coerce")),
             "high": float(pd.to_numeric(r.get("最高"), errors="coerce")),
@@ -513,11 +695,12 @@ def _fetch_spot_valuation_snapshot(code_to_sym: dict[str, str]) -> pd.DataFrame:
             "close": float(pd.to_numeric(r.get("最新价"), errors="coerce")),
             "volume": float(pd.to_numeric(r.get("成交量"), errors="coerce")) * 100.0,  # lots -> shares
             "amount": float(pd.to_numeric(r.get("成交额"), errors="coerce")),
-            "turnover_rate": float(pd.to_numeric(r.get("换手率"), errors="coerce")),
+            "turnover_rate": turn_pct / 100.0 if np.isfinite(turn_pct) else np.nan,  # % -> decimal fraction
             "val_total_mv": float(pd.to_numeric(r.get("总市值"), errors="coerce")),
             "val_circ_mv": float(pd.to_numeric(r.get("流通市值"), errors="coerce")),
             "val_pe_ttm": float(pd.to_numeric(r.get("市盈率-动态"), errors="coerce")),
             "val_pb": float(pd.to_numeric(r.get("市净率"), errors="coerce")),
+            "quote_date": "",
         }
     return pd.DataFrame.from_dict(rows, orient="index")
 
@@ -529,30 +712,45 @@ def _fetch_multiday_ohlcv(
     *,
     max_workers: int = 8,
 ) -> dict[str, pd.DataFrame]:
-    """Multi-threaded incremental Sina OHLCV fetch covering all missing trading days."""
+    """Multi-threaded incremental OHLCV fetch (Sina primary, Tencent `stock_zh_a_hist_tx` fallback)."""
     s_dt = (start_date - timedelta(days=5)).to_pydatetime()
     e_dt = (end_date + timedelta(days=1)).to_pydatetime()
+    s_tx = s_dt.strftime("%Y%m%d")
+    e_tx = e_dt.strftime("%Y%m%d")
     out: dict[str, pd.DataFrame] = {}
 
-    # Warm up Sina JS engine on one symbol sequentially before spawning threads
-    if symbols:
-        try:
-            df0 = normalize_ohlcv(fetch_akshare_history(symbols[0], s_dt, e_dt))
-            if not df0.empty:
-                out[symbols[0]] = df0
-        except Exception:
-            pass
-
-    def _worker(sym: str) -> tuple[str, pd.DataFrame | None]:
+    def _fetch_one(sym: str) -> pd.DataFrame | None:
+        # 1. Try Sina history
         for attempt in range(2):
             try:
                 raw = fetch_akshare_history(sym, s_dt, e_dt)
                 df = normalize_ohlcv(raw)
-                return sym, df if not df.empty else None
+                if not df.empty:
+                    return df
             except Exception:
                 if attempt == 0:
-                    time.sleep(0.5)
-        return sym, None
+                    time.sleep(0.3)
+        # 2. Fallback to Tencent daily history
+        tx_code = _canonical_to_tx_code(sym)
+        if tx_code is not None and hasattr(ak, "stock_zh_a_hist_tx"):
+            try:
+                tx_raw = ak.stock_zh_a_hist_tx(symbol=tx_code, start_date=s_tx, end_date=e_tx, adjust="")
+                if tx_raw is not None and not tx_raw.empty:
+                    df = normalize_ohlcv(tx_raw)
+                    if not df.empty:
+                        return df
+            except Exception:
+                pass
+        return None
+
+    # Warm up Sina JS engine on one symbol sequentially before spawning threads
+    if symbols:
+        df0 = _fetch_one(symbols[0])
+        if df0 is not None:
+            out[symbols[0]] = df0
+
+    def _worker(sym: str) -> tuple[str, pd.DataFrame | None]:
+        return sym, _fetch_one(sym)
 
     t0 = time.perf_counter()
     rem = symbols[1:]
@@ -963,11 +1161,21 @@ def update_all_data(
     new_ohlcv = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("open", "high", "low", "close", "volume", "amount", "turnover_rate")}
     new_val = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb")}
 
-    spot_df = _fetch_spot_valuation_snapshot(code_to_sym)
-    use_fast_spot = (k == 1) and (not spot_df.empty) and (len(spot_df) > 3500)
+    spot_df = _fetch_spot_valuation_snapshot(code_to_sym, symbols=symbols, max_workers=max_workers)
+    spot_date_ok = True
+    if not spot_df.empty and "quote_date" in spot_df.columns:
+        valid_qdates = [d for d in spot_df["quote_date"].astype(str) if len(d) == 8 and d.isdigit()]
+        if valid_qdates:
+            top_qdate = pd.Series(valid_qdates).mode().iloc[0]
+            spot_date_ok = top_qdate == missing_dates[0].strftime("%Y%m%d")
+    use_fast_spot = (k == 1) and (not spot_df.empty) and (len(spot_df) > 3500) and spot_date_ok
 
     if use_fast_spot:
-        print(f"  [FAST-PATH] Filling 1 missing day ({missing_dates[0].date()}) via single-call A-share spot snapshot ({len(spot_df)} stocks).", flush=True)
+        print(
+            f"  [FAST-PATH] Filling 1 missing day ({missing_dates[0].date()}) via batch A-share spot snapshot "
+            f"({len(spot_df)} stocks).",
+            flush=True,
+        )
         for sym, row in spot_df.iterrows():
             j = sym_to_idx.get(sym)
             if j is None:
@@ -977,7 +1185,7 @@ def update_all_data(
             for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
                 new_val[col][0, j] = np.float32(row[col])
     else:
-        print(f"  [BACKFILL] Fetching {k} missing trading days via multi-threaded Sina history...", flush=True)
+        print(f"  [BACKFILL] Fetching {k} missing trading days via multi-threaded Sina/Tencent history...", flush=True)
         hist_map = _fetch_multiday_ohlcv(symbols, missing_dates[0], missing_dates[-1], max_workers=max_workers)
         date_to_pos = {d: i for i, d in enumerate(missing_dates)}
         for sym, df in hist_map.items():
@@ -1000,7 +1208,8 @@ def update_all_data(
                     new_ohlcv["amount"][pos, j] = np.float32(float(row["close"]) * float(row["volume"]))
                 if "turnover" in row and pd.notna(row["turnover"]):
                     tr_v = float(row["turnover"])
-                    new_ohlcv["turnover_rate"][pos, j] = np.float32(tr_v * 100.0 if tr_v <= 1.0 else tr_v)
+                    # Panel stores turnover_rate as decimal fraction (e.g. 0.0037 = 0.37%)
+                    new_ohlcv["turnover_rate"][pos, j] = np.float32(tr_v / 100.0 if tr_v > 1.0 else tr_v)
         # Anchor newest day valuation from spot snapshot if available
         if not spot_df.empty:
             for sym, row in spot_df.iterrows():

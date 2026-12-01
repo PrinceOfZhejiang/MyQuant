@@ -896,6 +896,45 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertAlmostEqual(mod._to_1e8_rmb(3.5e8), 3.5, places=4)  # BSE Yuan -> 1e8 RMB
         self.assertTrue(np.isnan(mod._to_1e8_rmb(np.nan)))
 
+    def test_parse_tencent_quote_text_units_and_date(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_tx",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod._canonical_to_tx_code("600519.SH"), "sh600519")
+        self.assertEqual(mod._canonical_to_tx_code("000001.SZ"), "sz000001")
+        self.assertEqual(mod._canonical_to_tx_code("430047.BJ"), "bj430047")
+
+        fields = [""] * 50
+        fields[0], fields[1], fields[2] = "1", "贵州茅台", "600519"
+        fields[3], fields[4], fields[5] = "1500.00", "1480.00", "1490.00"
+        fields[6] = "40000"
+        fields[30] = "20261201150000"
+        fields[33], fields[34] = "1510.00", "1485.00"
+        fields[36], fields[37], fields[38], fields[39] = "40000", "600000", "0.37", "22.5"
+        fields[44], fields[45], fields[46] = "18500.0", "18500.0", "6.8"
+        raw = f'v_sh600519="{"~".join(fields)}";'
+
+        parsed = mod._parse_tencent_quote_text(raw, {"sh600519": "600519.SH"})
+        self.assertIn("600519.SH", parsed)
+        row = parsed["600519.SH"]
+        self.assertAlmostEqual(row["close"], 1500.0, places=4)
+        self.assertAlmostEqual(row["open"], 1490.0, places=4)
+        self.assertAlmostEqual(row["volume"], 4_000_000.0, places=2)
+        self.assertAlmostEqual(row["amount"], 6_000_000_000.0, places=2)
+        self.assertAlmostEqual(row["turnover_rate"], 0.0037, places=6)
+        self.assertAlmostEqual(row["val_total_mv"], 1.85e12, places=2)
+        self.assertAlmostEqual(row["val_pe_ttm"], 22.5, places=4)
+        self.assertAlmostEqual(row["val_pb"], 6.8, places=4)
+        self.assertEqual(row["quote_date"], "20261201")
+
 
 if __name__ == "__main__":
     unittest.main()
