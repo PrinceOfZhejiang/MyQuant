@@ -1029,6 +1029,170 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         )
         self.assertEqual(card_err["card"]["header"]["template"], "red")
 
+    def test_corporate_action_reconciliation_prevents_fake_ex_dividend_crash(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_ca",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        old_dates = pd.date_range("2026-11-02", periods=10, freq="B", tz="UTC")
+        new_dates = [pd.Timestamp("2026-11-16", tz="UTC")]
+        n_old, n_s = len(old_dates), 2
+        close0 = np.column_stack([np.full(n_old, 20.0), np.full(n_old, 10.0)]).astype(np.float32)
+        panel = {
+            "dates_ns": old_dates.asi8.astype(np.int64),
+            "symbols": np.array(["600001.SH", "000001.SZ"]),
+            "sw_l1": np.array(["IndA", "IndB"]),
+            "board": np.array(["main", "main"]),
+            "tier": np.array(["core", "core"]),
+            "is_st": np.array([False, False]),
+            "days_since_ipo": np.full((n_old, n_s), 500.0, dtype=np.float32),
+            "open": close0.copy(),
+            "high": close0.copy(),
+            "low": close0.copy(),
+            "close": close0.copy(),
+            "volume": np.full((n_old, n_s), 1e6, dtype=np.float32),
+            "amount": close0 * 1e6,
+            "returns": np.zeros((n_old, n_s), dtype=np.float32),
+            "volatility": np.full((n_old, n_s), 0.01, dtype=np.float32),
+            "traded": np.ones((n_old, n_s), dtype=bool),
+            "eligible": np.ones((n_old, n_s), dtype=bool),
+            "limit_up": np.zeros((n_old, n_s), dtype=bool),
+            "limit_down": np.zeros((n_old, n_s), dtype=bool),
+            "limit_up_open": np.zeros((n_old, n_s), dtype=bool),
+            "limit_down_open": np.zeros((n_old, n_s), dtype=bool),
+            "turnover_rate": np.full((n_old, n_s), 0.02, dtype=np.float32),
+            "outstanding_share": np.full((n_old, n_s), 1e8, dtype=np.float32),
+            "margin_balance": np.full(n_old, 1.5e12, dtype=np.float64),
+            "margin_buy": np.full(n_old, 1.0e11, dtype=np.float64),
+            "avg_collateral_ratio": np.full(n_old, 260.0, dtype=np.float64),
+            "val_total_mv": np.full((n_old, n_s), 2e9, dtype=np.float32),
+            "val_circ_mv": np.full((n_old, n_s), 2e9, dtype=np.float32),
+            "val_pe_ttm": np.full((n_old, n_s), 20.0, dtype=np.float32),
+            "val_pb": np.full((n_old, n_s), 2.0, dtype=np.float32),
+            "bench_000300_SH": np.full(n_old, 4000.0, dtype=np.float64),
+        }
+        hetero = {"dates_ns": old_dates.asi8.astype(np.int64), "symbols": panel["symbols"].copy()}
+        extra = {"dates_ns": old_dates.asi8.astype(np.int64)}
+
+        # Stock 0 undergoes a 10-for-10 split: exchange prev_close drops from 20.0 -> 10.0, new close = 10.2 (+2%)
+        # Stock 1 has no split: prev_close = 10.0, new close = 10.1 (+1%)
+        new_c = np.array([[10.2, 10.1]], dtype=np.float32)
+        new_ohlcv = {
+            "open": new_c.copy(),
+            "high": new_c.copy(),
+            "low": new_c.copy(),
+            "close": new_c.copy(),
+            "volume": np.full((1, n_s), 2e6, dtype=np.float32),
+            "amount": new_c * 2e6,
+            "turnover_rate": np.full((1, n_s), 0.02, dtype=np.float32),
+        }
+        ca_log: list[dict] = []
+        out_p, _, _ = mod.append_panel_rows(
+            panel,
+            hetero,
+            extra,
+            new_dates,
+            new_ohlcv,
+            prev_close_first_day=np.array([10.0, 10.0], dtype=np.float64),
+            live_is_st={1: True},
+            corporate_action_log=ca_log,
+        )
+        self.assertEqual(len(ca_log), 1)
+        self.assertEqual(ca_log[0]["symbol"], "600001.SH")
+        self.assertAlmostEqual(ca_log[0]["adj_ratio"], 0.5, places=4)
+        # Historical close rescaled from 20.0 -> 10.0, so return is +2.0% instead of fake -49.0%
+        self.assertAlmostEqual(float(out_p["close"][n_old - 1, 0]), 10.0, places=4)
+        self.assertAlmostEqual(float(out_p["returns"][n_old, 0]), 0.02, places=4)
+        self.assertAlmostEqual(float(out_p["returns"][n_old, 1]), 0.01, places=4)
+        self.assertTrue(bool(out_p["is_st"][1]))
+
+    def test_validate_panel_quality_gate_blocks_corrupt_data(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_qg",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        n_t, n_s = 3, 120
+        base = {
+            "open": np.full((n_t, n_s), 10.0, dtype=np.float32),
+            "high": np.full((n_t, n_s), 10.5, dtype=np.float32),
+            "low": np.full((n_t, n_s), 9.8, dtype=np.float32),
+            "close": np.full((n_t, n_s), 10.2, dtype=np.float32),
+            "returns": np.full((n_t, n_s), 0.02, dtype=np.float32),
+            "traded": np.ones((n_t, n_s), dtype=bool),
+            "turnover_rate": np.full((n_t, n_s), 0.025, dtype=np.float32),
+            "days_since_ipo": np.full((n_t, n_s), 400.0, dtype=np.float32),
+            "val_circ_mv": np.full((n_t, n_s), 3e9, dtype=np.float32),
+            "margin_balance": np.full(n_t, 1.5e12, dtype=np.float64),
+        }
+        rep_ok = mod.validate_panel_quality(base, old_t=2)
+        self.assertTrue(rep_ok["passed"])
+
+        # Corrupt 1: 100x turnover unit drift (2.5 instead of 0.025)
+        bad_turn = dict(base)
+        bad_turn["turnover_rate"] = np.full((n_t, n_s), 2.5, dtype=np.float32)
+        rep_turn = mod.validate_panel_quality(bad_turn, old_t=2)
+        self.assertFalse(rep_turn["passed"])
+        self.assertTrue(any("Turnover rate" in e for e in rep_turn["errors"]))
+
+        # Corrupt 2: Non-positive price on a traded bar
+        bad_px = {k: v.copy() for k, v in base.items()}
+        bad_px["close"][2, 5] = -1.0
+        rep_px = mod.validate_panel_quality(bad_px, old_t=2)
+        self.assertFalse(rep_px["passed"])
+        self.assertTrue(any("non-positive" in e for e in rep_px["errors"]))
+
+    def test_gmtrade_executor_blocks_live_st_delisting_and_5pct_band_on_buy(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "gmtrade_executor_st_guard",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "gmtrade_executor.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        target_w = {
+            "000001.SZ": 0.25,  # Clean normal stock -> BUY allowed
+            "000002.SZ": 0.25,  # Live *ST name -> BUY blocked
+            "600003.SH": 0.25,  # Live delisting name (退) -> BUY blocked
+            "600004.SH": 0.25,  # Normal name but 5% ST limit band -> BUY blocked
+        }
+        # Currently holding 000005.SZ which JUST got capped *ST -> SELL must STILL be allowed!
+        curr_pos = {
+            "000005.SZ": {"volume": 5000, "sellable": 5000, "price": 5.0, "market_value": 25000.0},
+        }
+        quotes = {
+            "000001.SZ": {"name": "平安银行", "last": 10.0, "prev_close": 10.0, "bid1": 9.99, "ask1": 10.0, "high_limit": 11.0, "low_limit": 9.0},
+            "000002.SZ": {"name": "*ST测试", "last": 3.0, "prev_close": 3.0, "bid1": 2.99, "ask1": 3.0, "high_limit": 3.15, "low_limit": 2.85},
+            "600003.SH": {"name": "退市样例", "last": 2.0, "prev_close": 2.0, "bid1": 1.99, "ask1": 2.0, "high_limit": 2.20, "low_limit": 1.80},
+            "600004.SH": {"name": "隐藏帽子", "last": 10.0, "prev_close": 10.0, "bid1": 9.99, "ask1": 10.0, "high_limit": 10.50, "low_limit": 9.50},
+            "000005.SZ": {"name": "*ST持仓", "last": 5.0, "prev_close": 5.0, "bid1": 4.99, "ask1": 5.0, "high_limit": 5.25, "low_limit": 4.75},
+        }
+        sells, buys, skipped = mod.plan_rebalance_orders(
+            target_w, curr_pos, nav=100_000.0, available_cash=75_000.0, live_quotes=quotes
+        )
+        self.assertEqual([o["symbol"] for o in sells], ["000005.SZ"])
+        self.assertEqual([o["symbol"] for o in buys], ["000001.SZ"])
+        self.assertTrue(any("000002.SZ" in s and "ST/delisting" in s for s in skipped))
+        self.assertTrue(any("600003.SH" in s and "ST/delisting" in s for s in skipped))
+        self.assertTrue(any("600004.SH" in s and "5% ST limit band" in s for s in skipped))
+
 
 if __name__ == "__main__":
     unittest.main()

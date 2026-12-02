@@ -661,7 +661,9 @@ def _parse_tencent_quote_text(text: str, tx_to_sym: dict[str, str]) -> dict[str,
             except Exception:
                 return np.nan
 
+        name_s = str(fields[1]).strip()
         close_v = _f(3)
+        prev_close_v = _f(4)
         open_v = _f(5)
         high_v = _f(33)
         low_v = _f(34)
@@ -677,10 +679,18 @@ def _parse_tencent_quote_text(text: str, tx_to_sym: dict[str, str]) -> dict[str,
 
         if not (np.isfinite(close_v) and close_v > 0.0):
             continue
+        open_clean = open_v if (np.isfinite(open_v) and open_v > 0.0) else close_v
+        high_clean = high_v if (np.isfinite(high_v) and high_v > 0.0) else max(open_clean, close_v)
+        low_clean = low_v if (np.isfinite(low_v) and low_v > 0.0) else min(open_clean, close_v)
+        high_clean = max(high_clean, open_clean, close_v)
+        low_clean = min(low_clean, open_clean, close_v)
         rows[sym] = {
-            "open": open_v if (np.isfinite(open_v) and open_v > 0.0) else close_v,
-            "high": high_v if (np.isfinite(high_v) and high_v > 0.0) else close_v,
-            "low": low_v if (np.isfinite(low_v) and low_v > 0.0) else close_v,
+            "name": name_s,
+            "is_st": ("ST" in name_s.upper()) or ("退" in name_s),
+            "prev_close": prev_close_v if (np.isfinite(prev_close_v) and prev_close_v > 0.0) else np.nan,
+            "open": open_clean,
+            "high": high_clean,
+            "low": low_clean,
             "close": close_v,
             "volume": vol_lots * 100.0 if np.isfinite(vol_lots) else np.nan,  # lots -> shares
             "amount": amt_wan * 10000.0 if np.isfinite(amt_wan) else np.nan,  # 1e4 RMB -> RMB
@@ -767,8 +777,12 @@ def _fetch_spot_valuation_snapshot(
         sym = _normalize_code_to_symbol(r["代码"], code_to_sym)
         if sym is None:
             continue
+        name_s = str(r.get("名称", "")).strip()
         turn_pct = float(pd.to_numeric(r.get("换手率"), errors="coerce"))
         rows[sym] = {
+            "name": name_s,
+            "is_st": ("ST" in name_s.upper()) or ("退" in name_s),
+            "prev_close": float(pd.to_numeric(r.get("昨收"), errors="coerce")),
             "open": float(pd.to_numeric(r.get("今开"), errors="coerce")),
             "high": float(pd.to_numeric(r.get("最高"), errors="coerce")),
             "low": float(pd.to_numeric(r.get("最低"), errors="coerce")),
@@ -805,7 +819,7 @@ def _fetch_multiday_ohlcv(
         if tx_code is not None and hasattr(ak, "stock_zh_a_hist_tx"):
             for attempt in range(2):
                 try:
-                    tx_raw = ak.stock_zh_a_hist_tx(symbol=tx_code, start_date=s_tx, end_date=e_tx, adjust="")
+                    tx_raw = ak.stock_zh_a_hist_tx(symbol=tx_code, start_date=s_tx, end_date=e_tx, adjust="qfq")
                     if tx_raw is not None and not tx_raw.empty:
                         df = normalize_ohlcv(tx_raw)
                         if not df.empty:
@@ -813,7 +827,7 @@ def _fetch_multiday_ohlcv(
                 except Exception:
                     if attempt == 0:
                         time.sleep(0.3)
-        # 2. Fallback to Sina history
+        # 2. Fallback to Sina history (also proportional qfq)
         for attempt in range(2):
             try:
                 raw = fetch_akshare_history(sym, s_dt, e_dt)
@@ -864,6 +878,196 @@ def _fetch_multiday_ohlcv(
     return out
 
 
+def reconcile_corporate_actions(
+    panel_dict: dict[str, np.ndarray],
+    new_ohlcv: dict[str, np.ndarray],
+    *,
+    prev_close_first_day: np.ndarray | None = None,
+    overlap_close_map: dict[int, float] | None = None,
+    threshold: float = 0.005,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], list[dict[str, Any]]]:
+    """Keep historical panel prices continuous proportional `qfq` across ex-dividend/split days.
+
+    Compares the exchange-adjusted previous close (from Tencent spot `prev_close` on single-day
+    updates, or overlapping `qfq` history at `last_panel_date` on multi-day backfills) against
+    the panel's prior close. Whenever a dividend or split creates a gap > `threshold` (0.5%),
+    rescales historical OHLC columns for that stock by `ratio = ref_prev_close / old_close`
+    and sanitizes OHLC envelopes on the newly appended bars.
+    """
+    adj_panel = dict(panel_dict)
+    for col in ("open", "high", "low", "close"):
+        if col in adj_panel:
+            adj_panel[col] = adj_panel[col].copy()
+
+    clean_new = {k: v.copy() for k, v in new_ohlcv.items()}
+    # Enforce OHLC envelope consistency on newly appended bars
+    if all(c in clean_new for c in ("open", "high", "low", "close")):
+        o_n = clean_new["open"]
+        h_n = clean_new["high"]
+        l_n = clean_new["low"]
+        c_n = clean_new["close"]
+        valid_c = np.isfinite(c_n) & (c_n > 0.0)
+        o_n = np.where(valid_c & (~(np.isfinite(o_n) & (o_n > 0.0))), c_n, o_n)
+        hi_env = np.fmax(o_n, c_n)
+        lo_env = np.fmin(o_n, c_n)
+        h_n = np.where(valid_c, np.fmax(np.where(np.isfinite(h_n) & (h_n > 0.0), h_n, hi_env), hi_env), h_n)
+        l_n = np.where(valid_c, np.fmin(np.where(np.isfinite(l_n) & (l_n > 0.0), l_n, lo_env), lo_env), l_n)
+        clean_new["open"] = o_n.astype(np.float32)
+        clean_new["high"] = h_n.astype(np.float32)
+        clean_new["low"] = l_n.astype(np.float32)
+
+    old_close = adj_panel["close"]
+    old_t, n_s = old_close.shape
+    syms = adj_panel["symbols"]
+    events: list[dict[str, Any]] = []
+
+    for j in range(n_s):
+        ref_prev = np.nan
+        if overlap_close_map is not None and j in overlap_close_map:
+            ref_prev = float(overlap_close_map[j])
+        elif prev_close_first_day is not None and j < len(prev_close_first_day):
+            ref_prev = float(prev_close_first_day[j])
+
+        if not (np.isfinite(ref_prev) and ref_prev > 0.0):
+            continue
+
+        # Find most recent valid historical close (look back up to 60 trading days if recently suspended)
+        old_c = np.nan
+        look_lo = max(0, old_t - 60)
+        for t_idx in range(old_t - 1, look_lo - 1, -1):
+            v = float(old_close[t_idx, j])
+            if np.isfinite(v) and v > 0.0:
+                old_c = v
+                break
+        if not (np.isfinite(old_c) and old_c > 0.0):
+            continue
+
+        ratio = ref_prev / old_c
+        if 0.10 < ratio < 5.0 and abs(ratio - 1.0) > threshold:
+            scale = np.float32(ratio)
+            for col in ("open", "high", "low", "close"):
+                if col in adj_panel:
+                    adj_panel[col][:, j] = (adj_panel[col][:, j].astype(np.float64) * float(scale)).astype(
+                        adj_panel[col].dtype
+                    )
+            events.append(
+                {
+                    "symbol": str(syms[j]),
+                    "old_close": round(old_c, 4),
+                    "ref_prev_close": round(ref_prev, 4),
+                    "adj_ratio": round(ratio, 6),
+                }
+            )
+    return adj_panel, clean_new, events
+
+
+def validate_panel_quality(
+    out_panel: dict[str, np.ndarray],
+    old_t: int,
+    *,
+    strict_min_traded_ratio: float = 0.70,
+) -> dict[str, Any]:
+    """Pre-write data quality gate guarding against unit bugs, broken crawls, and bad prices."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    close_new = out_panel["close"][old_t:].astype(np.float64)
+    open_new = out_panel["open"][old_t:].astype(np.float64)
+    high_new = out_panel["high"][old_t:].astype(np.float64)
+    low_new = out_panel["low"][old_t:].astype(np.float64)
+    ret_new = out_panel["returns"][old_t:].astype(np.float64)
+    tr_new = out_panel["traded"][old_t:].astype(bool)
+    turn_new = out_panel["turnover_rate"][old_t:].astype(np.float64)
+    ipo_new = out_panel["days_since_ipo"][old_t:].astype(np.float64)
+    k, n_s = close_new.shape
+
+    non_pos = int(np.sum(tr_new & ((close_new <= 0.0) | (open_new <= 0.0) | (high_new <= 0.0) | (low_new <= 0.0))))
+    if non_pos > 0:
+        errors.append(f"Found {non_pos} non-positive OHLC prices on newly appended traded bars.")
+
+    ohlc_bad = int(
+        np.sum(tr_new & ((high_new < low_new - 1e-6) | (high_new < close_new * 0.995) | (low_new > close_new * 1.005)))
+    )
+    if ohlc_bad > 0:
+        errors.append(f"Found {ohlc_bad} OHLC envelope violations on newly appended traded bars.")
+
+    traded_per_day = [int(np.sum(tr_new[i])) for i in range(k)]
+    min_traded = min(traded_per_day) if traded_per_day else 0
+    if n_s >= 1000:
+        req_min = int(n_s * strict_min_traded_ratio)
+        if min_traded < req_min:
+            errors.append(
+                f"Traded stock count dropped to {min_traded}/{n_s} (< {req_min}); possible broken feed."
+            )
+
+    fin_turn = turn_new[tr_new & np.isfinite(turn_new) & (turn_new > 0.0)]
+    med_turn = float(np.median(fin_turn)) if fin_turn.size > 0 else float("nan")
+    if n_s >= 100 and np.isfinite(med_turn):
+        if med_turn > 0.30 or med_turn < 0.0005:
+            errors.append(
+                f"Turnover rate median={med_turn:.4f} outside decimal fraction bounds [0.0005, 0.30] (unit mismatch?)."
+            )
+
+    ext_ret_counts: list[int] = []
+    for i in range(k):
+        m_i = tr_new[i] & np.isfinite(ret_new[i]) & (ipo_new[i] >= 60.0)
+        ext_i = int(np.sum(m_i & (np.abs(ret_new[i]) > 0.35)))
+        ext_ret_counts.append(ext_i)
+        lim_i = max(15, int(0.005 * max(traded_per_day[i], 1)))
+        if ext_i > lim_i:
+            errors.append(
+                f"Day +{i} has {ext_i} extreme non-IPO returns (|ret|>35%, limit={lim_i}); check corporate actions."
+            )
+
+    circ_cov = float("nan")
+    if "val_circ_mv" in out_panel and k > 0:
+        mv_last = out_panel["val_circ_mv"][-1].astype(np.float64)
+        tr_last = tr_new[-1]
+        denom = max(int(np.sum(tr_last)), 1)
+        circ_cov = float(np.sum(tr_last & np.isfinite(mv_last) & (mv_last > 0.0)) / denom)
+        if n_s >= 100 and circ_cov < 0.70:
+            errors.append(f"Latest day circ_mv coverage is only {circ_cov:.1%} (< 70%).")
+
+    if "margin_balance" in out_panel and not np.isfinite(float(out_panel["margin_balance"][-1])):
+        warnings.append("Latest margin_balance is NaN (will auto-fallback to lag1 or patch on morning run).")
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "metrics": {
+            "new_days": k,
+            "min_traded_per_day": min_traded,
+            "median_turnover_rate": round(med_turn, 6) if np.isfinite(med_turn) else None,
+            "max_extreme_ret_per_day": max(ext_ret_counts) if ext_ret_counts else 0,
+            "latest_circ_mv_coverage": round(circ_cov, 4) if np.isfinite(circ_cov) else None,
+        },
+    }
+
+
+def _send_data_quality_alert(title: str, message: str) -> None:
+    """Best-effort red Feishu alert when the pre-write data quality gate blocks a save."""
+    webhook = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
+    if not webhook:
+        return
+    try:
+        import importlib.util
+
+        fs_path = Path(__file__).resolve().with_name("feishu_notifier.py")
+        if not fs_path.exists():
+            return
+        spec = importlib.util.spec_from_file_location("feishu_notifier", fs_path)
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        card = mod.build_alert_card(title, message, color="red")
+        mod.send_feishu_payload(webhook, card, secret=os.environ.get("FEISHU_WEBHOOK_SECRET", ""))
+        print("[ALERT] Sent red Data Quality Gate alert to Feishu.", flush=True)
+    except Exception as exc:
+        print(f"[WARN] Failed to deliver Feishu data quality alert: {exc}", flush=True)
+
+
 def append_panel_rows(
     panel_dict: dict[str, np.ndarray],
     hetero_dict: dict[str, np.ndarray],
@@ -876,21 +1080,34 @@ def append_panel_rows(
     new_benchmarks: dict[str, np.ndarray] | None = None,
     hetero_updates: dict[str, np.ndarray] | None = None,
     extra_updates: dict[str, np.ndarray] | None = None,
+    prev_close_first_day: np.ndarray | None = None,
+    overlap_close_map: dict[int, float] | None = None,
+    live_is_st: dict[int, bool] | None = None,
+    corporate_action_log: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Pure, deterministic array merger that appends `k` new trading days with exact schema parity."""
     k = len(new_dates)
     if k == 0:
         return dict(panel_dict), dict(hetero_dict), dict(extra_dict)
 
-    old_dates_ns = panel_dict["dates_ns"].astype(np.int64)
+    adj_panel, clean_ohlcv, ca_events = reconcile_corporate_actions(
+        panel_dict,
+        new_ohlcv,
+        prev_close_first_day=prev_close_first_day,
+        overlap_close_map=overlap_close_map,
+    )
+    if corporate_action_log is not None:
+        corporate_action_log.extend(ca_events)
+
+    old_dates_ns = adj_panel["dates_ns"].astype(np.int64)
     old_t = int(old_dates_ns.shape[0])
-    n_s = int(panel_dict["symbols"].shape[0])
+    n_s = int(adj_panel["symbols"].shape[0])
     new_ns = np.array([int(pd.Timestamp(d).tz_convert("UTC").normalize().value) for d in new_dates], dtype=np.int64)
     all_dates_ns = np.concatenate([old_dates_ns, new_ns])
     all_dates = pd.DatetimeIndex(pd.to_datetime(all_dates_ns, unit="ns", utc=True))
 
     out_panel: dict[str, np.ndarray] = {}
-    for key, arr in panel_dict.items():
+    for key, arr in adj_panel.items():
         if key == "dates_ns":
             out_panel[key] = all_dates_ns
         elif arr.ndim == 1 and arr.shape[0] == n_s:
@@ -903,8 +1120,8 @@ def append_panel_rows(
                 pad = new_benchmarks[key].astype(arr.dtype)
             out_panel[key] = np.concatenate([arr, pad])
         elif arr.ndim == 2 and arr.shape == (old_t, n_s):
-            if key in new_ohlcv:
-                pad = new_ohlcv[key].astype(arr.dtype)
+            if key in clean_ohlcv:
+                pad = clean_ohlcv[key].astype(arr.dtype)
             elif new_valuation and key in new_valuation:
                 pad = new_valuation[key].astype(arr.dtype)
             elif arr.dtype == np.bool_:
@@ -914,6 +1131,11 @@ def append_panel_rows(
             out_panel[key] = np.vstack([arr, pad])
         else:
             out_panel[key] = arr.copy()
+
+    if live_is_st and "is_st" in out_panel:
+        for j, flag in live_is_st.items():
+            if 0 <= j < n_s:
+                out_panel["is_st"][j] = bool(flag)
 
     # Recompute derived causal fields across the newly appended tail (using prior 25-day context)
     ctx_lo = max(0, old_t - 25)
@@ -1254,10 +1476,20 @@ def update_all_data(
 
     k = len(missing_dates)
     n_s = len(symbols)
+    old_t = int(panel_dict["dates_ns"].shape[0])
     new_ohlcv = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("open", "high", "low", "close", "volume", "amount", "turnover_rate")}
     new_val = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb")}
+    prev_close_first_day = np.full(n_s, np.nan, dtype=np.float64)
+    overlap_close_map: dict[int, float] = {}
+    live_is_st: dict[int, bool] = {}
 
     spot_df = _fetch_spot_valuation_snapshot(code_to_sym, symbols=symbols, max_workers=max_workers)
+    if not spot_df.empty and "is_st" in spot_df.columns:
+        for sym, row in spot_df.iterrows():
+            j = sym_to_idx.get(sym)
+            if j is not None:
+                live_is_st[j] = bool(row["is_st"])
+
     spot_date_ok = True
     if not spot_df.empty and "quote_date" in spot_df.columns:
         valid_qdates = [d for d in spot_df["quote_date"].astype(str) if len(d) == 8 and d.isdigit()]
@@ -1276,14 +1508,17 @@ def update_all_data(
             j = sym_to_idx.get(sym)
             if j is None:
                 continue
+            if "prev_close" in row and pd.notna(row["prev_close"]):
+                prev_close_first_day[j] = float(row["prev_close"])
             for col in ("open", "high", "low", "close", "volume", "amount", "turnover_rate"):
                 new_ohlcv[col][0, j] = np.float32(row[col])
             for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
                 new_val[col][0, j] = np.float32(row[col])
     else:
-        print(f"  [BACKFILL] Fetching {k} missing trading days via multi-threaded Sina/Tencent history...", flush=True)
+        print(f"  [BACKFILL] Fetching {k} missing trading days via multi-threaded Sina/Tencent qfq history...", flush=True)
         hist_map = _fetch_multiday_ohlcv(symbols, missing_dates[0], missing_dates[-1], max_workers=max_workers)
         date_to_pos = {d: i for i, d in enumerate(missing_dates)}
+        last_date_norm = last_date.tz_convert("UTC").normalize()
         for sym, df in hist_map.items():
             j = sym_to_idx.get(sym)
             if j is None:
@@ -1291,6 +1526,8 @@ def update_all_data(
             for d, row in df.iterrows():
                 ts = pd.Timestamp(d)
                 dn = (ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")).normalize()
+                if dn == last_date_norm and pd.notna(row["close"]) and float(row["close"]) > 0.0:
+                    overlap_close_map[j] = float(row["close"])
                 pos = date_to_pos.get(dn)
                 if pos is None:
                     continue
@@ -1340,6 +1577,7 @@ def update_all_data(
                     arr[i] = float(margin_df.loc[d, col])
         new_margin[col] = arr
 
+    ca_log: list[dict[str, Any]] = []
     out_panel, out_hetero, out_extra = append_panel_rows(
         panel_dict,
         hetero_dict,
@@ -1349,9 +1587,33 @@ def update_all_data(
         new_valuation=new_val,
         new_margin=new_margin,
         new_benchmarks=new_bench,
+        prev_close_first_day=prev_close_first_day if use_fast_spot else None,
+        overlap_close_map=overlap_close_map if overlap_close_map else None,
+        live_is_st=live_is_st if live_is_st else None,
+        corporate_action_log=ca_log,
     )
     del panel_dict, hetero_dict, extra_dict
     gc.collect()
+
+    if ca_log:
+        sample_ca = ", ".join(f"{e['symbol']}({e['adj_ratio']:.4f})" for e in ca_log[:8])
+        print(
+            f"  [ADJ] Reconciled {len(ca_log)} corporate action(s) (proportional qfq): {sample_ca}",
+            flush=True,
+        )
+
+    quality_report = validate_panel_quality(out_panel, old_t)
+    print(
+        f"  [QUALITY GATE] passed={quality_report['passed']} | metrics={quality_report['metrics']}",
+        flush=True,
+    )
+    if not quality_report["passed"]:
+        err_text = "\n".join(f"- {e}" for e in quality_report["errors"])
+        _send_data_quality_alert(
+            title=f"MyQuant Data Quality Gate BLOCKED ({missing_dates[-1].date()})",
+            message=f"Panel save aborted to protect archive integrity:\n{err_text}\n\nMetrics: `{quality_report['metrics']}`",
+        )
+        raise RuntimeError(f"Pre-write Data Quality Gate failed:\n{err_text}")
 
     _overlay_latest_hetero_events(out_hetero, out_extra, code_to_sym, sym_to_idx, missing_dates)
 
@@ -1365,6 +1627,9 @@ def update_all_data(
         "last_panel_date": str(missing_dates[-1].date()),
         "missing_days_filled": k,
         "margin_fresh": latest_margin_ok,
+        "corporate_actions_adjusted": len(ca_log),
+        "live_st_count": int(np.sum(out_panel["is_st"])) if "is_st" in out_panel else 0,
+        "data_quality": quality_report,
         "etf_last_dates": etf_dates,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
@@ -1374,7 +1639,7 @@ def update_all_data(
 
     print(
         f"Update complete in {status['elapsed_sec']}s | Latest date={status['last_panel_date']} | "
-        f"+{k} days | Margin fresh={latest_margin_ok}",
+        f"+{k} days | Adj={len(ca_log)} | Quality=PASS | Margin fresh={latest_margin_ok}",
         flush=True,
     )
     return status

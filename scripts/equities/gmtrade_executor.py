@@ -116,8 +116,16 @@ def _canonical_to_tx_code(symbol: str) -> str | None:
     return f"{prefix}{code}" if (prefix and code.isdigit()) else None
 
 
-def fetch_live_quotes_tencent(symbols: list[str], *, timeout: float = 8.0) -> dict[str, dict[str, float]]:
-    """Fetch real-time quotes (`last`, `prev_close`, `bid1`, `ask1`, `high_limit`, `low_limit`)."""
+def is_blocked_live_buy_name(name: str) -> bool:
+    """Return True if a live security name indicates ST, *ST, or delisting risk."""
+    s = str(name or "").strip()
+    if not s:
+        return False
+    return ("ST" in s.upper()) or ("退" in s)
+
+
+def fetch_live_quotes_tencent(symbols: list[str], *, timeout: float = 8.0) -> dict[str, dict[str, Any]]:
+    """Fetch real-time quotes (`name`, `is_st_or_delist`, `last`, `prev_close`, `bid1`, `ask1`, limits)."""
     tx_to_sym: dict[str, str] = {}
     tx_codes: list[str] = []
     for sym in sorted(set(symbols)):
@@ -128,7 +136,7 @@ def fetch_live_quotes_tencent(symbols: list[str], *, timeout: float = 8.0) -> di
     if not tx_codes:
         return {}
 
-    quotes: dict[str, dict[str, float]] = {}
+    quotes: dict[str, dict[str, Any]] = {}
     headers = {"User-Agent": "Mozilla/5.0"}
     for i in range(0, len(tx_codes), 60):
         batch = tx_codes[i : i + 60]
@@ -157,6 +165,8 @@ def fetch_live_quotes_tencent(symbols: list[str], *, timeout: float = 8.0) -> di
                 except Exception:
                     return float("nan")
 
+            live_name = str(fields[1]).strip()
+            is_st_flag = is_blocked_live_buy_name(live_name)
             last_px = _f(3)
             prev_close = _f(4)
             open_px = _f(5)
@@ -170,11 +180,18 @@ def fetch_live_quotes_tencent(symbols: list[str], *, timeout: float = 8.0) -> di
                 last_px = prev_close
             if not (math.isfinite(hi_lim) and hi_lim > 0.0) and math.isfinite(prev_close) and prev_close > 0.0:
                 code = sym.split(".")[0]
-                pct = 0.20 if code.startswith(("30", "68")) else 0.10
+                if is_st_flag and not code.startswith(("30", "68")):
+                    pct = 0.05
+                elif code.startswith(("30", "68")):
+                    pct = 0.20
+                else:
+                    pct = 0.10
                 hi_lim = round_to_tick(prev_close * (1.0 + pct), sym, mode="nearest")
                 lo_lim = round_to_tick(prev_close * (1.0 - pct), sym, mode="nearest")
 
             quotes[sym] = {
+                "name": live_name,
+                "is_st_or_delist": is_st_flag,
                 "last": last_px,
                 "prev_close": prev_close,
                 "open": open_px,
@@ -192,7 +209,7 @@ def plan_rebalance_orders(
     current_positions: dict[str, dict[str, float]],
     nav: float,
     available_cash: float,
-    live_quotes: dict[str, dict[str, float]],
+    live_quotes: dict[str, dict[str, Any]],
     *,
     drift_buffer: float = 0.025,
     cash_reserve_pct: float = 0.005,
@@ -200,7 +217,7 @@ def plan_rebalance_orders(
     fee_buffer: float = 0.0015,
     order_type: str = "limit",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Compute exact sell-before-buy lot-rounded order plan with limit-price guards."""
+    """Compute exact sell-before-buy lot-rounded order plan with limit-price and ST guards."""
     sell_orders: list[dict[str, Any]] = []
     buy_orders: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -287,6 +304,7 @@ def plan_rebalance_orders(
         w_tgt = norm_tgt[sym]
         pos = norm_pos.get(sym, {})
         vol = int(round(float(pos.get("volume", 0))))
+        q_info = live_quotes.get(sym, {})
         base_px, hi_lim, lo_lim = _ref_price(sym, "buy")
         mv = float(pos.get("market_value", 0.0) or 0.0)
         if mv <= 0.0 and base_px > 0.0:
@@ -294,6 +312,21 @@ def plan_rebalance_orders(
         w_now = mv / nav
         if (w_tgt - w_now) <= drift_buffer:
             continue
+        if not is_etf_symbol(sym):
+            live_name = str(q_info.get("name", "") or "")
+            if bool(q_info.get("is_st_or_delist", False)) or is_blocked_live_buy_name(live_name):
+                skipped.append(f"BUY {sym}: blocked live ST/delisting ({live_name or 'flagged'})")
+                continue
+            prev_c = float(q_info.get("prev_close", float("nan")))
+            if (
+                math.isfinite(prev_c)
+                and prev_c > 0.0
+                and math.isfinite(hi_lim)
+                and hi_lim > 0.0
+                and (hi_lim / prev_c - 1.0) <= 0.06
+            ):
+                skipped.append(f"BUY {sym}: blocked 5% ST limit band ({hi_lim}/{prev_c})")
+                continue
         if not (math.isfinite(base_px) and base_px > 0.0):
             skipped.append(f"BUY {sym}: missing valid quote")
             continue
