@@ -60,6 +60,8 @@ def init(context):
     context.target_weights = {}
     context.last_signal_date = ""
     context.hold_days = {}
+    context.rebal_sell_date = ""
+    context.rebal_buy_date = ""
 
 
 def _load_target_weights(context, stage_name):
@@ -149,11 +151,7 @@ def _is_tradable_bar(bar_dict, sym, side):
     return True
 
 
-def open_auction(context, bar_dict):
-    """Reload latest CSV right before 09:26 auction, then execute sells/trims first."""
-    _load_target_weights(context, "open_auction")
-    if not context.target_weights:
-        return
+def _execute_sells(context, bar_dict):
     curr_w = _current_weights(context)
     for sym, w_now in curr_w.items():
         w_tgt = context.target_weights.get(sym, 0.0)
@@ -162,18 +160,36 @@ def open_auction(context, bar_dict):
                 order_target_percent(sym, w_tgt)  # noqa: F821
 
 
+def open_auction(context, bar_dict):
+    """Reload latest CSV right before 09:26 auction, then execute sells/trims first."""
+    today_str = _current_date_str(context)
+    _load_target_weights(context, "open_auction")
+    if not context.target_weights:
+        return
+    if getattr(context, "rebal_sell_date", "") != today_str:
+        _execute_sells(context, bar_dict)
+        context.rebal_sell_date = today_str
+
+
 def handle_bar(context, bar_dict):
-    """Execute buys and weight additions at 09:30 using settled proceeds."""
+    """Execute buys once per day at 09:30 (or first bar on midday launch) using settled proceeds."""
+    today_str = _current_date_str(context)
+    if getattr(context, "rebal_buy_date", "") == today_str:
+        return
     if not context.target_weights:
         _load_target_weights(context, "handle_bar")
     if not context.target_weights:
         return
+    if getattr(context, "rebal_sell_date", "") != today_str:
+        _execute_sells(context, bar_dict)
+        context.rebal_sell_date = today_str
     curr_w = _current_weights(context)
     for sym, w_tgt in context.target_weights.items():
         w_now = curr_w.get(sym, 0.0)
         if (w_tgt - w_now) > REBALANCE_DRIFT_BUFFER:
             if _is_tradable_bar(bar_dict, sym, side="buy"):
                 order_target_percent(sym, w_tgt)  # noqa: F821
+    context.rebal_buy_date = today_str
 
 
 def after_trading(context):
