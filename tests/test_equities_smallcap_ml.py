@@ -935,6 +935,100 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertAlmostEqual(row["val_pb"], 6.8, places=4)
         self.assertEqual(row["quote_date"], "20261201")
 
+    def test_gmtrade_executor_planning_and_hold_days(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "gmtrade_executor_test",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "gmtrade_executor.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # Symbol conversions and tick rounding
+        self.assertEqual(mod.canonical_to_gm_symbol("600519.SH"), "SHSE.600519")
+        self.assertEqual(mod.canonical_to_gm_symbol("000001.SZ"), "SZSE.000001")
+        self.assertEqual(mod.gm_to_canonical_symbol("SHSE.511260"), "511260.SH")
+        self.assertEqual(mod.gm_to_canonical_symbol("SZSE.159985"), "159985.SZ")
+        self.assertTrue(mod.is_etf_symbol("511260.SH"))
+        self.assertFalse(mod.is_etf_symbol("600519.SH"))
+        self.assertAlmostEqual(mod.round_to_tick(136.3346, "511260.SH"), 136.335, places=4)
+        self.assertAlmostEqual(mod.round_to_tick(10.126, "000001.SZ"), 10.13, places=4)
+
+        # Idempotent trading-day hold_days tracker
+        t1 = mod.update_hold_days_tracker(None, ["511260.SH", "511090.SH"], "2026-12-02")
+        self.assertEqual(t1["hold_days"], {"511090.SH": 1, "511260.SH": 1})
+        t1_again = mod.update_hold_days_tracker(t1, ["511260.SH", "511090.SH"], "2026-12-02")
+        self.assertEqual(t1_again["hold_days"], {"511090.SH": 1, "511260.SH": 1})
+        t2 = mod.update_hold_days_tracker(t1, ["511260.SH", "000001.SZ"], "2026-12-03")
+        self.assertEqual(t2["hold_days"], {"000001.SZ": 1, "511260.SH": 2})
+
+        # Rebalance planning: sell exited stock, respect limit-up buy skip, respect T+1 & lot sizing
+        target_w = {"511260.SH": 0.50, "000001.SZ": 0.25, "000002.SZ": 0.25}
+        curr_pos = {
+            "511090.SH": {"volume": 4000, "sellable": 4000, "price": 120.0, "market_value": 480000.0},
+            "511260.SH": {"volume": 3600, "sellable": 3600, "price": 136.0, "market_value": 489600.0},
+        }
+        quotes = {
+            "511090.SH": {"last": 120.0, "bid1": 120.0, "ask1": 120.01, "high_limit": 132.0, "low_limit": 108.0},
+            "511260.SH": {"last": 136.0, "bid1": 136.0, "ask1": 136.01, "high_limit": 149.6, "low_limit": 122.4},
+            "000001.SZ": {"last": 10.0, "bid1": 9.99, "ask1": 10.0, "high_limit": 11.0, "low_limit": 9.0},
+            # 000002.SZ is locked at limit-up -> must be skipped!
+            "000002.SZ": {"last": 11.0, "bid1": 11.0, "ask1": 11.0, "high_limit": 11.0, "low_limit": 9.0},
+        }
+        sells, buys, skipped = mod.plan_rebalance_orders(
+            target_w, curr_pos, nav=1_000_000.0, available_cash=30_400.0, live_quotes=quotes
+        )
+        self.assertEqual([o["gm_symbol"] for o in sells], ["SHSE.511090"])
+        self.assertEqual(sells[0]["volume"], 4000)
+        # 511260.SH is at 48.96% vs 50% (within 2.5% drift buffer -> no buy); 000002.SZ limit-up skipped
+        self.assertEqual([o["gm_symbol"] for o in buys], ["SZSE.000001"])
+        self.assertEqual(buys[0]["volume"] % 100, 0)
+        self.assertGreater(buys[0]["volume"], 20000)
+        self.assertTrue(any("000002.SZ" in s for s in skipped))
+
+    def test_feishu_notifier_card_and_signature(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "feishu_notifier_test",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "feishu_notifier.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        sig = mod.compute_feishu_signature(1700000000, "test_secret")
+        self.assertTrue(isinstance(sig, str) and len(sig) > 20)
+        self.assertEqual(sig, mod.compute_feishu_signature(1700000000, "test_secret"))
+
+        summary = {
+            "signal_date": "2026-12-02",
+            "regime": "BEAR_SHIELD",
+            "effective_liquidity_mode": "margin_open",
+            "latest_margin_fresh": True,
+            "selection_mode": "real_account_state",
+            "effective_capital": 1_000_000.0,
+            "equity_weight_sum": 0.0,
+            "shield_weight_sum": 1.0,
+        }
+        tgt_df = pd.DataFrame(
+            [{"symbol": "511260.SH", "asset_class": "macro_etf", "target_weight": 0.5, "est_shares": 3600}]
+        )
+        card = mod.build_daily_signal_card(summary, tgt_df)
+        self.assertEqual(card["msg_type"], "interactive")
+        self.assertEqual(card["card"]["header"]["template"], "orange")
+
+        card_err = mod.build_daily_signal_card(
+            summary,
+            tgt_df,
+            execution_report={"dry_run": False, "errors": ["BUY 000001.SZ rejected"]},
+        )
+        self.assertEqual(card_err["card"]["header"]["template"], "red")
+
 
 if __name__ == "__main__":
     unittest.main()
