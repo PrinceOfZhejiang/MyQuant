@@ -216,13 +216,37 @@ def _is_tradable_bar(bar_dict, sym, side):
     return True
 
 
-def _execute_sells(context, bar_dict):
+def _current_time_str(context):
+    try:
+        return get_datetime().strftime("%H:%M:%S")  # noqa: F821
+    except Exception:
+        try:
+            if context.current_dt is not None:
+                return context.current_dt.strftime("%H:%M:%S")
+        except Exception:
+            pass
+        return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def _execute_sells(context, bar_dict, stage_name):
     curr_w = _current_weights(context)
-    for sym, w_now in curr_w.items():
+    sold = []
+    skipped = []
+    for sym, w_now in sorted(curr_w.items()):
         w_tgt = context.target_weights.get(sym, 0.0)
         if w_tgt == 0.0 or (w_now - w_tgt) > REBALANCE_DRIFT_BUFFER:
             if _is_tradable_bar(bar_dict, sym, side="sell"):
                 order_target_percent(sym, w_tgt)  # noqa: F821
+                sold.append("%s(%.1f%%->%.1f%%)" % (sym, w_now * 100.0, w_tgt * 100.0))
+            else:
+                skipped.append(sym)
+    bar_t = _current_time_str(context)
+    if sold:
+        _log_info("[%s %s] Submitted %d sell/trim order(s): %s" % (stage_name, bar_t, len(sold), ", ".join(sold)))
+    else:
+        _log_info("[%s %s] No sell/trim orders needed." % (stage_name, bar_t))
+    if skipped:
+        _log_warn("[%s %s] Skipped untradable/limit-down sell(s): %s" % (stage_name, bar_t, ", ".join(skipped)))
 
 
 def open_auction(context, bar_dict):
@@ -236,12 +260,12 @@ def open_auction(context, bar_dict):
     except Exception:
         sell_done = ""
     if sell_done != today_str:
-        _execute_sells(context, bar_dict)
+        _execute_sells(context, bar_dict, "open_auction")
         context.rebal_sell_date = today_str
 
 
 def handle_bar(context, bar_dict):
-    """Execute buys once per day at 09:30 (or first bar on midday launch) using settled proceeds."""
+    """Reload latest CSV and execute buys once per day at 09:30 (or first bar on midday launch)."""
     today_str = _current_date_str(context)
     try:
         buy_done = context.rebal_buy_date
@@ -249,23 +273,38 @@ def handle_bar(context, bar_dict):
         buy_done = ""
     if buy_done == today_str:
         return
-    if not context.target_weights:
-        _load_target_weights(context, "handle_bar")
+
+    # Always reload latest CSV once per day before placing orders so late uploads up to 09:29 are picked up
+    _load_target_weights(context, "handle_bar")
     if not context.target_weights:
         return
+
     try:
         sell_done = context.rebal_sell_date
     except Exception:
         sell_done = ""
     if sell_done != today_str:
-        _execute_sells(context, bar_dict)
+        _execute_sells(context, bar_dict, "handle_bar")
         context.rebal_sell_date = today_str
+
     curr_w = _current_weights(context)
-    for sym, w_tgt in context.target_weights.items():
+    bought = []
+    skipped = []
+    for sym, w_tgt in sorted(context.target_weights.items()):
         w_now = curr_w.get(sym, 0.0)
         if (w_tgt - w_now) > REBALANCE_DRIFT_BUFFER:
             if _is_tradable_bar(bar_dict, sym, side="buy"):
                 order_target_percent(sym, w_tgt)  # noqa: F821
+                bought.append("%s(%.1f%%->%.1f%%)" % (sym, w_now * 100.0, w_tgt * 100.0))
+            else:
+                skipped.append(sym)
+    bar_t = _current_time_str(context)
+    if bought:
+        _log_info("[handle_bar %s] Submitted %d buy/add order(s): %s" % (bar_t, len(bought), ", ".join(bought)))
+    else:
+        _log_info("[handle_bar %s] No buy/add orders needed (all within %.1f%% drift buffer)." % (bar_t, REBALANCE_DRIFT_BUFFER * 100.0))
+    if skipped:
+        _log_warn("[handle_bar %s] Skipped untradable/limit-up buy(s): %s" % (bar_t, ", ".join(skipped)))
     context.rebal_buy_date = today_str
 
 
