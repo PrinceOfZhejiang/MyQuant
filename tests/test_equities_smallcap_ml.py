@@ -1416,6 +1416,166 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         )
         self.assertAlmostEqual(float(out_p["outstanding_share"][2, 0]), 2e8, delta=1e3)
 
+    def test_annual_panel_maintenance_ipo_expansion_pit_and_health_audit(self) -> None:
+        import importlib.util
+        import json
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "annual_panel_maintenance_test",
+            root / "scripts" / "equities" / "annual_panel_maintenance.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # Verify annual maintenance notebook is valid JSON with expected shared-dataset workflow
+        nb_path = root / "notebooks" / "kaggle_annual_maintenance.ipynb"
+        nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(nb_data["cells"]), 5)
+
+        dates = pd.date_range("2026-08-17", periods=10, freq="B", tz="UTC")
+        dates_ns = dates.as_unit("ns").asi8.astype(np.int64)
+        n_t, old_n = len(dates), 2
+        panel = {
+            "dates_ns": dates_ns,
+            "symbols": np.array(["600519.SH", "000001.SZ"], dtype="<U16"),
+            "sw_l1": np.array(["食品饮料", "银行"], dtype="<U16"),
+            "board": np.array(["main", "main"], dtype="<U16"),
+            "tier": np.array(["csi300", "csi300"], dtype="<U16"),
+            "is_st": np.array([False, False], dtype=np.bool_),
+            "days_since_ipo": np.full((n_t, old_n), 1000.0, dtype=np.float32),
+            "open": np.full((n_t, old_n), 20.0, dtype=np.float32),
+            "high": np.full((n_t, old_n), 20.5, dtype=np.float32),
+            "low": np.full((n_t, old_n), 19.5, dtype=np.float32),
+            "close": np.full((n_t, old_n), 20.0, dtype=np.float32),
+            "volume": np.full((n_t, old_n), 1_000_000.0, dtype=np.float32),
+            "amount": np.full((n_t, old_n), 20_000_000.0, dtype=np.float32),
+            "returns": np.zeros((n_t, old_n), dtype=np.float32),
+            "volatility": np.full((n_t, old_n), 0.02, dtype=np.float32),
+            "traded": np.ones((n_t, old_n), dtype=np.bool_),
+            "eligible": np.ones((n_t, old_n), dtype=np.bool_),
+            "limit_up": np.zeros((n_t, old_n), dtype=np.bool_),
+            "limit_down": np.zeros((n_t, old_n), dtype=np.bool_),
+            "limit_up_open": np.zeros((n_t, old_n), dtype=np.bool_),
+            "limit_down_open": np.zeros((n_t, old_n), dtype=np.bool_),
+            "turnover_rate": np.full((n_t, old_n), 0.01, dtype=np.float32),
+            "outstanding_share": np.full((n_t, old_n), 1.0e8, dtype=np.float32),
+            "val_total_mv": np.full((n_t, old_n), 2.0e9, dtype=np.float32),
+            "val_circ_mv": np.full((n_t, old_n), 2.0e9, dtype=np.float32),
+            "val_pe_ttm": np.full((n_t, old_n), 15.0, dtype=np.float32),
+            "val_pb": np.full((n_t, old_n), 2.0, dtype=np.float32),
+            "val_ps": np.full((n_t, old_n), 3.0, dtype=np.float32),
+            "val_pcf": np.full((n_t, old_n), 10.0, dtype=np.float32),
+            "val_peg": np.full((n_t, old_n), 1.0, dtype=np.float32),
+        }
+        hetero = {
+            "dates_ns": dates_ns,
+            "symbols": np.array(["600519.SH", "000001.SZ"], dtype="<U16"),
+            "pit_np_yoy": np.full((n_t, old_n), 10.0, dtype=np.float32),
+            "pit_rev_yoy": np.full((n_t, old_n), 10.0, dtype=np.float32),
+            "pit_roe_ann": np.full((n_t, old_n), 12.0, dtype=np.float32),
+            "pit_gm": np.full((n_t, old_n), 30.0, dtype=np.float32),
+            "pit_cfo_to_bv": np.full((n_t, old_n), 0.10, dtype=np.float32),
+            "pit_accrual_qual": np.full((n_t, old_n), 0.01, dtype=np.float32),
+            "pit_fresh_earn_drift": np.zeros((n_t, old_n), dtype=np.float32),
+            "lhb_inst_net_20d": np.zeros((n_t, old_n), dtype=np.float32),
+        }
+        extra = {
+            "pit_npm": np.full((n_t, old_n), 0.10, dtype=np.float32),
+            "pit_cash_conv": np.full((n_t, old_n), 1.0, dtype=np.float32),
+            "pit_prof_streak": np.full((n_t, old_n), 1.0, dtype=np.float32),
+            "pit_ann_rev": np.full((n_t, old_n), 1.0e9, dtype=np.float32),
+            "pit_ann_np": np.full((n_t, old_n), 1.0e8, dtype=np.float32),
+            "pit_bvps": np.full((n_t, old_n), 5.0, dtype=np.float32),
+            "pit_distress_flag": np.zeros((n_t, old_n), dtype=np.float32),
+        }
+
+        # Newly listed ChiNext IPO (301999.SZ) starts trading on day index 4 (2026-08-21)
+        ipo_dates = dates[4:]
+        hist_new = {
+            "301999.SZ": pd.DataFrame(
+                {
+                    "open": [10.0, 11.0, 11.5, 12.0, 12.5, 13.0],
+                    "high": [11.2, 11.6, 12.1, 12.6, 13.1, 13.5],
+                    "low": [9.8, 10.8, 11.2, 11.8, 12.2, 12.8],
+                    "close": [11.0, 11.5, 12.0, 12.5, 13.0, 13.0],
+                    "volume": [2_000_000.0] * 6,
+                    "amount": [22e6, 23e6, 24e6, 25e6, 26e6, 26e6],
+                    "turnover": [0.05] * 6,
+                },
+                index=ipo_dates,
+            )
+        }
+        spot_df = pd.DataFrame.from_dict(
+            {
+                "301999.SZ": {
+                    "name": "测试新股",
+                    "is_st": False,
+                    "close": 13.0,
+                    "val_total_mv": 1.3e9,
+                    "val_circ_mv": 5.2e8,
+                    "val_pe_ttm": 26.0,
+                    "val_pb": 3.25,
+                }
+            },
+            orient="index",
+        )
+
+        p2, h2, e2, added = mod.expand_archives_with_new_symbols(
+            panel, hetero, extra, ["301999.SZ"], hist_new, spot_df
+        )
+        self.assertEqual(added, ["301999.SZ"])
+        self.assertEqual(p2["close"].shape, (n_t, 3))
+        self.assertEqual(h2["pit_np_yoy"].shape, (n_t, 3))
+        self.assertEqual(e2["pit_bvps"].shape, (n_t, 3))
+        self.assertEqual(str(p2["board"][2]), "chinext")
+        self.assertTrue(np.isnan(p2["days_since_ipo"][3, 2]))
+        self.assertAlmostEqual(float(p2["days_since_ipo"][4, 2]), 0.0, places=4)
+        self.assertFalse(bool(p2["eligible"][9, 2]))  # < 60 days since IPO -> NOT eligible yet
+        self.assertAlmostEqual(float(p2["outstanding_share"][9, 2]), 4.0e7, delta=1e3)  # 5.2e8 / 13.0
+        self.assertEqual(float(h2["lhb_inst_net_20d"][0, 2]), 0.0)
+
+        # Multi-quarter PIT reconciliation: 301999.SZ H1 report announced on day index 6 (2026-08-25)
+        yjbb_q = {
+            "20260630": pd.DataFrame(
+                [
+                    {
+                        "股票代码": "301999",
+                        "最新公告日期": str(dates[6].date()),
+                        "净利润-净利润": 5.0e7,
+                        "净利润-同比增长": 40.0,
+                        "营业总收入-营业总收入": 2.6e8,
+                        "营业总收入-同比增长": 25.0,
+                        "净资产收益率": 10.0,
+                        "销售毛利率": 38.0,
+                        "每股收益": 0.5,
+                        "每股净资产": 4.0,
+                        "每股经营现金流量": 0.6,
+                    }
+                ]
+            )
+        }
+        q_counts = mod.reconcile_recent_quarters_pit(p2, h2, e2, yjbb_q, lookback_days=10)
+        self.assertEqual(q_counts["20260630"], 1)
+        # Strict causality: day index 5 MUST still be NaN; day index 6+ populated with exact H1 annualized units
+        self.assertTrue(np.isnan(h2["pit_np_yoy"][5, 2]))
+        self.assertAlmostEqual(float(h2["pit_np_yoy"][6, 2]), 40.0, places=4)
+        self.assertAlmostEqual(float(h2["pit_roe_ann"][6, 2]), 20.0, places=4)  # 10 * 2
+        self.assertAlmostEqual(float(h2["pit_accrual_qual"][6, 2]), 0.05, places=4)  # (0.6-0.5)*2/4
+        self.assertAlmostEqual(float(p2["val_ps"][9, 2]), 2.5, places=4)  # 1.3e9 / (2.6e8*2)
+
+        # Full archive health check MUST pass on clean archives and FAIL on shape corruption
+        health_ok = mod.audit_archive_health(p2, h2, e2)
+        self.assertTrue(health_ok["passed"], health_ok["errors"])
+        self.assertEqual(health_ok["summary"]["n_symbols"], 3)
+
+        bad_e = dict(e2)
+        bad_e["pit_bvps"] = e2["pit_bvps"][:, :2]
+        health_bad = mod.audit_archive_health(p2, h2, bad_e)
+        self.assertFalse(health_bad["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

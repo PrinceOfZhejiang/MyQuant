@@ -1134,7 +1134,10 @@ def append_panel_rows(
     old_dates_ns = adj_panel["dates_ns"].astype(np.int64)
     old_t = int(old_dates_ns.shape[0])
     n_s = int(adj_panel["symbols"].shape[0])
-    new_ns = np.array([int(pd.Timestamp(d).tz_convert("UTC").normalize().value) for d in new_dates], dtype=np.int64)
+    new_ns = np.array(
+        [int(pd.Timestamp(d).tz_convert("UTC").normalize().as_unit("ns").value) for d in new_dates],
+        dtype=np.int64,
+    )
     all_dates_ns = np.concatenate([old_dates_ns, new_ns])
     all_dates = pd.DatetimeIndex(pd.to_datetime(all_dates_ns, unit="ns", utc=True))
 
