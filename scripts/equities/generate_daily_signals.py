@@ -427,8 +427,8 @@ def generate_live_signals(
         else float(cfg.initial_capital)
     )
     amt_tail = np.where(amount_p[-20:] > 0.0, amount_p[-20:], np.nan)
-    with np.errstate(all="ignore"):
-        adv_20d = np.nanmean(amt_tail, axis=0)
+    amt_cnt = np.sum(np.isfinite(amt_tail), axis=0)
+    adv_20d = np.where(amt_cnt > 0, np.nansum(amt_tail, axis=0) / np.maximum(amt_cnt, 1), np.nan)
 
     etf_px = _latest_etf_prices(cfg.macro_etf_dir, [str(s) for s in last_sh.index])
 
