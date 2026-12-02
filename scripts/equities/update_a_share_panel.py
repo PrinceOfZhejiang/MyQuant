@@ -1608,9 +1608,16 @@ def _overlay_latest_hetero_events(
             ann_col = next((c for c in yjyg.columns if "公告日期" in c), None)
             pct_col = next((c for c in yjyg.columns if "业绩变动幅度" in c), None)
             typ_col = next((c for c in yjyg.columns if "预告类型" in c), None)
+            ind_col = next((c for c in yjyg.columns if "预测指标" in c), None)
             if not ann_col:
                 continue
-            for _, r in yjyg.iterrows():
+            yjyg_use = yjyg
+            if ind_col:
+                # Prioritize attributable net profit forecasts so revenue rows never overwrite profit forecasts
+                np_mask = yjyg[ind_col].astype(str).str.contains("归属于上市公司股东的净利润", na=False)
+                if np_mask.any():
+                    yjyg_use = yjyg.loc[np_mask]
+            for _, r in yjyg_use.iterrows():
                 sym = _normalize_code_to_symbol(r["股票代码"], code_to_sym)
                 if not sym or sym not in sym_to_idx:
                     continue
@@ -1728,7 +1735,7 @@ def update_all_data(
                     continue
                 cur = float(panel_dict[col][idx_back])
                 new_v = float(val)
-                if (not np.isfinite(cur)) or (abs(new_v - cur) / max(abs(new_v), 1e-6) > 0.005):
+                if (not np.isfinite(cur)) or (abs(new_v - cur) / max(abs(new_v), 1e-6) > 0.0005):
                     panel_dict[col][idx_back] = new_v
                     patched_margin = True
 
