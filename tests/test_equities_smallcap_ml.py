@@ -1284,7 +1284,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertAlmostEqual(float(out_hetero["pit_roe_chg_yoy"][6, 0]), 20.0, places=4)  # 30 - 10
         self.assertAlmostEqual(float(out_hetero["pit_gm"][6, 0]), 42.5, places=4)
         self.assertAlmostEqual(float(out_hetero["pit_cfo_to_bv"][6, 0]), 0.25, places=4)  # (1.25*2)/10
-        self.assertAlmostEqual(float(out_hetero["pit_accrual_qual"][6, 0]), -0.05, places=4)  # 0.25 - 0.30
+        self.assertAlmostEqual(float(out_hetero["pit_accrual_qual"][6, 0]), 0.05, places=4)  # (1.25-1.0)*2/10
         self.assertAlmostEqual(float(out_extra["pit_npm"][6, 0]), 0.20, places=4)  # 5e8 / 2.5e9
         self.assertAlmostEqual(float(out_extra["pit_cash_conv"][6, 0]), 1.25, places=4)
         self.assertAlmostEqual(float(out_extra["pit_bvps"][6, 0]), 10.0, places=4)
@@ -1297,6 +1297,124 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         # Distress flag triggered on 000001.SZ (bvps <= 0 & consecutive loss)
         self.assertEqual(float(out_extra["pit_distress_flag"][5, 1]), 1.0)
         self.assertEqual(float(out_extra["pit_prof_streak"][5, 1]), 0.0)
+
+        # Positive net profit RMB with negative YoY growth MUST reset pit_prof_streak to 0.0
+        yjbb_neg_yoy = pd.DataFrame(
+            [
+                {
+                    "股票代码": "600519",
+                    "最新公告日期": "2026-08-26",
+                    "净利润-净利润": 5.0e8,
+                    "净利润-同比增长": -0.25,
+                }
+            ]
+        )
+        out_extra["pit_prof_streak"][4, 0] = np.float32(3.0)
+        mod.apply_yjbb_pit_overlay(
+            out_panel, out_hetero, out_extra, yjbb_neg_yoy, "20260630", code_to_sym, sym_to_idx, new_dates
+        )
+        self.assertEqual(float(out_extra["pit_prof_streak"][6, 0]), 0.0)
+
+    def test_validate_panel_quality_blocks_volume_amount_unit_mismatch(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_pva",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        n_t, n_s = 3, 120
+        base = {
+            "open": np.full((n_t, n_s), 10.0, dtype=np.float32),
+            "high": np.full((n_t, n_s), 10.5, dtype=np.float32),
+            "low": np.full((n_t, n_s), 9.5, dtype=np.float32),
+            "close": np.full((n_t, n_s), 10.0, dtype=np.float32),
+            "volume": np.full((n_t, n_s), 1_000_000.0, dtype=np.float32),
+            "amount": np.full((n_t, n_s), 10_000_000.0, dtype=np.float32),
+            "returns": np.zeros((n_t, n_s), dtype=np.float32),
+            "traded": np.ones((n_t, n_s), dtype=np.bool_),
+            "turnover_rate": np.full((n_t, n_s), 0.02, dtype=np.float32),
+            "days_since_ipo": np.full((n_t, n_s), 200.0, dtype=np.float32),
+            "val_circ_mv": np.full((n_t, n_s), 5.0e9, dtype=np.float32),
+        }
+        ok_rep = mod.validate_panel_quality(base, old_t=2)
+        self.assertTrue(ok_rep["passed"], ok_rep["errors"])
+        self.assertAlmostEqual(ok_rep["metrics"]["median_amt_over_vc"], 1.0, places=3)
+
+        # Simulate a 100x lots-vs-shares bug on the appended row (volume 100x too small -> amt/(v*c) = 100.0)
+        bad_vol = {k: v.copy() for k, v in base.items()}
+        bad_vol["volume"][2] = np.float32(10_000.0)
+        bad_rep = mod.validate_panel_quality(bad_vol, old_t=2)
+        self.assertFalse(bad_rep["passed"])
+        self.assertTrue(any("amount/(volume*close)" in e for e in bad_rep["errors"]))
+
+    def test_append_panel_rows_refreshes_outstanding_share_from_circ_mv(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_os",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        dates = pd.date_range("2026-11-24", periods=2, freq="B", tz="UTC")
+        old_panel = {
+            "dates_ns": dates.asi8.astype(np.int64),
+            "symbols": np.array(["000001.SZ"], dtype="U10"),
+            "board": np.array(["main"], dtype="U8"),
+            "is_st": np.array([False], dtype=np.bool_),
+            "open": np.array([[20.0], [20.0]], dtype=np.float32),
+            "high": np.array([[20.5], [20.5]], dtype=np.float32),
+            "low": np.array([[19.5], [19.5]], dtype=np.float32),
+            "close": np.array([[20.0], [20.0]], dtype=np.float32),
+            "volume": np.array([[1e6], [1e6]], dtype=np.float32),
+            "amount": np.array([[2e7], [2e7]], dtype=np.float32),
+            "returns": np.array([[0.0], [0.0]], dtype=np.float32),
+            "volatility": np.array([[np.nan], [np.nan]], dtype=np.float32),
+            "traded": np.array([[True], [True]], dtype=np.bool_),
+            "eligible": np.array([[True], [True]], dtype=np.bool_),
+            "limit_up": np.array([[False], [False]], dtype=np.bool_),
+            "limit_down": np.array([[False], [False]], dtype=np.bool_),
+            "limit_up_open": np.array([[False], [False]], dtype=np.bool_),
+            "limit_down_open": np.array([[False], [False]], dtype=np.bool_),
+            "turnover_rate": np.array([[0.01], [0.01]], dtype=np.float32),
+            "outstanding_share": np.array([[1e8], [1e8]], dtype=np.float32),
+            "days_since_ipo": np.array([[500.0], [501.0]], dtype=np.float32),
+            "val_circ_mv": np.array([[2e9], [2e9]], dtype=np.float32),
+            "val_total_mv": np.array([[2e9], [2e9]], dtype=np.float32),
+        }
+        empty_h = {"dates_ns": dates.asi8.astype(np.int64)}
+        # 2-for-1 split: close halves to 10.0, circ_mv stays 2e9 -> outstanding_share MUST refresh to 2e8!
+        new_ohlcv = {
+            "open": np.array([[10.0]], dtype=np.float32),
+            "high": np.array([[10.2]], dtype=np.float32),
+            "low": np.array([[9.8]], dtype=np.float32),
+            "close": np.array([[10.0]], dtype=np.float32),
+            "volume": np.array([[2e6]], dtype=np.float32),
+            "amount": np.array([[2e7]], dtype=np.float32),
+            "turnover_rate": np.array([[0.01]], dtype=np.float32),
+        }
+        new_val = {
+            "val_circ_mv": np.array([[2e9]], dtype=np.float32),
+            "val_total_mv": np.array([[2e9]], dtype=np.float32),
+        }
+        out_p, _, _ = mod.append_panel_rows(
+            old_panel,
+            empty_h,
+            empty_h,
+            [pd.Timestamp("2026-11-26", tz="UTC")],
+            new_ohlcv,
+            new_valuation=new_val,
+            prev_close_first_day=np.array([10.0], dtype=np.float64),
+        )
+        self.assertAlmostEqual(float(out_p["outstanding_share"][2, 0]), 2e8, delta=1e3)
 
 
 if __name__ == "__main__":

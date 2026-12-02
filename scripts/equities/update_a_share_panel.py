@@ -407,6 +407,7 @@ def update_macro_etf_parquets(
             continue
 
         prev_tr_nav = float(old_df["tr_nav"].iloc[-1]) if (not old_df.empty and "tr_nav" in old_df.columns) else 1.0
+        prev_mc = float(old_df["mkt_close"].iloc[-1]) if (not old_df.empty and "mkt_close" in old_df.columns) else np.nan
         rows: list[dict[str, Any]] = []
         for d in new_dts:
             mo = float(px.loc[d, "mkt_open"])
@@ -419,9 +420,10 @@ def update_macro_etf_parquets(
             if np.isfinite(dret_pct):
                 tr_r = dret_pct / 100.0
             else:
-                prev_mc = float(old_df["mkt_close"].iloc[-1]) if not old_df.empty else mc
-                tr_r = (mc / prev_mc - 1.0) if prev_mc > 0.0 else 0.0
+                tr_r = (mc / prev_mc - 1.0) if (np.isfinite(prev_mc) and prev_mc > 0.0 and np.isfinite(mc) and mc > 0.0) else 0.0
                 dret_pct = tr_r * 100.0
+            if np.isfinite(mc) and mc > 0.0:
+                prev_mc = mc
             prev_tr_nav = prev_tr_nav * (1.0 + tr_r)
             prem = (mc / unav - 1.0) if unav > 0.0 else 0.0
             rows.append(
@@ -1019,6 +1021,34 @@ def validate_panel_quality(
                 f"Day +{i} has {ext_i} extreme non-IPO returns (|ret|>35%, limit={lim_i}); check corporate actions."
             )
 
+    vol_new = out_panel["volume"][old_t:].astype(np.float64) if "volume" in out_panel else np.full_like(close_new, np.nan)
+    amt_new = out_panel["amount"][old_t:].astype(np.float64) if "amount" in out_panel else np.full_like(close_new, np.nan)
+    pva_mask = tr_new & np.isfinite(close_new) & (close_new > 0.0) & np.isfinite(vol_new) & (vol_new > 0.0) & np.isfinite(amt_new) & (amt_new > 0.0)
+    pva_ratio = float("nan")
+    if np.any(pva_mask):
+        pva_vals = amt_new[pva_mask] / (vol_new[pva_mask] * close_new[pva_mask])
+        pva_ratio = float(np.median(pva_vals))
+        if pva_ratio < 0.75 or pva_ratio > 1.30:
+            errors.append(
+                f"Median amount/(volume*close)={pva_ratio:.4f} outside [0.75, 1.30] (lots-vs-shares or wan-vs-yuan unit mismatch?)."
+            )
+
+    amt_scale_ratio = float("nan")
+    if old_t > 0 and "amount" in out_panel and np.any(pva_mask):
+        prev_tr = out_panel["traded"][old_t - 1].astype(bool)
+        prev_amt = out_panel["amount"][old_t - 1].astype(np.float64)
+        prev_fin = prev_amt[prev_tr & np.isfinite(prev_amt) & (prev_amt > 0.0)]
+        new_fin = amt_new[pva_mask]
+        if prev_fin.size >= 100 and new_fin.size >= 100:
+            prev_med = float(np.median(prev_fin))
+            new_med = float(np.median(new_fin))
+            if prev_med > 0.0:
+                amt_scale_ratio = new_med / prev_med
+                if amt_scale_ratio < 0.05 or amt_scale_ratio > 20.0:
+                    errors.append(
+                        f"Median traded amount jumped by {amt_scale_ratio:.4f}x vs prior session ({new_med:.2e} vs {prev_med:.2e}); possible unit shift."
+                    )
+
     circ_cov = float("nan")
     if "val_circ_mv" in out_panel and k > 0:
         mv_last = out_panel["val_circ_mv"][-1].astype(np.float64)
@@ -1039,6 +1069,8 @@ def validate_panel_quality(
             "new_days": k,
             "min_traded_per_day": min_traded,
             "median_turnover_rate": round(med_turn, 6) if np.isfinite(med_turn) else None,
+            "median_amt_over_vc": round(pva_ratio, 4) if np.isfinite(pva_ratio) else None,
+            "median_amt_scale_ratio": round(amt_scale_ratio, 4) if np.isfinite(amt_scale_ratio) else None,
             "max_extreme_ret_per_day": max(ext_ret_counts) if ext_ret_counts else 0,
             "latest_circ_mv_coverage": round(circ_cov, 4) if np.isfinite(circ_cov) else None,
         },
@@ -1167,12 +1199,25 @@ def append_panel_rows(
         delta_days = float((pd.Timestamp(d).tz_convert("UTC").normalize() - base_d).days)
         out_panel["days_since_ipo"][old_t + i] = np.where(np.isfinite(last_ipo_days), last_ipo_days + delta_days, np.nan)
 
-    # Forward-fill outstanding_share & scale valuation if missing on new rows
+    # Refresh outstanding_share from fresh val_circ_mv / close when available (handles stock splits/issuances),
+    # otherwise forward-fill; then derive turnover_rate and scale missing valuation multiples.
     prev_out_sh = out_panel["outstanding_share"][old_t - 1]
     for i in range(k):
         row_idx = old_t + i
-        cur_sh = out_panel["outstanding_share"][row_idx]
-        out_panel["outstanding_share"][row_idx] = np.where(np.isfinite(cur_sh) & (cur_sh > 0.0), cur_sh, prev_out_sh)
+        c_now = out_panel["close"][row_idx].astype(np.float64)
+        c_prv = out_panel["close"][row_idx - 1].astype(np.float64)
+        cur_sh = out_panel["outstanding_share"][row_idx].astype(np.float64)
+        if "val_circ_mv" in out_panel:
+            cur_cmv = out_panel["val_circ_mv"][row_idx].astype(np.float64)
+            imp_sh = np.where(
+                np.isfinite(cur_cmv) & (cur_cmv > 0.0) & np.isfinite(c_now) & (c_now > 0.0),
+                cur_cmv / np.where(c_now > 0.0, c_now, 1.0),
+                np.nan,
+            )
+            cur_sh = np.where(np.isfinite(cur_sh) & (cur_sh > 0.0), cur_sh, imp_sh)
+        out_panel["outstanding_share"][row_idx] = np.where(
+            np.isfinite(cur_sh) & (cur_sh > 0.0), cur_sh, prev_out_sh
+        ).astype(out_panel["outstanding_share"].dtype)
         prev_out_sh = out_panel["outstanding_share"][row_idx]
         # Fill turnover_rate if missing from volume / outstanding_share (decimal fraction)
         cur_tr = out_panel["turnover_rate"][row_idx]
@@ -1184,8 +1229,6 @@ def append_panel_rows(
         out_panel["turnover_rate"][row_idx] = np.where(np.isfinite(cur_tr), cur_tr, imp_tr).astype(np.float32)
 
         # Fill missing valuation multiples proportionally by close ratio from prior day
-        c_now = out_panel["close"][row_idx].astype(np.float64)
-        c_prv = out_panel["close"][row_idx - 1].astype(np.float64)
         ratio = np.where(np.isfinite(c_now) & np.isfinite(c_prv) & (c_prv > 0.0), c_now / c_prv, 1.0)
         for vkey in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb", "val_ps", "val_pcf", "val_peg"):
             if vkey in out_panel:
@@ -1342,7 +1385,12 @@ def apply_yjbb_pit_overlay(
         ann_np = v_np_rmb * ann_factor if np.isfinite(v_np_rmb) else float("nan")
         npm = float(np.clip(v_np_rmb / v_rev_rmb, -2.0, 2.0)) if (np.isfinite(v_np_rmb) and np.isfinite(v_rev_rmb) and abs(v_rev_rmb) > 1e3) else float("nan")
         cfo_to_bv = (v_ocfps * ann_factor) / v_bvps if (np.isfinite(v_ocfps) and np.isfinite(v_bvps) and v_bvps > 0.05) else float("nan")
-        accrual_qual = cfo_to_bv - (roe_ann / 100.0) if (np.isfinite(cfo_to_bv) and np.isfinite(roe_ann)) else float("nan")
+        if np.isfinite(v_ocfps) and np.isfinite(v_eps) and np.isfinite(v_bvps) and v_bvps > 0.05:
+            accrual_qual = ((v_ocfps - v_eps) * ann_factor) / v_bvps
+        elif np.isfinite(cfo_to_bv) and np.isfinite(roe_ann):
+            accrual_qual = cfo_to_bv - (roe_ann / 100.0)
+        else:
+            accrual_qual = float("nan")
         cash_conv = float(np.clip(v_ocfps / v_eps, -5.0, 5.0)) if (np.isfinite(v_ocfps) and np.isfinite(v_eps) and abs(v_eps) > 1e-4) else float("nan")
 
         prev_roe_1y = float(out_hetero["pit_roe_ann"][idx_1y, j]) if "pit_roe_ann" in out_hetero else float("nan")
@@ -1401,9 +1449,9 @@ def apply_yjbb_pit_overlay(
                     out_extra["pit_npm_chg_yoy"][t_idx, j] = np.float32(np.clip(npm - prev_npm_1y, -2.0, 2.0))
             if "pit_cash_conv" in out_extra and np.isfinite(cash_conv):
                 out_extra["pit_cash_conv"][t_idx, j] = np.float32(cash_conv)
-            if "pit_prof_streak" in out_extra and is_brand_new and np.isfinite(v_np_rmb):
+            if "pit_prof_streak" in out_extra and is_brand_new and np.isfinite(v_np_yoy):
                 base_st = prev_streak if np.isfinite(prev_streak) else 0.0
-                out_extra["pit_prof_streak"][t_idx, j] = np.float32(min(4.0, base_st + 1.0) if v_np_rmb > 0.0 else 0.0)
+                out_extra["pit_prof_streak"][t_idx, j] = np.float32(min(4.0, base_st + 1.0) if v_np_yoy > 0.0 else 0.0)
             if "pit_distress_flag" in out_extra:
                 neg_eq = bool(np.isfinite(v_bvps) and v_bvps <= 0.0)
                 consec_loss = bool(np.isfinite(ann_np) and ann_np < 0.0 and np.isfinite(prev_ann_np_1y) and prev_ann_np_1y < 0.0)
@@ -1668,12 +1716,13 @@ def update_all_data(
             if j is not None:
                 live_is_st[j] = bool(row["is_st"])
 
-    spot_date_ok = True
+    top_qdate = ""
     if not spot_df.empty and "quote_date" in spot_df.columns:
         valid_qdates = [d for d in spot_df["quote_date"].astype(str) if len(d) == 8 and d.isdigit()]
         if valid_qdates:
-            top_qdate = pd.Series(valid_qdates).mode().iloc[0]
-            spot_date_ok = top_qdate == missing_dates[0].strftime("%Y%m%d")
+            top_qdate = str(pd.Series(valid_qdates).mode().iloc[0])
+    spot_date_ok = (not top_qdate) or (top_qdate == missing_dates[0].strftime("%Y%m%d"))
+    spot_matches_last = (not top_qdate) or (top_qdate == missing_dates[-1].strftime("%Y%m%d"))
     use_fast_spot = (k == 1) and (not spot_df.empty) and (len(spot_df) > 3500) and spot_date_ok
 
     if use_fast_spot:
@@ -1722,14 +1771,20 @@ def update_all_data(
                     tr_v = float(row["turnover"])
                     # Panel stores turnover_rate as decimal fraction (e.g. 0.0037 = 0.37%)
                     new_ohlcv["turnover_rate"][pos, j] = np.float32(tr_v / 100.0 if tr_v > 1.0 else tr_v)
-        # Anchor newest day valuation from spot snapshot if available
-        if not spot_df.empty:
+        # Anchor newest day valuation from spot snapshot ONLY when spot quote_date matches missing_dates[-1]
+        if (not spot_df.empty) and spot_matches_last:
             for sym, row in spot_df.iterrows():
                 j = sym_to_idx.get(sym)
                 if j is None:
                     continue
                 for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
                     new_val[col][-1, j] = np.float32(row[col])
+        elif not spot_df.empty:
+            print(
+                f"  [VALUATION] Spot quote_date ({top_qdate}) != target last session "
+                f"({missing_dates[-1].strftime('%Y%m%d')}); using strictly causal close-ratio valuation scaling.",
+                flush=True,
+            )
 
     # Align benchmarks & margin onto missing_dates
     new_bench: dict[str, np.ndarray] = {}
