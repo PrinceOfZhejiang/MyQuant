@@ -45,14 +45,19 @@ def _current_date_str(context):
     try:
         return get_datetime().strftime("%Y-%m-%d")  # noqa: F821
     except Exception:
-        dt = getattr(context, "current_dt", None)
-        if dt is not None:
-            return dt.strftime("%Y-%m-%d")
+        try:
+            if context.current_dt is not None:
+                return context.current_dt.strftime("%Y-%m-%d")
+        except Exception:
+            pass
         return datetime.datetime.now().strftime("%Y-%m-%d")
 
 
 def init(context):
-    enable_open_bar()  # noqa: F821
+    try:
+        enable_open_bar()  # noqa: F821
+    except Exception:
+        pass
     set_benchmark("000852.SH")  # noqa: F821
     set_commission(PerShare(type="stock", cost=0.00025, min_trade_cost=0.0))  # noqa: F821
     set_slippage(PriceSlippage(0.0016))  # noqa: F821
@@ -104,28 +109,61 @@ def before_trading(context):
 
 
 def _get_positions(context):
-    stock_acct = getattr(context.portfolio, "stock_account", None)
-    if stock_acct is not None and hasattr(stock_acct, "positions"):
-        return stock_acct.positions
-    return getattr(context.portfolio, "positions", {})
+    try:
+        return context.portfolio.stock_account.positions
+    except Exception:
+        pass
+    try:
+        return context.portfolio.positions
+    except Exception:
+        return {}
 
 
 def _get_available_cash(context):
-    stock_acct = getattr(context.portfolio, "stock_account", None)
-    if stock_acct is not None and hasattr(stock_acct, "available_cash"):
-        return float(stock_acct.available_cash)
-    return float(getattr(context.portfolio, "available_cash", getattr(context.portfolio, "cash", 0.0)))
+    try:
+        return float(context.portfolio.stock_account.available_cash)
+    except Exception:
+        pass
+    try:
+        return float(context.portfolio.available_cash)
+    except Exception:
+        pass
+    try:
+        return float(context.portfolio.cash)
+    except Exception:
+        return 0.0
+
+
+def _get_portfolio_value(context):
+    try:
+        return float(context.portfolio.portfolio_value)
+    except Exception:
+        return 0.0
+
+
+def _pos_amount(pos):
+    try:
+        return float(pos.amount)
+    except Exception:
+        return 0.0
+
+
+def _pos_market_value(pos):
+    try:
+        return float(pos.market_value)
+    except Exception:
+        return 0.0
 
 
 def _current_weights(context):
-    total_val = float(context.portfolio.portfolio_value)
+    total_val = _get_portfolio_value(context)
     if total_val <= 0.0:
         return {}
     out = {}
     for sym, pos in _get_positions(context).items():
-        amt = float(getattr(pos, "amount", 0.0))
+        amt = _pos_amount(pos)
         if amt > 0.0:
-            out[str(sym)] = float(getattr(pos, "market_value", 0.0)) / total_val
+            out[str(sym)] = _pos_market_value(pos) / total_val
     return out
 
 
@@ -137,13 +175,40 @@ def _is_tradable_bar(bar_dict, sym, side):
         bar = bar_dict[sym]
     except Exception:
         return True
-    if getattr(bar, "is_paused", False):
-        return False
-    px = float(getattr(bar, "open", 0.0) or getattr(bar, "close", 0.0) or 0.0)
+    try:
+        if bar.is_paused:
+            return False
+    except Exception:
+        pass
+
+    px = 0.0
+    try:
+        if bar.open:
+            px = float(bar.open)
+    except Exception:
+        pass
+    if px <= 0.0:
+        try:
+            if bar.close:
+                px = float(bar.close)
+        except Exception:
+            pass
     if px <= 0.0:
         return True
-    hi_lim = float(getattr(bar, "high_limit", 0.0) or 0.0)
-    lo_lim = float(getattr(bar, "low_limit", 0.0) or 0.0)
+
+    hi_lim = 0.0
+    try:
+        if bar.high_limit:
+            hi_lim = float(bar.high_limit)
+    except Exception:
+        pass
+    lo_lim = 0.0
+    try:
+        if bar.low_limit:
+            lo_lim = float(bar.low_limit)
+    except Exception:
+        pass
+
     if side == "buy" and hi_lim > 0.0 and px >= hi_lim * 0.998:
         return False
     if side == "sell" and lo_lim > 0.0 and px <= lo_lim * 1.002:
@@ -166,7 +231,11 @@ def open_auction(context, bar_dict):
     _load_target_weights(context, "open_auction")
     if not context.target_weights:
         return
-    if getattr(context, "rebal_sell_date", "") != today_str:
+    try:
+        sell_done = context.rebal_sell_date
+    except Exception:
+        sell_done = ""
+    if sell_done != today_str:
         _execute_sells(context, bar_dict)
         context.rebal_sell_date = today_str
 
@@ -174,13 +243,21 @@ def open_auction(context, bar_dict):
 def handle_bar(context, bar_dict):
     """Execute buys once per day at 09:30 (or first bar on midday launch) using settled proceeds."""
     today_str = _current_date_str(context)
-    if getattr(context, "rebal_buy_date", "") == today_str:
+    try:
+        buy_done = context.rebal_buy_date
+    except Exception:
+        buy_done = ""
+    if buy_done == today_str:
         return
     if not context.target_weights:
         _load_target_weights(context, "handle_bar")
     if not context.target_weights:
         return
-    if getattr(context, "rebal_sell_date", "") != today_str:
+    try:
+        sell_done = context.rebal_sell_date
+    except Exception:
+        sell_done = ""
+    if sell_done != today_str:
         _execute_sells(context, bar_dict)
         context.rebal_sell_date = today_str
     curr_w = _current_weights(context)
@@ -195,20 +272,23 @@ def handle_bar(context, bar_dict):
 def after_trading(context):
     """Track real holding days and export settled account state CSV for next-day Kaggle run."""
     as_of = _current_date_str(context)
-    total_val = float(getattr(context.portfolio, "portfolio_value", 0.0))
+    total_val = _get_portfolio_value(context)
     avail_cash = _get_available_cash(context)
     positions = _get_positions(context)
 
-    prev_hold = dict(getattr(context, "hold_days", {}))
+    try:
+        prev_hold = dict(context.hold_days)
+    except Exception:
+        prev_hold = {}
     new_hold = {}
     rows = []
 
     for sym, pos in sorted(positions.items()):
-        amt = float(getattr(pos, "amount", 0.0))
+        amt = _pos_amount(pos)
         if amt <= 0.0:
             continue
         sym_str = str(sym).strip()
-        mv = float(getattr(pos, "market_value", 0.0))
+        mv = _pos_market_value(pos)
         w = (mv / total_val) if total_val > 0.0 else 0.0
         days_held = int(prev_hold.get(sym_str, 0)) + 1
         new_hold[sym_str] = days_held
