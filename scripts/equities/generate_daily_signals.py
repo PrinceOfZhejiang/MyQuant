@@ -64,8 +64,23 @@ def _load_tail_npz(path: Path, *, tail_days: int, old_n_days: int) -> dict[str, 
 
 
 def load_account_state_csv(path: Path) -> dict[str, Any]:
-    """Load real account state CSV exported by `supermind_signal_receiver.py` `after_trading`."""
-    df = pd.read_csv(path)
+    """Load real account state CSV exported by `supermind_signal_receiver.py` `after_trading`.
+
+    Tolerates raw copy-paste directly from SuperMind logs (leading spaces and BEGIN/END markers).
+    """
+    import io
+
+    raw_lines = path.read_text(encoding="utf-8").splitlines()
+    cleaned: list[str] = []
+    for line in raw_lines:
+        s = line.strip()
+        if not s or "[ACCOUNT_STATE_CSV_BEGIN]" in s or "[ACCOUNT_STATE_CSV_END]" in s:
+            continue
+        cleaned.append(s)
+    if not cleaned:
+        raise ValueError(f"Account state CSV {path} contains no data rows.")
+    df = pd.read_csv(io.StringIO("\n".join(cleaned)))
+    df.columns = [str(c).strip() for c in df.columns]
     required = {"symbol"}
     if df.empty or not required.issubset(df.columns):
         raise ValueError(f"Account state CSV {path} is empty or missing required column `symbol`.")
