@@ -893,8 +893,33 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
 
         self.assertAlmostEqual(mod._to_1e8_rmb(1.05e12), 10500.0, places=4)  # SSE Yuan -> 1e8 RMB
         self.assertAlmostEqual(mod._to_1e8_rmb(10200.5), 10200.5, places=4)  # SZSE already 1e8 RMB
-        self.assertAlmostEqual(mod._to_1e8_rmb(3.5e8), 3.5, places=4)  # BSE Yuan -> 1e8 RMB
         self.assertTrue(np.isnan(mod._to_1e8_rmb(np.nan)))
+        # BSE returns Wan Yuan (1e4 RMB): 25323.39 Wan -> 2.5323 Yi; 698663.83 Wan -> 69.8664 Yi
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(25323.39), 2.532339, places=4)
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(698663.83), 69.866383, places=4)
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(77125.15), 7.712515, places=4)
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(7.4e9), 74.0, places=4)  # Yuan fallback
+
+        # Margin quality gate MUST block corrupted margin_buy >= 50% of margin_balance
+        n_t, n_s = 3, 120
+        bad_m = {
+            "open": np.full((n_t, n_s), 10.0, dtype=np.float32),
+            "high": np.full((n_t, n_s), 10.5, dtype=np.float32),
+            "low": np.full((n_t, n_s), 9.5, dtype=np.float32),
+            "close": np.full((n_t, n_s), 10.0, dtype=np.float32),
+            "volume": np.full((n_t, n_s), 1_000_000.0, dtype=np.float32),
+            "amount": np.full((n_t, n_s), 10_000_000.0, dtype=np.float32),
+            "returns": np.zeros((n_t, n_s), dtype=np.float32),
+            "traded": np.ones((n_t, n_s), dtype=np.bool_),
+            "turnover_rate": np.full((n_t, n_s), 0.02, dtype=np.float32),
+            "days_since_ipo": np.full((n_t, n_s), 200.0, dtype=np.float32),
+            "val_circ_mv": np.full((n_t, n_s), 5.0e9, dtype=np.float32),
+            "margin_balance": np.array([21000.0, 21100.0, 21800.0], dtype=np.float64),
+            "margin_buy": np.array([1200.0, 1400.0, 79094.25], dtype=np.float64),
+        }
+        rep = mod.validate_panel_quality(bad_m, old_t=2)
+        self.assertFalse(rep["passed"])
+        self.assertTrue(any("abnormal margin ratio" in e for e in rep["errors"]))
 
     def test_parse_tencent_quote_text_units_and_date(self) -> None:
         import importlib.util

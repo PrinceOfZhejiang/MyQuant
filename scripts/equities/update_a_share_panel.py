@@ -467,10 +467,21 @@ def update_macro_etf_parquets(
 
 
 def _to_1e8_rmb(val: float) -> float:
-    """Normalize RMB margin figure (Yuan vs 1e8 RMB / Yi Yuan) into 1e8 RMB units."""
+    """Normalize SSE/SZSE/CSDC margin figure (Yuan vs 1e8 RMB / Yi Yuan) into 1e8 RMB units."""
     if not np.isfinite(val):
         return np.nan
     return val / 1e8 if abs(val) > 1e5 else val
+
+
+def _bse_to_1e8_rmb(val: float) -> float:
+    """Normalize BSE margin figure (`stock_margin_bse` returns 1e4 RMB / Wan Yuan) into 1e8 RMB."""
+    if not np.isfinite(val):
+        return np.nan
+    if abs(val) > 1e8:
+        return val / 1e8  # Yuan -> 1e8 RMB
+    if abs(val) > 2000.0:
+        return val / 1e4  # 1e4 RMB (Wan Yuan) -> 1e8 RMB (Yi Yuan)
+    return val
 
 
 def _fetch_margin_series(
@@ -479,17 +490,16 @@ def _fetch_margin_series(
     *,
     wait_seconds: int = 0,
 ) -> pd.DataFrame:
-    """Fetch official A-share market margin prioritizing direct exchange APIs (08:30-08:45 BJT).
+    """Fetch official A-share market margin combining exact CSDC totals with earliest direct exchange APIs.
 
     Priority:
-      1. Direct official exchange APIs: SSE (`stock_margin_sse`, with Jin10 `stock_margin_sse_js`
-         mirror fallback) + SZSE (`stock_margin_szse`) + optional BSE (`stock_margin_bse`).
-         These hit sse.com.cn / szse.cn / bse.cn directly and publish earliest (~08:30-08:45 BJT;
-         Friday SZSE/BSE publishes Monday morning).
-      2. EastMoney / CSDC summary (`stock_margin_account_info`, ~09:00-09:30 BJT) used only for
-         historical backfill and `avg_collateral_ratio` without overwriting fresher exchange sums.
+      1. CSDC / EastMoney unified market summary (`stock_margin_account_info`, ~09:00-09:30 BJT):
+         matches historical `.npz` schema to 6 decimals for all settled dates.
+      2. Direct official exchange sums: SSE (`stock_margin_sse` / Jin10 mirror) + SZSE (`stock_margin_szse_js`
+         / `stock_margin_szse`) + BSE (`stock_margin_bse`, converted from Wan Yuan to Yi Yuan via `/1e4`)
+         fill the freshest 08:35-09:05 BJT session before CSDC publishes.
     """
-    window_start = start_date - timedelta(days=7)
+    window_start = start_date - timedelta(days=10)
     s_str = window_start.strftime("%Y%m%d")
     e_str = end_date.strftime("%Y%m%d")
 
@@ -577,9 +587,9 @@ def _fetch_margin_series(
         return sz_rows
 
     def _query_once() -> pd.DataFrame:
-        out = pd.DataFrame(columns=["margin_balance", "margin_buy", "avg_collateral_ratio"])
+        exch_df = pd.DataFrame(columns=["margin_balance", "margin_buy", "avg_collateral_ratio"])
 
-        # 1. Exchange / Jin10 mirror APIs FIRST (SSE + SZSE + optional BSE, 08:30-08:45 BJT)
+        # 1. Exchange / Jin10 mirror APIs (SSE + SZSE + BSE, earliest at 08:30-08:45 BJT)
         sse_df = _query_sse_direct()
         if not sse_df.empty:
             sz_map = _query_szse_map(sse_df.index)
@@ -597,17 +607,25 @@ def _fetch_margin_series(
                             bb = pd.to_numeric(bse_df.get("融资余额"), errors="coerce").dropna()
                             bm = pd.to_numeric(bse_df.get("融资买入额"), errors="coerce").dropna()
                             if not bb.empty and np.isfinite(bb.iloc[0]):
-                                bse_b = _to_1e8_rmb(float(bb.iloc[0]))
+                                cand_b = _bse_to_1e8_rmb(float(bb.iloc[0]))
+                                if 0.0 <= cand_b <= 2000.0:
+                                    bse_b = cand_b
                             if not bm.empty and np.isfinite(bm.iloc[0]):
-                                bse_m = _to_1e8_rmb(float(bm.iloc[0]))
+                                cand_m = _bse_to_1e8_rmb(float(bm.iloc[0]))
+                                if 0.0 <= cand_m <= 500.0:
+                                    bse_m = cand_m
                     except Exception:
                         bse_enabled = False
 
-                out.loc[d, "margin_balance"] = float(sse_df.loc[d, "sse_bal"]) + sz_b + bse_b
-                out.loc[d, "margin_buy"] = float(sse_df.loc[d, "sse_buy"]) + sz_m + bse_m
-                out.loc[d, "avg_collateral_ratio"] = np.nan
+                tot_b = float(sse_df.loc[d, "sse_bal"]) + sz_b + bse_b
+                tot_m = float(sse_df.loc[d, "sse_buy"]) + sz_m + bse_m
+                if tot_b > 0.0 and 0.0 < tot_m < tot_b * 0.50:
+                    exch_df.loc[d, "margin_balance"] = tot_b
+                    exch_df.loc[d, "margin_buy"] = tot_m
+                    exch_df.loc[d, "avg_collateral_ratio"] = np.nan
 
-        # 2. EastMoney / CSDC summary for historical backfill and avg_collateral_ratio
+        # 2. EastMoney / CSDC unified summary (exact 6-decimal match for historical/settled dates)
+        em_df = pd.DataFrame(columns=["margin_balance", "margin_buy", "avg_collateral_ratio"])
         try:
             df_csdc = ak.stock_margin_account_info()
             if df_csdc is not None and not df_csdc.empty and "日期" in df_csdc.columns:
@@ -621,15 +639,15 @@ def _fetch_margin_series(
                     {"margin_balance": c_bal, "margin_buy": c_buy, "avg_collateral_ratio": c_col},
                     index=df_c.index,
                 )
-                if out.empty:
-                    out = em_df
-                else:
-                    # Preserve fresher direct-exchange totals; fill gaps and avg_collateral_ratio from EastMoney
-                    out = out.combine_first(em_df)
         except Exception as exc:
             print(f"[WARN] EastMoney/CSDC margin summary failed: {exc}", flush=True)
 
-        return out.sort_index()
+        if em_df.empty:
+            return exch_df.sort_index()
+        if exch_df.empty:
+            return em_df.sort_index()
+        # Prefer authoritative CSDC unified totals whenever settled, while preserving fresher 08:35 BJT exchange dates
+        return em_df.combine_first(exch_df).sort_index()
 
     df_m = _query_once()
     deadline = time.time() + max(0, int(wait_seconds))
@@ -1057,6 +1075,28 @@ def validate_panel_quality(
         circ_cov = float(np.sum(tr_last & np.isfinite(mv_last) & (mv_last > 0.0)) / denom)
         if n_s >= 100 and circ_cov < 0.70:
             errors.append(f"Latest day circ_mv coverage is only {circ_cov:.1%} (< 70%).")
+
+    if "margin_balance" in out_panel and "margin_buy" in out_panel and k > 0:
+        mb_new = out_panel["margin_balance"][old_t:].astype(np.float64)
+        my_new = out_panel["margin_buy"][old_t:].astype(np.float64)
+        for i in range(k):
+            if np.isfinite(mb_new[i]) and np.isfinite(my_new[i]):
+                if mb_new[i] <= 0.0 or my_new[i] <= 0.0 or my_new[i] >= mb_new[i] * 0.50:
+                    errors.append(
+                        f"Day +{i} abnormal margin ratio: margin_buy={my_new[i]:.2f} vs margin_balance={mb_new[i]:.2f} (unit bug?)."
+                    )
+        if old_t > 0:
+            prev_mb_fin = out_panel["margin_balance"][:old_t].astype(np.float64)
+            prev_mb_fin = prev_mb_fin[np.isfinite(prev_mb_fin) & (prev_mb_fin > 0.0)]
+            if prev_mb_fin.size > 0:
+                ref_mb = float(prev_mb_fin[-1])
+                for i in range(k):
+                    if np.isfinite(mb_new[i]):
+                        mb_r = mb_new[i] / ref_mb
+                        if mb_r < 0.50 or mb_r > 2.00:
+                            errors.append(
+                                f"Day +{i} margin_balance jumped {mb_r:.3f}x vs prior ({mb_new[i]:.2f} vs {ref_mb:.2f})."
+                            )
 
     if "margin_balance" in out_panel and not np.isfinite(float(out_panel["margin_balance"][-1])):
         warnings.append("Latest margin_balance is NaN (will auto-fallback to lag1 or patch on morning run).")
@@ -1657,8 +1697,9 @@ def update_all_data(
     missing_dates, bench_dfs = _discover_missing_trading_dates(last_date, target_dt)
     print(f"Detected {len(missing_dates)} missing trading day(s): {[str(d.date()) for d in missing_dates]}", flush=True)
 
+    margin_tail_start = dates[max(0, len(dates) - 10)]
     margin_df = _fetch_margin_series(
-        last_date,
+        margin_tail_start,
         missing_dates[-1] if missing_dates else last_date,
         wait_seconds=margin_wait_sec,
     )
@@ -1674,20 +1715,27 @@ def update_all_data(
             margin_df["margin_balance"] = margin_df["margin_balance"] / 1e8
             margin_df["margin_buy"] = margin_df["margin_buy"] / 1e8
 
+    # Reconcile and self-heal the last 10 trading days of margin (fills NaNs and repairs any stale/corrupted values)
     patched_margin = False
+    for idx_back in range(max(0, len(dates) - 10), len(dates)):
+        d = dates[idx_back]
+        if d in margin_df.index:
+            for col in ("margin_balance", "margin_buy", "avg_collateral_ratio"):
+                if col not in panel_dict or col not in margin_df.columns:
+                    continue
+                val = margin_df.loc[d, col]
+                if pd.isna(val) or not np.isfinite(float(val)):
+                    continue
+                cur = float(panel_dict[col][idx_back])
+                new_v = float(val)
+                if (not np.isfinite(cur)) or (abs(new_v - cur) / max(abs(new_v), 1e-6) > 0.005):
+                    panel_dict[col][idx_back] = new_v
+                    patched_margin = True
+
     if not missing_dates:
-        # Patch NaN margin on the existing tail (e.g. yesterday run at night, margin now published at 08:50)
-        for idx_back in range(max(0, len(dates) - 5), len(dates)):
-            d = dates[idx_back]
-            if d in margin_df.index:
-                for col in ("margin_balance", "margin_buy", "avg_collateral_ratio"):
-                    val = margin_df.loc[d, col]
-                    if pd.notna(val) and (not np.isfinite(panel_dict[col][idx_back])):
-                        panel_dict[col][idx_back] = float(val)
-                        patched_margin = True
         if patched_margin:
             _save_npz_atomic(panel_path, panel_dict, compressed=compressed)
-            print("Patched newly published official margin values on existing tail.", flush=True)
+            print("Patched/reconciled official margin values on recent tail.", flush=True)
         latest_margin_ok = bool(np.isfinite(panel_dict["margin_balance"][-1]) and np.isfinite(panel_dict["margin_buy"][-1]))
         status = {
             "last_panel_date": str(dates[-1].date()),
