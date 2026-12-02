@@ -1246,22 +1246,203 @@ def append_panel_rows(
     return out_panel, out_hetero, out_extra
 
 
+def _quarter_annualize_factor(q_str: str) -> float:
+    """Return annualization multiplier for a YYYYMMDD quarter-end string."""
+    s = str(q_str).strip()
+    if s.endswith("0331"):
+        return 4.0
+    if s.endswith("0630"):
+        return 2.0
+    if s.endswith("0930"):
+        return 4.0 / 3.0
+    return 1.0
+
+
+def apply_yjbb_pit_overlay(
+    out_panel: dict[str, np.ndarray] | None,
+    out_hetero: dict[str, np.ndarray],
+    out_extra: dict[str, np.ndarray],
+    yjbb: pd.DataFrame,
+    q_str: str,
+    code_to_sym: dict[str, str],
+    sym_to_idx: dict[str, int],
+    new_dates: list[pd.Timestamp],
+) -> int:
+    """Overlay all PIT financial & valuation fields from `stock_yjbb_em` with exact historical unit parity.
+
+    Historical `.npz` scale conventions (empirically verified against `hetero_pit_factors_2018_2026.npz`):
+      - Percentage-point columns: `pit_np_yoy`, `pit_rev_yoy`, `pit_np_qoq`, `pit_rev_qoq`,
+        `pit_roe_ann`, `pit_roe_chg_yoy`, `pit_gm`, `pit_gm_chg_yoy`, `pit_np_accel`, `pit_rev_accel`.
+      - Decimal ratio columns: `pit_npm`, `pit_npm_chg_yoy`, `pit_cfo_to_bv`, `pit_accrual_qual`,
+        `pit_cash_conv`, `pit_fresh_earn_drift`.
+      - RMB / per-share columns: `pit_bvps`, `pit_ann_rev`, `pit_ann_np`.
+    """
+    if yjbb is None or yjbb.empty or "股票代码" not in yjbb.columns or not new_dates:
+        return 0
+    ann_col = next((c for c in yjbb.columns if "最新公告日期" in c or "公告日期" in c), None)
+    if not ann_col:
+        return 0
+
+    k = len(new_dates)
+    ref_arr = out_hetero.get("pit_np_yoy")
+    if ref_arr is None:
+        return 0
+    old_t = int(ref_arr.shape[0]) - k
+    idx_1y = max(0, old_t - 242)
+    idx_prev = max(0, old_t - 1)
+    ann_factor = _quarter_annualize_factor(q_str)
+
+    np_rmb_col = next((c for c in yjbb.columns if "净利润-净利润" in c), None)
+    np_yoy_col = next((c for c in yjbb.columns if "净利润-同比增长" in c), None)
+    np_qoq_col = next((c for c in yjbb.columns if "净利润-季度环比" in c), None)
+    rev_rmb_col = next((c for c in yjbb.columns if "营业总收入-营业总收入" in c), None)
+    rev_yoy_col = next((c for c in yjbb.columns if "营业总收入-同比增长" in c), None)
+    rev_qoq_col = next((c for c in yjbb.columns if "营业总收入-季度环比" in c), None)
+    roe_col = next((c for c in yjbb.columns if "净资产收益率" in c), None)
+    gm_col = next((c for c in yjbb.columns if "销售毛利率" in c), None)
+    eps_col = next((c for c in yjbb.columns if "每股收益" in c), None)
+    bvps_col = next((c for c in yjbb.columns if "每股净资产" in c), None)
+    ocfps_col = next((c for c in yjbb.columns if "每股经营现金流量" in c), None)
+
+    def _num(row: Any, col: str | None) -> float:
+        if not col:
+            return float("nan")
+        v = pd.to_numeric(row.get(col), errors="coerce")
+        return float(v) if pd.notna(v) and np.isfinite(float(v)) else float("nan")
+
+    updated_syms = 0
+    cutoff_lo = new_dates[0] - timedelta(days=45)
+
+    for _, r in yjbb.iterrows():
+        sym = _normalize_code_to_symbol(r["股票代码"], code_to_sym)
+        if not sym or sym not in sym_to_idx:
+            continue
+        ann_dt = pd.to_datetime(r.get(ann_col), errors="coerce")
+        if pd.isna(ann_dt):
+            continue
+        ann_dt = ann_dt.tz_localize("UTC").normalize() if ann_dt.tzinfo is None else ann_dt.tz_convert("UTC").normalize()
+        if ann_dt < cutoff_lo or ann_dt > new_dates[-1]:
+            continue
+
+        j = sym_to_idx[sym]
+        v_np_rmb = _num(r, np_rmb_col)
+        v_np_yoy = _num(r, np_yoy_col)
+        v_np_qoq = _num(r, np_qoq_col)
+        v_rev_rmb = _num(r, rev_rmb_col)
+        v_rev_yoy = _num(r, rev_yoy_col)
+        v_rev_qoq = _num(r, rev_qoq_col)
+        v_roe = _num(r, roe_col)
+        v_gm = _num(r, gm_col)
+        v_eps = _num(r, eps_col)
+        v_bvps = _num(r, bvps_col)
+        v_ocfps = _num(r, ocfps_col)
+
+        roe_ann = v_roe * ann_factor if np.isfinite(v_roe) else float("nan")
+        ann_rev = v_rev_rmb * ann_factor if np.isfinite(v_rev_rmb) else float("nan")
+        ann_np = v_np_rmb * ann_factor if np.isfinite(v_np_rmb) else float("nan")
+        npm = float(np.clip(v_np_rmb / v_rev_rmb, -2.0, 2.0)) if (np.isfinite(v_np_rmb) and np.isfinite(v_rev_rmb) and abs(v_rev_rmb) > 1e3) else float("nan")
+        cfo_to_bv = (v_ocfps * ann_factor) / v_bvps if (np.isfinite(v_ocfps) and np.isfinite(v_bvps) and v_bvps > 0.05) else float("nan")
+        accrual_qual = cfo_to_bv - (roe_ann / 100.0) if (np.isfinite(cfo_to_bv) and np.isfinite(roe_ann)) else float("nan")
+        cash_conv = float(np.clip(v_ocfps / v_eps, -5.0, 5.0)) if (np.isfinite(v_ocfps) and np.isfinite(v_eps) and abs(v_eps) > 1e-4) else float("nan")
+
+        prev_roe_1y = float(out_hetero["pit_roe_ann"][idx_1y, j]) if "pit_roe_ann" in out_hetero else float("nan")
+        prev_gm_1y = float(out_hetero["pit_gm"][idx_1y, j]) if "pit_gm" in out_hetero else float("nan")
+        prev_npm_1y = float(out_extra["pit_npm"][idx_1y, j]) if "pit_npm" in out_extra else float("nan")
+        prev_ann_np_1y = float(out_extra["pit_ann_np"][idx_1y, j]) if "pit_ann_np" in out_extra else float("nan")
+        prev_np_yoy = float(out_hetero["pit_np_yoy"][idx_prev, j]) if "pit_np_yoy" in out_hetero else float("nan")
+        prev_rev_yoy = float(out_hetero["pit_rev_yoy"][idx_prev, j]) if "pit_rev_yoy" in out_hetero else float("nan")
+        prev_streak = float(out_extra["pit_prof_streak"][idx_prev, j]) if "pit_prof_streak" in out_extra else 0.0
+
+        is_brand_new = ann_dt >= new_dates[0]
+        hit = False
+        for i, d in enumerate(new_dates):
+            if ann_dt > d:
+                continue
+            hit = True
+            t_idx = old_t + i
+            if np.isfinite(v_np_yoy):
+                out_hetero["pit_np_yoy"][t_idx, j] = np.float32(np.clip(v_np_yoy, -500.0, 1000.0))
+                if "pit_np_accel" in out_hetero and is_brand_new and np.isfinite(prev_np_yoy) and abs(v_np_yoy - prev_np_yoy) > 1e-4:
+                    out_hetero["pit_np_accel"][t_idx, j] = np.float32(np.clip(v_np_yoy - prev_np_yoy, -500.0, 500.0))
+                if "pit_fresh_earn_drift" in out_hetero:
+                    age_d = max(0, int((d - ann_dt).days))
+                    out_hetero["pit_fresh_earn_drift"][t_idx, j] = np.float32(
+                        np.tanh(v_np_yoy / 100.0) * np.exp(-float(age_d) / 20.0)
+                    )
+            if np.isfinite(v_rev_yoy):
+                out_hetero["pit_rev_yoy"][t_idx, j] = np.float32(np.clip(v_rev_yoy, -200.0, 500.0))
+                if "pit_rev_accel" in out_extra and is_brand_new and np.isfinite(prev_rev_yoy) and abs(v_rev_yoy - prev_rev_yoy) > 1e-4:
+                    out_extra["pit_rev_accel"][t_idx, j] = np.float32(np.clip(v_rev_yoy - prev_rev_yoy, -200.0, 200.0))
+            if "pit_np_qoq" in out_hetero and np.isfinite(v_np_qoq):
+                out_hetero["pit_np_qoq"][t_idx, j] = np.float32(np.clip(v_np_qoq, -500.0, 1000.0))
+            if "pit_rev_qoq" in out_hetero and np.isfinite(v_rev_qoq):
+                out_hetero["pit_rev_qoq"][t_idx, j] = np.float32(np.clip(v_rev_qoq, -200.0, 500.0))
+            if "pit_roe_ann" in out_hetero and np.isfinite(roe_ann):
+                out_hetero["pit_roe_ann"][t_idx, j] = np.float32(np.clip(roe_ann, -200.0, 200.0))
+                if "pit_roe_chg_yoy" in out_hetero and np.isfinite(prev_roe_1y):
+                    out_hetero["pit_roe_chg_yoy"][t_idx, j] = np.float32(np.clip(roe_ann - prev_roe_1y, -100.0, 100.0))
+            if "pit_gm" in out_hetero and np.isfinite(v_gm):
+                out_hetero["pit_gm"][t_idx, j] = np.float32(np.clip(v_gm, -100.0, 100.0))
+                if "pit_gm_chg_yoy" in out_hetero and np.isfinite(prev_gm_1y):
+                    out_hetero["pit_gm_chg_yoy"][t_idx, j] = np.float32(np.clip(v_gm - prev_gm_1y, -100.0, 100.0))
+            if "pit_cfo_to_bv" in out_hetero and np.isfinite(cfo_to_bv):
+                out_hetero["pit_cfo_to_bv"][t_idx, j] = np.float32(np.clip(cfo_to_bv, -5.0, 5.0))
+            if "pit_accrual_qual" in out_hetero and np.isfinite(accrual_qual):
+                out_hetero["pit_accrual_qual"][t_idx, j] = np.float32(np.clip(accrual_qual, -5.0, 5.0))
+            if "pit_bvps" in out_extra and np.isfinite(v_bvps):
+                out_extra["pit_bvps"][t_idx, j] = np.float32(v_bvps)
+            if "pit_ann_rev" in out_extra and np.isfinite(ann_rev):
+                out_extra["pit_ann_rev"][t_idx, j] = np.float32(ann_rev)
+            if "pit_ann_np" in out_extra and np.isfinite(ann_np):
+                out_extra["pit_ann_np"][t_idx, j] = np.float32(ann_np)
+            if "pit_npm" in out_extra and np.isfinite(npm):
+                out_extra["pit_npm"][t_idx, j] = np.float32(npm)
+                if "pit_npm_chg_yoy" in out_extra and np.isfinite(prev_npm_1y):
+                    out_extra["pit_npm_chg_yoy"][t_idx, j] = np.float32(np.clip(npm - prev_npm_1y, -2.0, 2.0))
+            if "pit_cash_conv" in out_extra and np.isfinite(cash_conv):
+                out_extra["pit_cash_conv"][t_idx, j] = np.float32(cash_conv)
+            if "pit_prof_streak" in out_extra and is_brand_new and np.isfinite(v_np_rmb):
+                base_st = prev_streak if np.isfinite(prev_streak) else 0.0
+                out_extra["pit_prof_streak"][t_idx, j] = np.float32(min(4.0, base_st + 1.0) if v_np_rmb > 0.0 else 0.0)
+            if "pit_distress_flag" in out_extra:
+                neg_eq = bool(np.isfinite(v_bvps) and v_bvps <= 0.0)
+                consec_loss = bool(np.isfinite(ann_np) and ann_np < 0.0 and np.isfinite(prev_ann_np_1y) and prev_ann_np_1y < 0.0)
+                out_extra["pit_distress_flag"][t_idx, j] = np.float32(1.0 if (neg_eq or consec_loss) else 0.0)
+
+            # Recalibrate valuation multiples on `out_panel` directly when fresh report lands
+            if out_panel is not None:
+                c_px = float(out_panel["close"][t_idx, j]) if "close" in out_panel else float("nan")
+                tot_mv = float(out_panel["val_total_mv"][t_idx, j]) if "val_total_mv" in out_panel else float("nan")
+                pe_v = float(out_panel["val_pe_ttm"][t_idx, j]) if "val_pe_ttm" in out_panel else float("nan")
+                if "val_ps" in out_panel and np.isfinite(tot_mv) and tot_mv > 0.0 and np.isfinite(ann_rev) and ann_rev > 1e4:
+                    out_panel["val_ps"][t_idx, j] = np.float32(tot_mv / ann_rev)
+                if "val_pcf" in out_panel and np.isfinite(c_px) and c_px > 0.0 and np.isfinite(v_ocfps) and abs(v_ocfps * ann_factor) > 1e-4:
+                    out_panel["val_pcf"][t_idx, j] = np.float32(c_px / (v_ocfps * ann_factor))
+                if "val_peg" in out_panel and np.isfinite(pe_v) and pe_v > 0.0 and np.isfinite(v_np_yoy) and abs(v_np_yoy) > 1.0:
+                    out_panel["val_peg"][t_idx, j] = np.float32(np.clip(pe_v / v_np_yoy, -100.0, 100.0))
+        if hit:
+            updated_syms += 1
+    return updated_syms
+
+
 def _overlay_latest_hetero_events(
+    out_panel: dict[str, np.ndarray] | None,
     out_hetero: dict[str, np.ndarray],
     out_extra: dict[str, np.ndarray],
     code_to_sym: dict[str, str],
     sym_to_idx: dict[str, int],
     new_dates: list[pd.Timestamp],
 ) -> None:
-    """Best-effort overlay of freshly announced LHB / GDHS / YJYG / YJBB onto newly appended rows."""
+    """Best-effort overlay of freshly announced LHB / GDHS / YJYG / YJBB with exact historical unit parity."""
     if not new_dates:
         return
     k = len(new_dates)
     old_t = out_hetero["pit_np_yoy"].shape[0] - k
+    idx_prev = max(0, old_t - 1)
     start_str = (new_dates[0] - timedelta(days=30)).strftime("%Y%m%d")
     end_str = new_dates[-1].strftime("%Y%m%d")
 
-    # 1. Institutional Dragon-Tiger List (LHB)
+    # 1. Institutional Dragon-Tiger List (LHB — 1e7 RMB / 10M Yuan scale, clipped [-50, 50] per 5d window)
     try:
         lhb = _call_with_retry(
             lambda: ak.stock_lhb_jgmmtj_em(start_date=start_str, end_date=end_str), retries=3
@@ -1275,18 +1456,20 @@ def _overlay_latest_hetero_events(
                 for i, d in enumerate(new_dates):
                     win20 = lhb[(lhb["dt"] > d - timedelta(days=30)) & (lhb["dt"] <= d)]
                     win5 = lhb[(lhb["dt"] > d - timedelta(days=7)) & (lhb["dt"] <= d)]
-                    for sub, key in ((win5, "lhb_inst_net_5d"), (win20, "lhb_inst_net_20d")):
+                    for sub, key, clip_lim in ((win5, "lhb_inst_net_5d", 50.0), (win20, "lhb_inst_net_20d", 100.0)):
                         if key in out_hetero and not sub.empty:
                             agg = sub.groupby("代码")["net_val"].sum()
                             for code, val in agg.items():
                                 sym = _normalize_code_to_symbol(code, code_to_sym)
                                 if sym and sym in sym_to_idx:
-                                    out_hetero[key][old_t + i, sym_to_idx[sym]] = np.float32(val / 1e8)
+                                    out_hetero[key][old_t + i, sym_to_idx[sym]] = np.float32(
+                                        np.clip(float(val) / 1e7, -clip_lim, clip_lim)
+                                    )
                 print(f"  [LHB] Overlaid institutional Dragon-Tiger List ({len(lhb)} records).", flush=True)
     except Exception as exc:
         print(f"[WARN] LHB overlay skipped: {exc}", flush=True)
 
-    # 2. Shareholder Count (GDHS)
+    # 2. Shareholder Count (GDHS — percentage points, matching `gdhs_neg_chg_pct` historical scale)
     try:
         gdhs = _call_with_retry(lambda: ak.stock_zh_a_gdhs(symbol="最新"), retries=3)
         if gdhs is not None and not gdhs.empty and "代码" in gdhs.columns:
@@ -1304,16 +1487,28 @@ def _overlay_latest_hetero_events(
                     if pd.notna(ann_dt):
                         ann_dt = ann_dt.tz_localize("UTC").normalize() if ann_dt.tzinfo is None else ann_dt.tz_convert("UTC").normalize()
                     j = sym_to_idx[sym]
+                    neg_chg = -float(chg)
+                    prev_neg = float(out_hetero["gdhs_neg_chg_pct"][idx_prev, j]) if "gdhs_neg_chg_pct" in out_hetero else float("nan")
+                    is_fresh_ev = bool(pd.notna(ann_dt) and ann_dt >= new_dates[0])
                     for i, d in enumerate(new_dates):
                         if pd.isna(ann_dt) or ann_dt <= d:
-                            out_hetero["gdhs_neg_chg_pct"][old_t + i, j] = np.float32(-float(chg) / 100.0)
-                            if pd.notna(ann_dt) and (d - ann_dt).days <= 10 and float(chg) < 0.0:
-                                out_hetero["gdhs_fresh_drop"][old_t + i, j] = np.float32(-float(chg) / 100.0)
+                            t_idx = old_t + i
+                            if "gdhs_neg_chg_pct" in out_hetero:
+                                out_hetero["gdhs_neg_chg_pct"][t_idx, j] = np.float32(neg_chg)
+                            if "gdhs_neg_chg_2p" in out_hetero and is_fresh_ev and np.isfinite(prev_neg):
+                                out_hetero["gdhs_neg_chg_2p"][t_idx, j] = np.float32(neg_chg + prev_neg)
+                            if "gdhs_chip_accel" in out_extra and is_fresh_ev and np.isfinite(prev_neg):
+                                out_extra["gdhs_chip_accel"][t_idx, j] = np.float32(neg_chg - prev_neg)
+                            if "gdhs_fresh_drop" in out_hetero and pd.notna(ann_dt):
+                                age_d = max(0, int((d - ann_dt).days))
+                                out_hetero["gdhs_fresh_drop"][t_idx, j] = np.float32(
+                                    neg_chg * np.exp(-float(age_d) / 15.0)
+                                )
                 print(f"  [GDHS] Overlaid latest shareholder counts ({len(gdhs)} rows).", flush=True)
     except Exception as exc:
         print(f"[WARN] GDHS overlay skipped: {exc}", flush=True)
 
-    # 3. Earnings Forecasts (YJYG — critical for negative landmine filter!)
+    # 3. Earnings Forecasts (YJYG — percentage points, matching `yjyg_chg_pct` historical scale)
     for q_str in _recent_quarter_ends(new_dates[-1].to_pydatetime(), n=2):
         try:
             yjyg = _call_with_retry(lambda q=q_str: ak.stock_yjyg_em(date=q), retries=3)
@@ -1338,56 +1533,39 @@ def _overlay_latest_hetero_events(
                 typ = str(r.get(typ_col, "")) if typ_col else ""
                 is_neg = any(tag in typ for tag in ("首亏", "续亏", "预减", "略减")) or (pd.notna(pct) and float(pct) < -30.0)
                 j = sym_to_idx[sym]
+                prev_np_yoy = float(out_hetero["pit_np_yoy"][idx_prev, j]) if "pit_np_yoy" in out_hetero else float("nan")
                 for i, d in enumerate(new_dates):
                     if ann_dt <= d:
+                        t_idx = old_t + i
                         if pd.notna(pct):
-                            out_hetero["yjyg_chg_pct"][old_t + i, j] = np.float32(float(pct) / 100.0)
-                        out_hetero["yjyg_neg_landmine"][old_t + i, j] = np.float32(1.0 if is_neg else 0.0)
-                        if (d - ann_dt).days <= 15 and pd.notna(pct) and float(pct) > 0.0:
-                            out_hetero["yjyg_fresh_surprise"][old_t + i, j] = np.float32(float(pct) / 100.0)
+                            pct_f = float(np.clip(float(pct), -500.0, 1000.0))
+                            out_hetero["yjyg_chg_pct"][t_idx, j] = np.float32(pct_f)
+                            if "yjyg_surp_vs_prev" in out_hetero and np.isfinite(prev_np_yoy):
+                                out_hetero["yjyg_surp_vs_prev"][t_idx, j] = np.float32(
+                                    np.clip(pct_f - prev_np_yoy, -500.0, 500.0)
+                                )
+                            if "yjyg_fresh_surprise" in out_hetero:
+                                age_d = max(0, int((d - ann_dt).days))
+                                out_hetero["yjyg_fresh_surprise"][t_idx, j] = np.float32(
+                                    np.tanh(pct_f / 100.0) * np.exp(-float(age_d) / 15.0)
+                                )
+                        out_hetero["yjyg_neg_landmine"][t_idx, j] = np.float32(1.0 if is_neg else 0.0)
             print(f"  [YJYG] Overlaid earnings forecasts for {q_str} ({len(yjyg)} rows).", flush=True)
         except Exception as exc:
             print(f"[WARN] YJYG overlay skipped for {q_str}: {exc}", flush=True)
 
-    # 4. PIT Quarterly Financial Reports (YJBB)
-    for q_str in _recent_quarter_ends(new_dates[-1].to_pydatetime(), n=1):
+    # 4. Full PIT Quarterly Financial Reports (YJBB — older quarter first, then newest quarter)
+    for q_str in reversed(_recent_quarter_ends(new_dates[-1].to_pydatetime(), n=2)):
         try:
             yjbb = _call_with_retry(lambda q=q_str: ak.stock_yjbb_em(date=q), retries=3)
-            if yjbb is None or yjbb.empty or "股票代码" not in yjbb.columns:
-                continue
-            ann_col = next((c for c in yjbb.columns if "最新公告日期" in c or "公告日期" in c), None)
-            np_yoy_col = next((c for c in yjbb.columns if "净利润-同比增长" in c), None)
-            rev_yoy_col = next((c for c in yjbb.columns if "营业总收入-同比增长" in c), None)
-            roe_col = next((c for c in yjbb.columns if "净资产收益率" in c), None)
-            gm_col = next((c for c in yjbb.columns if "销售毛利率" in c), None)
-            if not ann_col:
-                continue
-            for _, r in yjbb.iterrows():
-                sym = _normalize_code_to_symbol(r["股票代码"], code_to_sym)
-                if not sym or sym not in sym_to_idx:
-                    continue
-                ann_dt = pd.to_datetime(r.get(ann_col), errors="coerce")
-                if pd.isna(ann_dt):
-                    continue
-                ann_dt = ann_dt.tz_localize("UTC").normalize() if ann_dt.tzinfo is None else ann_dt.tz_convert("UTC").normalize()
-                if ann_dt < new_dates[0] - timedelta(days=45):
-                    continue
-                j = sym_to_idx[sym]
-                v_np = pd.to_numeric(r.get(np_yoy_col), errors="coerce") if np_yoy_col else np.nan
-                v_rev = pd.to_numeric(r.get(rev_yoy_col), errors="coerce") if rev_yoy_col else np.nan
-                v_roe = pd.to_numeric(r.get(roe_col), errors="coerce") if roe_col else np.nan
-                v_gm = pd.to_numeric(r.get(gm_col), errors="coerce") if gm_col else np.nan
-                for i, d in enumerate(new_dates):
-                    if ann_dt <= d:
-                        if pd.notna(v_np):
-                            out_hetero["pit_np_yoy"][old_t + i, j] = np.float32(float(v_np) / 100.0)
-                        if pd.notna(v_rev):
-                            out_hetero["pit_rev_yoy"][old_t + i, j] = np.float32(float(v_rev) / 100.0)
-                        if pd.notna(v_roe):
-                            out_hetero["pit_roe_ann"][old_t + i, j] = np.float32(float(v_roe) / 100.0)
-                        if pd.notna(v_gm):
-                            out_hetero["pit_gm"][old_t + i, j] = np.float32(float(v_gm) / 100.0)
-            print(f"  [YJBB] Overlaid quarterly financial reports for {q_str} ({len(yjbb)} rows).", flush=True)
+            n_upd = apply_yjbb_pit_overlay(
+                out_panel, out_hetero, out_extra, yjbb, q_str, code_to_sym, sym_to_idx, new_dates
+            )
+            print(
+                f"  [YJBB] Overlaid full PIT financials & valuation for {q_str} "
+                f"(updated={n_upd} freshly announced stocks / {len(yjbb) if yjbb is not None else 0} rows).",
+                flush=True,
+            )
         except Exception as exc:
             print(f"[WARN] YJBB overlay skipped for {q_str}: {exc}", flush=True)
 
@@ -1615,7 +1793,7 @@ def update_all_data(
         )
         raise RuntimeError(f"Pre-write Data Quality Gate failed:\n{err_text}")
 
-    _overlay_latest_hetero_events(out_hetero, out_extra, code_to_sym, sym_to_idx, missing_dates)
+    _overlay_latest_hetero_events(out_panel, out_hetero, out_extra, code_to_sym, sym_to_idx, missing_dates)
 
     print("Saving updated .npz archives atomically...", flush=True)
     _save_npz_atomic(panel_path, out_panel, compressed=compressed)

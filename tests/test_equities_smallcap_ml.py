@@ -1193,6 +1193,111 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertTrue(any("600003.SH" in s and "ST/delisting" in s for s in skipped))
         self.assertTrue(any("600004.SH" in s and "5% ST limit band" in s for s in skipped))
 
+    def test_apply_yjbb_pit_overlay_exact_units_and_valuation_recalibration(self) -> None:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_yjbb",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # 5 historical rows + 2 newly appended days (2026-08-25, 2026-08-26)
+        n_t, n_s = 7, 2
+        out_panel = {
+            "close": np.full((n_t, n_s), 20.0, dtype=np.float32),
+            "val_total_mv": np.full((n_t, n_s), 2.0e10, dtype=np.float32),
+            "val_pe_ttm": np.full((n_t, n_s), 20.0, dtype=np.float32),
+            "val_ps": np.full((n_t, n_s), 9.9, dtype=np.float32),
+            "val_pcf": np.full((n_t, n_s), 9.9, dtype=np.float32),
+            "val_peg": np.full((n_t, n_s), 9.9, dtype=np.float32),
+        }
+        h_keys = (
+            "pit_np_yoy", "pit_rev_yoy", "pit_np_qoq", "pit_rev_qoq",
+            "pit_roe_ann", "pit_roe_chg_yoy", "pit_gm", "pit_gm_chg_yoy",
+            "pit_cfo_to_bv", "pit_accrual_qual", "pit_np_accel", "pit_fresh_earn_drift",
+        )
+        out_hetero = {k: np.full((n_t, n_s), 10.0, dtype=np.float32) for k in h_keys}
+        e_keys = (
+            "pit_npm", "pit_npm_chg_yoy", "pit_cash_conv", "pit_prof_streak",
+            "pit_rev_accel", "pit_ann_rev", "pit_ann_np", "pit_bvps", "pit_distress_flag",
+        )
+        out_extra = {k: np.full((n_t, n_s), 1.0, dtype=np.float32) for k in e_keys}
+        out_extra["pit_npm"][:] = np.float32(0.15)
+        out_extra["pit_ann_np"][:] = np.float32(-1.0e8)
+        out_extra["pit_distress_flag"][:] = np.float32(0.0)
+
+        # H1 report (20260630 -> ann_factor = 2.0):
+        # Stock 0 announced on 2026-08-26 (MUST NOT leak onto 2026-08-25!)
+        # Stock 1 announced on 2026-08-25 with negative equity (bvps = -0.5) -> distress_flag = 1.0
+        yjbb = pd.DataFrame(
+            [
+                {
+                    "股票代码": "600519",
+                    "最新公告日期": "2026-08-26",
+                    "净利润-净利润": 5.0e8,
+                    "净利润-同比增长": 25.0,
+                    "净利润-季度环比增长": 12.0,
+                    "营业总收入-营业总收入": 2.5e9,
+                    "营业总收入-同比增长": 18.0,
+                    "营业总收入-季度环比增长": 8.0,
+                    "净资产收益率": 15.0,
+                    "销售毛利率": 42.5,
+                    "每股收益": 1.0,
+                    "每股净资产": 10.0,
+                    "每股经营现金流量": 1.25,
+                },
+                {
+                    "股票代码": "000001",
+                    "最新公告日期": "2026-08-25",
+                    "净利润-净利润": -2.0e8,
+                    "净利润-同比增长": -80.0,
+                    "净利润-季度环比增长": -30.0,
+                    "营业总收入-营业总收入": 1.0e9,
+                    "营业总收入-同比增长": -20.0,
+                    "营业总收入-季度环比增长": -10.0,
+                    "净资产收益率": -5.0,
+                    "销售毛利率": 15.0,
+                    "每股收益": -0.5,
+                    "每股净资产": -0.5,
+                    "每股经营现金流量": -0.2,
+                },
+            ]
+        )
+        new_dates = [pd.Timestamp("2026-08-25", tz="UTC"), pd.Timestamp("2026-08-26", tz="UTC")]
+        code_to_sym = {"600519": "600519.SH", "000001": "000001.SZ"}
+        sym_to_idx = {"600519.SH": 0, "000001.SZ": 1}
+
+        n_upd = mod.apply_yjbb_pit_overlay(
+            out_panel, out_hetero, out_extra, yjbb, "20260630", code_to_sym, sym_to_idx, new_dates
+        )
+        self.assertEqual(n_upd, 2)
+        # Strict PIT causality: 600519.SH announced on Aug 26 must NOT appear on Aug 25 (row 5)
+        self.assertAlmostEqual(float(out_hetero["pit_np_yoy"][5, 0]), 10.0, places=4)
+        self.assertAlmostEqual(float(out_panel["val_ps"][5, 0]), 9.9, places=4)
+        # On Aug 26 (row 6): exact percentage-point & annualized units
+        self.assertAlmostEqual(float(out_hetero["pit_np_yoy"][6, 0]), 25.0, places=4)
+        self.assertAlmostEqual(float(out_hetero["pit_roe_ann"][6, 0]), 30.0, places=4)  # 15% * 2 (H1)
+        self.assertAlmostEqual(float(out_hetero["pit_roe_chg_yoy"][6, 0]), 20.0, places=4)  # 30 - 10
+        self.assertAlmostEqual(float(out_hetero["pit_gm"][6, 0]), 42.5, places=4)
+        self.assertAlmostEqual(float(out_hetero["pit_cfo_to_bv"][6, 0]), 0.25, places=4)  # (1.25*2)/10
+        self.assertAlmostEqual(float(out_hetero["pit_accrual_qual"][6, 0]), -0.05, places=4)  # 0.25 - 0.30
+        self.assertAlmostEqual(float(out_extra["pit_npm"][6, 0]), 0.20, places=4)  # 5e8 / 2.5e9
+        self.assertAlmostEqual(float(out_extra["pit_cash_conv"][6, 0]), 1.25, places=4)
+        self.assertAlmostEqual(float(out_extra["pit_bvps"][6, 0]), 10.0, places=4)
+        self.assertAlmostEqual(float(out_extra["pit_ann_rev"][6, 0]), 5.0e9, places=1)
+        self.assertAlmostEqual(float(out_extra["pit_prof_streak"][6, 0]), 2.0, places=4)
+        # Exact valuation recalibration on out_panel
+        self.assertAlmostEqual(float(out_panel["val_ps"][6, 0]), 4.0, places=4)   # 2e10 / 5e9
+        self.assertAlmostEqual(float(out_panel["val_pcf"][6, 0]), 8.0, places=4)  # 20 / (1.25*2)
+        self.assertAlmostEqual(float(out_panel["val_peg"][6, 0]), 0.8, places=4)  # 20 / 25
+        # Distress flag triggered on 000001.SZ (bvps <= 0 & consecutive loss)
+        self.assertEqual(float(out_extra["pit_distress_flag"][5, 1]), 1.0)
+        self.assertEqual(float(out_extra["pit_prof_streak"][5, 1]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
