@@ -107,6 +107,31 @@ def _now_bjt() -> datetime:
     return datetime.now(BJT)
 
 
+def resolve_ledger_date_bjt(now: datetime | None = None) -> tuple[str, bool]:
+    """Resolve the A-share trading session date for an after-close ledger run.
+
+    Rules (BJT):
+      - Between 00:00 and 09:14 (prior to next session call auction): attribute to previous weekday.
+      - Saturday / Sunday (any time): roll back to Friday.
+      - Weekday 09:15 - 14:59 (intraday): keep today's date (never overwrite yesterday's close)
+        and return `is_intraday=True` so caller can emit a warning.
+      - Weekday >= 15:00 (normal after-close): attribute to today.
+    """
+    dt = (now or _now_bjt()).astimezone(BJT) if (now and now.tzinfo) else (now or _now_bjt())
+    d = dt.date()
+    is_intraday = False
+    if dt.weekday() >= 5:
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+    elif dt.hour < 9 or (dt.hour == 9 and dt.minute < 15):
+        d -= timedelta(days=1)
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+    elif dt.hour < 15:
+        is_intraday = True
+    return d.strftime("%Y-%m-%d"), is_intraday
+
+
 def _fmt_timestamp_bjt(raw_ts: Any) -> str:
     """Normalize gmtrade protobuf/datetime/epoch timestamp into `HH:MM:SS` or ISO string."""
     if raw_ts is None or raw_ts == "":
@@ -625,7 +650,17 @@ def run_after_close_ledger(
 ) -> dict[str, Any]:
     """Connect to gmtrade, record daily ledgers, and optionally push Chinese report card to Feishu."""
     now_dt = _now_bjt()
-    date_str = as_of_date or now_dt.strftime("%Y-%m-%d")
+    if as_of_date:
+        date_str = str(as_of_date).strip()
+        is_intraday = False
+    else:
+        date_str, is_intraday = resolve_ledger_date_bjt(now_dt)
+    if is_intraday:
+        print(
+            f"[WARN] Running ledger during intraday hours ({now_dt.strftime('%H:%M:%S')} BJT); "
+            f"recording under {date_str} (re-run after 15:05 BJT to overwrite with settled close).",
+            flush=True,
+        )
     rec_ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     gmt = _connect_gmtrade(token, account_id, endpoint)

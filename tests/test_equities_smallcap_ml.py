@@ -1891,6 +1891,18 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             self.assertEqual(card3["card"]["header"]["template"], "green")
             self.assertIn("今日无买卖成交", json.dumps(card3, ensure_ascii=False))
 
+        # Verify BJT session date attribution boundaries (15:00 -> next day 09:14 = previous session; weekend -> Friday)
+        from datetime import datetime as _dt
+
+        bjt = mod.BJT
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 3, 15, 5, tzinfo=bjt)), ("2026-12-03", False))
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 3, 23, 54, tzinfo=bjt)), ("2026-12-03", False))
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 4, 0, 7, tzinfo=bjt)), ("2026-12-03", False))
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 4, 9, 14, tzinfo=bjt)), ("2026-12-03", False))
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 4, 9, 30, tzinfo=bjt)), ("2026-12-04", True))
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 5, 16, 0, tzinfo=bjt)), ("2026-12-04", False))
+        self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 7, 8, 30, tzinfo=bjt)), ("2026-12-04", False))
+
 
 if __name__ == "__main__":
     unittest.main()
