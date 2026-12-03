@@ -316,6 +316,7 @@ def update_daily_ledgers(
     hold_days_map: dict[str, int] | None = None,
     initial_capital: float = 1_000_000.0,
     recorded_at_bjt: str | None = None,
+    prune_future_dates: bool = False,
 ) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Idempotently upsert today's equity, positions, and trades into 3 CSV ledgers.
 
@@ -389,7 +390,8 @@ def update_daily_ledgers(
     old_eq = _read_csv_safe(eq_path, EQUITY_COLUMNS)
     if not old_eq.empty:
         old_eq["date"] = old_eq["date"].astype(str).str.strip()
-        old_eq = old_eq[old_eq["date"] != as_of_date].copy()
+        keep_mask = (old_eq["date"] < as_of_date) if prune_future_dates else (old_eq["date"] != as_of_date)
+        old_eq = old_eq[keep_mask].copy()
 
     # Preserve initial capital from earliest historical record if present
     eff_init_cap = float(initial_capital)
@@ -465,7 +467,8 @@ def update_daily_ledgers(
     old_pos = _read_csv_safe(pos_path, POSITION_COLUMNS)
     if not old_pos.empty:
         old_pos["date"] = old_pos["date"].astype(str).str.strip()
-        old_pos = old_pos[old_pos["date"] != as_of_date].copy()
+        keep_p = (old_pos["date"] < as_of_date) if prune_future_dates else (old_pos["date"] != as_of_date)
+        old_pos = old_pos[keep_p].copy()
     merged_pos = pd.concat([old_pos, today_pos_df], ignore_index=True)
     if not merged_pos.empty:
         merged_pos = merged_pos.sort_values(["date", "market_value"], ascending=[True, False]).reset_index(drop=True)
@@ -476,14 +479,15 @@ def update_daily_ledgers(
     old_tr = _read_csv_safe(tr_path, TRADE_COLUMNS)
     if not old_tr.empty:
         old_tr["date"] = old_tr["date"].astype(str).str.strip()
-        old_tr = old_tr[old_tr["date"] != as_of_date].copy()
+        keep_t = (old_tr["date"] < as_of_date) if prune_future_dates else (old_tr["date"] != as_of_date)
+        old_tr = old_tr[keep_t].copy()
     merged_tr = pd.concat([old_tr, today_trades_df], ignore_index=True)
     if not merged_tr.empty:
         merged_tr = merged_tr.sort_values(["date", "trade_time", "order_id"]).reset_index(drop=True)
     _atomic_write_csv(merged_tr, tr_path)
 
     today_row = eq_df.loc[eq_df["date"] == as_of_date].iloc[-1].to_dict()
-    today_row["total_days_recorded"] = int(len(eq_df))
+    today_row["total_days_recorded"] = int((eq_df["date"] <= as_of_date).sum())
     return today_row, eq_df, today_pos_df, today_trades_df
 
 
@@ -495,13 +499,15 @@ def _fmt_wan(val: float) -> str:
 
 
 def _fmt_signed_rmb(val: float) -> str:
-    sign = "+" if val > 0.0 else ""
-    return f"{sign}{val:,.2f} 元"
+    clean = 0.0 if abs(val) < 0.005 else val
+    sign = "+" if clean > 0.0 else ""
+    return f"{sign}{clean:,.2f} 元"
 
 
 def _fmt_signed_pct(val: float) -> str:
-    sign = "+" if val > 0.0 else ""
-    return f"{sign}{val * 100.0:.2f}%"
+    clean = 0.0 if abs(val) < 5e-5 else val
+    sign = "+" if clean > 0.0 else ""
+    return f"{sign}{clean * 100.0:.2f}%"
 
 
 def build_chinese_after_close_card(
@@ -524,6 +530,8 @@ def build_chinese_after_close_card(
     peak_nav = float(today_summary.get("peak_nav", nav) or nav)
     dd = float(today_summary.get("drawdown", 0.0) or 0.0)
     mdd = float(today_summary.get("max_drawdown", 0.0) or 0.0)
+    dd = 0.0 if abs(dd) < 5e-5 else dd
+    mdd = 0.0 if abs(mdd) < 5e-5 else mdd
     n_days = int(today_summary.get("total_days_recorded", 1) or 1)
     rec_ts = str(today_summary.get("recorded_at_bjt") or _now_bjt().strftime("%Y-%m-%d %H:%M:%S"))
 
@@ -703,6 +711,7 @@ def run_after_close_ledger(
         hold_days_map=hold_days_map,
         initial_capital=init_cap,
         recorded_at_bjt=rec_ts,
+        prune_future_dates=not bool(as_of_date),
     )
 
     print(

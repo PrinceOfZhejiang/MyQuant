@@ -1823,7 +1823,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
                     "status": "FILLED",
                 },
             ]
-            names = {"511260.SH": "十年国债ETF"}
+            names = {"511260.SH": "十年国债ETF国泰"}
 
             # Day 1: gain +2,000 (+0.20%)
             s1, eq1, p1, t1 = mod.update_daily_ledgers(
@@ -1844,7 +1844,8 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             card1 = mod.build_chinese_after_close_card(s1, p1, t1)
             self.assertEqual(card1["card"]["header"]["template"], "red")
             card1_txt = json.dumps(card1, ensure_ascii=False)
-            self.assertIn("十年国债ETF", card1_txt)
+            self.assertIn("511260.SH", card1_txt)
+            self.assertIn("十年国债ETF国泰", card1_txt)
             self.assertIn("买入 1 只 / 卖出 0 只", card1_txt)
             self.assertIn("3,600 股", card1_txt)
             self.assertIn("今日盈亏", card1_txt)
@@ -1890,6 +1891,29 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             card3 = mod.build_chinese_after_close_card(s3, p3, t3)
             self.assertEqual(card3["card"]["header"]["template"], "green")
             self.assertIn("今日无买卖成交", json.dumps(card3, ensure_ascii=False))
+
+            # Auto-pruning stale future-dated rows (e.g. accidental post-midnight 2026-12-04 run)
+            s_pruned, eq_pruned, _, _ = mod.update_daily_ledgers(
+                ldir,
+                "2026-12-03",
+                {"nav": 1_010_000.0, "available": 510_600.0, "fpnl": 9800.0, "cum_commission": 122.4},
+                pos_d1,
+                [],
+                symbol_names=names,
+                hold_days_map={"511260.SH": 2},
+                initial_capital=1_000_000.0,
+                prune_future_dates=True,
+            )
+            self.assertEqual(list(eq_pruned["date"]), ["2026-12-02", "2026-12-03"])
+            self.assertEqual(s_pruned["total_days_recorded"], 2)
+            self.assertEqual(
+                sorted(pd.read_csv(ldir / mod.POSITIONS_LEDGER_FILENAME)["date"].astype(str).unique().tolist()),
+                ["2026-12-02", "2026-12-03"],
+            )
+            self.assertEqual(
+                sorted(pd.read_csv(ldir / mod.TRADES_LEDGER_FILENAME)["date"].astype(str).unique().tolist()),
+                ["2026-12-02"],
+            )
 
         # Verify BJT session date attribution boundaries (15:00 -> next day 09:14 = previous session; weekend -> Friday)
         from datetime import datetime as _dt
