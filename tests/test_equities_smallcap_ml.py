@@ -1754,6 +1754,127 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             self.assertAlmostEqual(float(healed["tr_nav"].iloc[-1]), 1.5000 * 1.0019, places=6)
             self.assertAlmostEqual(float(healed["premium_pct"].iloc[-1]), 136.50 / 136.261 - 1.0, places=6)
 
+    def test_gmtrade_daily_ledger_and_chinese_feishu_card(self) -> None:
+        import importlib.util
+        import json
+        import tempfile
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "gmtrade_daily_ledger_test",
+            root / "scripts" / "equities" / "gmtrade_daily_ledger.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # Verify all 3 shared-dataset Kaggle notebooks are valid JSON and preserve the 3 ledger CSVs
+        nb_ledger = json.loads((root / "notebooks" / "kaggle_after_close_ledger.ipynb").read_text(encoding="utf-8"))
+        self.assertEqual(len(nb_ledger["cells"]), 4)
+        for nb_name in (
+            "kaggle_after_close_ledger.ipynb",
+            "kaggle_daily_full_pipeline.ipynb",
+            "kaggle_annual_maintenance.ipynb",
+        ):
+            txt = (root / "notebooks" / nb_name).read_text(encoding="utf-8")
+            for csv_name in (
+                "gmtrade_daily_equity.csv",
+                "gmtrade_daily_positions.csv",
+                "gmtrade_daily_trades.csv",
+            ):
+                self.assertIn(csv_name, txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            ldir = Path(td)
+            pos_d1 = {
+                "511260.SH": {
+                    "volume": 3600.0,
+                    "sellable": 3600.0,
+                    "price": 136.5,
+                    "vwap": 136.0,
+                    "market_value": 491_400.0,
+                    "fpnl": 1800.0,
+                }
+            }
+            trades_d1 = [
+                {
+                    "trade_time": "09:30:05",
+                    "order_id": "O1",
+                    "exec_id": "E1",
+                    "symbol": "511260.SH",
+                    "side": "BUY",
+                    "volume": 3600,
+                    "price": 136.0,
+                    "amount": 489_600.0,
+                    "commission": 122.4,
+                    "status": "FILLED",
+                }
+            ]
+            names = {"511260.SH": "十年国债ETF"}
+
+            # Day 1: gain +2,000 (+0.20%)
+            s1, eq1, p1, t1 = mod.update_daily_ledgers(
+                ldir,
+                "2026-12-02",
+                {"nav": 1_002_000.0, "available": 510_600.0, "fpnl": 1800.0, "cum_commission": 122.4},
+                pos_d1,
+                trades_d1,
+                symbol_names=names,
+                hold_days_map={"511260.SH": 1},
+                initial_capital=1_000_000.0,
+            )
+            self.assertAlmostEqual(s1["daily_pnl"], 2000.0, places=2)
+            self.assertAlmostEqual(s1["peak_nav"], 1_002_000.0, places=2)
+            self.assertAlmostEqual(s1["drawdown"], 0.0, places=6)
+            card1 = mod.build_chinese_after_close_card(s1, p1, t1)
+            self.assertEqual(card1["card"]["header"]["template"], "red")
+            card1_txt = json.dumps(card1, ensure_ascii=False)
+            self.assertIn("十年国债ETF", card1_txt)
+            self.assertIn("今日盈亏", card1_txt)
+            self.assertIn("最高点回撤", card1_txt)
+
+            # Day 2: new peak 1,010,000
+            s2, _, _, _ = mod.update_daily_ledgers(
+                ldir,
+                "2026-12-03",
+                {"nav": 1_010_000.0, "available": 510_600.0, "fpnl": 9800.0, "cum_commission": 122.4},
+                pos_d1,
+                [],
+                symbol_names=names,
+                hold_days_map={"511260.SH": 2},
+                initial_capital=1_000_000.0,
+            )
+            self.assertAlmostEqual(s2["daily_pnl"], 8000.0, places=2)
+            self.assertAlmostEqual(s2["peak_nav"], 1_010_000.0, places=2)
+            self.assertAlmostEqual(s2["daily_commission"], 0.0, places=2)
+
+            # Day 3: drawdown to 999,900 (-1.00% from 1,010,000 peak), then re-run same day idempotently
+            for _ in range(2):
+                s3, eq3, p3, t3 = mod.update_daily_ledgers(
+                    ldir,
+                    "2026-12-04",
+                    {"nav": 999_900.0, "available": 510_600.0, "fpnl": -300.0, "cum_commission": 150.0},
+                    pos_d1,
+                    [],
+                    symbol_names=names,
+                    hold_days_map={"511260.SH": 3},
+                    initial_capital=1_000_000.0,
+                )
+            self.assertEqual(len(eq3), 3)
+            self.assertAlmostEqual(s3["daily_pnl"], -10_100.0, places=2)
+            self.assertAlmostEqual(s3["daily_ret"], -0.01, places=6)
+            self.assertAlmostEqual(s3["peak_nav"], 1_010_000.0, places=2)
+            self.assertAlmostEqual(s3["drawdown"], -0.01, places=6)
+            self.assertAlmostEqual(s3["max_drawdown"], -0.01, places=6)
+            self.assertAlmostEqual(s3["daily_commission"], 27.6, places=2)
+            # Positions CSV must have 3 rows total (1 per day, no duplicate on Day 3 rerun)
+            all_pos = pd.read_csv(ldir / mod.POSITIONS_LEDGER_FILENAME)
+            self.assertEqual(len(all_pos), 3)
+            card3 = mod.build_chinese_after_close_card(s3, p3, t3)
+            self.assertEqual(card3["card"]["header"]["template"], "green")
+            self.assertIn("今日无买卖成交", json.dumps(card3, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()
