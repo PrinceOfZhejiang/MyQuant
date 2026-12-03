@@ -546,19 +546,44 @@ def build_chinese_after_close_card(
 
     elements.append({"tag": "hr"})
     if today_trades is not None and not today_trades.empty:
-        buys = today_trades[today_trades["side"].astype(str).str.upper() == "BUY"]
-        sells = today_trades[today_trades["side"].astype(str).str.upper() == "SELL"]
-        tr_lines = [f"**今日买卖成交 (买 {len(buys)} 笔 / 卖 {len(sells)} 笔)**："]
-        for _, r in today_trades.head(15).iterrows():
-            side_cn = "买入" if str(r.get("side", "")).upper() == "BUY" else "卖出"
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        for _, r in today_trades.iterrows():
+            side_u = str(r.get("side", "")).strip().upper()
             sym = str(r.get("symbol", "")).strip()
+            if not sym:
+                continue
+            key = (side_u, sym)
             nm = str(r.get("name", "")).strip()
-            lbl = f"{sym} {nm}" if nm else sym
             vol = int(round(float(r.get("volume", 0) or 0)))
             amt = float(r.get("amount", 0.0) or 0.0)
-            tr_lines.append(f"- {side_cn} {lbl}：{vol:,} 股 ({_fmt_wan(amt)})")
-        if len(today_trades) > 15:
-            tr_lines.append(f"- 其余 {len(today_trades) - 15} 笔成交已完整存入台账")
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = {"side": side_u, "symbol": sym, "name": nm, "volume": vol, "amount": amt}
+            else:
+                entry["volume"] += vol
+                entry["amount"] += amt
+                if (not entry["name"]) and nm:
+                    entry["name"] = nm
+
+        agg_rows = sorted(
+            grouped.values(),
+            key=lambda x: (0 if x["side"] == "SELL" else 1, -float(x["amount"]), x["symbol"]),
+        )
+        n_buy_syms = sum(1 for x in agg_rows if x["side"] == "BUY")
+        n_sell_syms = sum(1 for x in agg_rows if x["side"] == "SELL")
+        tr_lines = [f"**今日买卖成交 (买入 {n_buy_syms} 只 / 卖出 {n_sell_syms} 只)**："]
+        for item in agg_rows[:20]:
+            side_cn = "买入" if item["side"] == "BUY" else "卖出"
+            sym = item["symbol"]
+            nm = item["name"]
+            lbl = f"{sym} {nm}" if nm else sym
+            vol = int(item["volume"])
+            amt = float(item["amount"])
+            avg_px = (amt / vol) if vol > 0 else 0.0
+            px_str = f"，均价 {avg_px:.3f} 元" if avg_px > 0.0 else ""
+            tr_lines.append(f"- {side_cn} {lbl}：{vol:,} 股{px_str} ({_fmt_wan(amt)})")
+        if len(agg_rows) > 20:
+            tr_lines.append(f"- 其余 {len(agg_rows) - 20} 只标的明细已完整存入台账")
         elements.append({"tag": "markdown", "content": "\n".join(tr_lines)})
     else:
         elements.append({"tag": "markdown", "content": "**今日买卖成交**：今日无买卖成交"})

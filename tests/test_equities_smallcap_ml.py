@@ -1804,12 +1804,24 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
                     "exec_id": "E1",
                     "symbol": "511260.SH",
                     "side": "BUY",
-                    "volume": 3600,
+                    "volume": 2000,
                     "price": 136.0,
-                    "amount": 489_600.0,
-                    "commission": 122.4,
+                    "amount": 272_000.0,
+                    "commission": 68.0,
                     "status": "FILLED",
-                }
+                },
+                {
+                    "trade_time": "09:30:05",
+                    "order_id": "O1",
+                    "exec_id": "E2",
+                    "symbol": "511260.SH",
+                    "side": "BUY",
+                    "volume": 1600,
+                    "price": 136.0,
+                    "amount": 217_600.0,
+                    "commission": 54.4,
+                    "status": "FILLED",
+                },
             ]
             names = {"511260.SH": "十年国债ETF"}
 
@@ -1827,10 +1839,14 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             self.assertAlmostEqual(s1["daily_pnl"], 2000.0, places=2)
             self.assertAlmostEqual(s1["peak_nav"], 1_002_000.0, places=2)
             self.assertAlmostEqual(s1["drawdown"], 0.0, places=6)
+            # Raw CSV keeps both partial fills, while Feishu card merges them into one 3,600-share line
+            self.assertEqual(len(t1), 2)
             card1 = mod.build_chinese_after_close_card(s1, p1, t1)
             self.assertEqual(card1["card"]["header"]["template"], "red")
             card1_txt = json.dumps(card1, ensure_ascii=False)
             self.assertIn("十年国债ETF", card1_txt)
+            self.assertIn("买入 1 只 / 卖出 0 只", card1_txt)
+            self.assertIn("3,600 股", card1_txt)
             self.assertIn("今日盈亏", card1_txt)
             self.assertIn("最高点回撤", card1_txt)
 
