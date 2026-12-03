@@ -375,11 +375,25 @@ def generate_live_signals(
     )
     is_april = np.asarray(dates.month == 4, dtype=bool)
 
+    # Apply live ST/delisting exclusion strictly on the latest signal day (zero historical look-ahead)
+    live_st_excluded = 0
+    live_st_arr = panel_data.get("is_st")
+    tradable_last = univ.tradable_universe[-1].copy()
+    if live_st_arr is not None and len(live_st_arr) == len(symbols):
+        live_st_mask = np.asarray(live_st_arr, dtype=bool)
+        live_st_excluded = int(np.sum(tradable_last & live_st_mask))
+        tradable_last = tradable_last & (~live_st_mask)
+        if verbose and live_st_excluded > 0:
+            print(
+                f"[LIVE ST GUARD] Excluded {live_st_excluded} live ST/delisting symbol(s) from {dates[-1].date()} candidates.",
+                flush=True,
+            )
+
     if acct_state is not None:
         selection_mode = "real_account_state"
         w_last_raw = select_single_step_from_holdings(
             score_smooth[-1],
-            univ.tradable_universe[-1],
+            tradable_last,
             symbols,
             sw_l1,
             acct_state["hold_days"],
@@ -400,9 +414,11 @@ def generate_live_signals(
         last_eq = w_last_scaled[0]
     else:
         selection_mode = "replay_tail"
+        tradable_tail = univ.tradable_universe[pred_start:].copy()
+        tradable_tail[-1] = tradable_last
         w_topk = build_buffered_topk_weights(
             score_smooth[pred_start:],
-            univ.tradable_universe[pred_start:],
+            tradable_tail,
             sw_l1,
             top_k=cfg.top_k,
             sell_buffer_k=cfg.sell_buffer_k,
@@ -532,6 +548,7 @@ def generate_live_signals(
         "equity_weight_sum": round(eq_sum, 4),
         "shield_weight_sum": round(idle_cash, 4),
         "n_positions": int(len(out_df)),
+        "live_st_excluded": live_st_excluded,
         "liquidity_warnings": liq_warnings,
         "diff_vs_account": diff_vs_account,
         "diff_vs_prev_csv": diff_info,

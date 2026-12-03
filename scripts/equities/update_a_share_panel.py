@@ -401,56 +401,111 @@ def update_macro_etf_parquets(
             acc = pd.to_numeric(acc_df.drop_duplicates("dt").set_index("dt")["acc_nav"], errors="coerce")
 
         new_dts = [d for d in px.index if d > last_dt and d <= target_end]
-        if not new_dts:
-            if not old_df.empty:
-                last_dates[sym] = str(old_df.index[-1].date())
+        if new_dts:
+            prev_tr_nav = float(old_df["tr_nav"].iloc[-1]) if (not old_df.empty and "tr_nav" in old_df.columns) else 1.0
+            prev_mc = float(old_df["mkt_close"].iloc[-1]) if (not old_df.empty and "mkt_close" in old_df.columns) else np.nan
+            rows: list[dict[str, Any]] = []
+            for d in new_dts:
+                mo = float(px.loc[d, "mkt_open"])
+                mc = float(px.loc[d, "mkt_close"])
+                mv = float(px.loc[d, "mkt_volume"])
+                unav = float(nav.loc[d, "unit_nav"]) if (not nav.empty and d in nav.index and pd.notna(nav.loc[d, "unit_nav"])) else mc
+                dret_pct = float(nav.loc[d, "daily_ret_pct"]) if (not nav.empty and d in nav.index and pd.notna(nav.loc[d, "daily_ret_pct"])) else np.nan
+                anav = float(acc.loc[d]) if (not acc.empty and d in acc.index and pd.notna(acc.loc[d])) else unav
+
+                if np.isfinite(dret_pct):
+                    tr_r = dret_pct / 100.0
+                else:
+                    tr_r = (mc / prev_mc - 1.0) if (np.isfinite(prev_mc) and prev_mc > 0.0 and np.isfinite(mc) and mc > 0.0) else 0.0
+                    dret_pct = tr_r * 100.0
+                if np.isfinite(mc) and mc > 0.0:
+                    prev_mc = mc
+                prev_tr_nav = prev_tr_nav * (1.0 + tr_r)
+                prem = (mc / unav - 1.0) if unav > 0.0 else 0.0
+                rows.append(
+                    {
+                        "datetime": d,
+                        "净值日期": d.strftime("%Y-%m-%d"),
+                        "单位净值": unav,
+                        "累计净值": anav,
+                        "日增长率": dret_pct,
+                        "申购状态": "场内买入",
+                        "赎回状态": "场内卖出",
+                        "unit_nav": unav,
+                        "acc_nav": anav,
+                        "daily_ret_pct": dret_pct,
+                        "tr_ret": tr_r,
+                        "tr_nav": prev_tr_nav,
+                        "mkt_open": mo,
+                        "mkt_close": mc,
+                        "mkt_volume": mv,
+                        "premium_pct": prem,
+                    }
+                )
+            add_df = pd.DataFrame(rows).set_index("datetime")
+            add_df.index.name = "datetime"
+            merged = pd.concat([old_df, add_df], axis=0)
+            merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        elif not old_df.empty:
+            merged = old_df.copy()
+        else:
             continue
 
-        prev_tr_nav = float(old_df["tr_nav"].iloc[-1]) if (not old_df.empty and "tr_nav" in old_df.columns) else 1.0
-        prev_mc = float(old_df["mkt_close"].iloc[-1]) if (not old_df.empty and "mkt_close" in old_df.columns) else np.nan
-        rows: list[dict[str, Any]] = []
-        for d in new_dts:
-            mo = float(px.loc[d, "mkt_open"])
-            mc = float(px.loc[d, "mkt_close"])
-            mv = float(px.loc[d, "mkt_volume"])
-            unav = float(nav.loc[d, "unit_nav"]) if (not nav.empty and d in nav.index and pd.notna(nav.loc[d, "unit_nav"])) else mc
-            dret_pct = float(nav.loc[d, "daily_ret_pct"]) if (not nav.empty and d in nav.index and pd.notna(nav.loc[d, "daily_ret_pct"])) else np.nan
-            anav = float(acc.loc[d]) if (not acc.empty and d in acc.index and pd.notna(acc.loc[d])) else unav
+        # Self-heal last 5 sessions whenever official fund NAV/return publishes after an early afternoon crawl
+        healed_from_pos: int | None = None
+        if not nav.empty and not merged.empty:
+            tail_start = max(0, len(merged) - 5)
+            for pos in range(tail_start, len(merged)):
+                d = merged.index[pos]
+                if d not in nav.index:
+                    continue
+                off_unav = float(nav.loc[d, "unit_nav"]) if pd.notna(nav.loc[d, "unit_nav"]) else np.nan
+                off_dret = float(nav.loc[d, "daily_ret_pct"]) if pd.notna(nav.loc[d, "daily_ret_pct"]) else np.nan
+                if not (np.isfinite(off_unav) and off_unav > 0.0):
+                    continue
+                cur_unav = float(pd.to_numeric(merged.iloc[pos].get("unit_nav"), errors="coerce"))
+                cur_dret = float(pd.to_numeric(merged.iloc[pos].get("daily_ret_pct"), errors="coerce"))
+                unav_diff = (not np.isfinite(cur_unav)) or abs(cur_unav - off_unav) > 1e-5
+                dret_diff = np.isfinite(off_dret) and ((not np.isfinite(cur_dret)) or abs(cur_dret - off_dret) > 1e-4)
+                if not (unav_diff or dret_diff):
+                    continue
 
-            if np.isfinite(dret_pct):
-                tr_r = dret_pct / 100.0
-            else:
-                tr_r = (mc / prev_mc - 1.0) if (np.isfinite(prev_mc) and prev_mc > 0.0 and np.isfinite(mc) and mc > 0.0) else 0.0
-                dret_pct = tr_r * 100.0
-            if np.isfinite(mc) and mc > 0.0:
-                prev_mc = mc
-            prev_tr_nav = prev_tr_nav * (1.0 + tr_r)
-            prem = (mc / unav - 1.0) if unav > 0.0 else 0.0
-            rows.append(
-                {
-                    "datetime": d,
-                    "净值日期": d.strftime("%Y-%m-%d"),
-                    "单位净值": unav,
-                    "累计净值": anav,
-                    "日增长率": dret_pct,
-                    "申购状态": "场内买入",
-                    "赎回状态": "场内卖出",
-                    "unit_nav": unav,
-                    "acc_nav": anav,
-                    "daily_ret_pct": dret_pct,
-                    "tr_ret": tr_r,
-                    "tr_nav": prev_tr_nav,
-                    "mkt_open": mo,
-                    "mkt_close": mc,
-                    "mkt_volume": mv,
-                    "premium_pct": prem,
-                }
-            )
+                mc = float(pd.to_numeric(merged.iloc[pos].get("mkt_close"), errors="coerce"))
+                off_anav = float(acc.loc[d]) if (not acc.empty and d in acc.index and pd.notna(acc.loc[d])) else off_unav
+                merged.iloc[pos, merged.columns.get_loc("unit_nav")] = off_unav
+                if "单位净值" in merged.columns:
+                    merged.iloc[pos, merged.columns.get_loc("单位净值")] = off_unav
+                if "acc_nav" in merged.columns:
+                    merged.iloc[pos, merged.columns.get_loc("acc_nav")] = off_anav
+                if "累计净值" in merged.columns:
+                    merged.iloc[pos, merged.columns.get_loc("累计净值")] = off_anav
+                if np.isfinite(off_dret):
+                    merged.iloc[pos, merged.columns.get_loc("daily_ret_pct")] = off_dret
+                    if "日增长率" in merged.columns:
+                        merged.iloc[pos, merged.columns.get_loc("日增长率")] = off_dret
+                    if "tr_ret" in merged.columns:
+                        merged.iloc[pos, merged.columns.get_loc("tr_ret")] = off_dret / 100.0
+                if "premium_pct" in merged.columns and np.isfinite(mc) and mc > 0.0:
+                    merged.iloc[pos, merged.columns.get_loc("premium_pct")] = mc / off_unav - 1.0
+                if healed_from_pos is None:
+                    healed_from_pos = pos
 
-        add_df = pd.DataFrame(rows).set_index("datetime")
-        add_df.index.name = "datetime"
-        merged = pd.concat([old_df, add_df], axis=0)
-        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+            if healed_from_pos is not None and "tr_nav" in merged.columns and "tr_ret" in merged.columns:
+                base_nav = float(merged["tr_nav"].iloc[healed_from_pos - 1]) if healed_from_pos > 0 else 1.0
+                if not (np.isfinite(base_nav) and base_nav > 0.0):
+                    base_nav = 1.0
+                cur_nav = base_nav
+                tr_nav_col = merged.columns.get_loc("tr_nav")
+                tr_ret_col = merged.columns.get_loc("tr_ret")
+                for pos in range(healed_from_pos, len(merged)):
+                    r_val = float(pd.to_numeric(merged.iloc[pos, tr_ret_col], errors="coerce"))
+                    cur_nav = cur_nav * (1.0 + (r_val if np.isfinite(r_val) else 0.0))
+                    merged.iloc[pos, tr_nav_col] = cur_nav
+
+        if not new_dts and healed_from_pos is None:
+            last_dates[sym] = str(merged.index[-1].date())
+            continue
+
         # Normalize mixed datetime.date / str / NaN object columns so pyarrow never fails
         merged["净值日期"] = pd.DatetimeIndex(merged.index).strftime("%Y-%m-%d").astype(str)
         for col in merged.columns:
@@ -478,10 +533,8 @@ def _bse_to_1e8_rmb(val: float) -> float:
     if not np.isfinite(val):
         return np.nan
     if abs(val) > 1e8:
-        return val / 1e8  # Yuan -> 1e8 RMB
-    if abs(val) > 2000.0:
-        return val / 1e4  # 1e4 RMB (Wan Yuan) -> 1e8 RMB (Yi Yuan)
-    return val
+        return val / 1e8  # Yuan fallback -> 1e8 RMB
+    return val / 1e4  # Official BSE API always reports in 1e4 RMB (Wan Yuan) -> 1e8 RMB (Yi Yuan)
 
 
 def _fetch_margin_series(
@@ -704,6 +757,8 @@ def _parse_tencent_quote_text(text: str, tx_to_sym: dict[str, str]) -> dict[str,
         low_clean = low_v if (np.isfinite(low_v) and low_v > 0.0) else min(open_clean, close_v)
         high_clean = max(high_clean, open_clean, close_v)
         low_clean = min(low_clean, open_clean, close_v)
+        # Tencent qt.gtimg.cn reports volume in shares for STAR Market (688/689) and in 100-share lots elsewhere
+        vol_mult = 1.0 if sym.startswith(("688", "689")) else 100.0
         rows[sym] = {
             "name": name_s,
             "is_st": ("ST" in name_s.upper()) or ("退" in name_s),
@@ -712,7 +767,7 @@ def _parse_tencent_quote_text(text: str, tx_to_sym: dict[str, str]) -> dict[str,
             "high": high_clean,
             "low": low_clean,
             "close": close_v,
-            "volume": vol_lots * 100.0 if np.isfinite(vol_lots) else np.nan,  # lots -> shares
+            "volume": vol_lots * vol_mult if np.isfinite(vol_lots) else np.nan,  # normalize to shares
             "amount": amt_wan * 10000.0 if np.isfinite(amt_wan) else np.nan,  # 1e4 RMB -> RMB
             "turnover_rate": turn_pct / 100.0 if np.isfinite(turn_pct) else np.nan,  # % -> decimal fraction
             "val_total_mv": total_yi * 1e8 if np.isfinite(total_yi) else np.nan,  # 1e8 RMB -> RMB
@@ -1043,6 +1098,7 @@ def validate_panel_quality(
     amt_new = out_panel["amount"][old_t:].astype(np.float64) if "amount" in out_panel else np.full_like(close_new, np.nan)
     pva_mask = tr_new & np.isfinite(close_new) & (close_new > 0.0) & np.isfinite(vol_new) & (vol_new > 0.0) & np.isfinite(amt_new) & (amt_new > 0.0)
     pva_ratio = float("nan")
+    board_pva: dict[str, float] = {}
     if np.any(pva_mask):
         pva_vals = amt_new[pva_mask] / (vol_new[pva_mask] * close_new[pva_mask])
         pva_ratio = float(np.median(pva_vals))
@@ -1050,6 +1106,35 @@ def validate_panel_quality(
             errors.append(
                 f"Median amount/(volume*close)={pva_ratio:.4f} outside [0.75, 1.30] (lots-vs-shares or wan-vs-yuan unit mismatch?)."
             )
+        # Also validate per listing board so a single-board 100x bug (e.g. STAR 688/689) cannot hide behind full-market median
+        boards_arr: np.ndarray | None = None
+        if "board" in out_panel and len(out_panel["board"]) == n_s:
+            boards_arr = out_panel["board"].astype(str)
+        elif "symbols" in out_panel and len(out_panel["symbols"]) == n_s:
+            inferred: list[str] = []
+            for s in out_panel["symbols"].astype(str):
+                code = s.split(".", 1)[0]
+                if code.startswith(("688", "689")):
+                    inferred.append("star")
+                elif code.startswith(("300", "301", "302")):
+                    inferred.append("chinext")
+                elif code.startswith(("4", "8", "92")):
+                    inferred.append("bse")
+                else:
+                    inferred.append("main")
+            boards_arr = np.array(inferred)
+        if boards_arr is not None:
+            for bname in ("main", "chinext", "star", "bse"):
+                b_cols = boards_arr == bname
+                b_mask = pva_mask[:, b_cols]
+                if int(np.sum(b_mask)) >= 20:
+                    b_vals = amt_new[:, b_cols][b_mask] / (vol_new[:, b_cols][b_mask] * close_new[:, b_cols][b_mask])
+                    b_med = float(np.median(b_vals))
+                    board_pva[bname] = round(b_med, 4)
+                    if b_med < 0.75 or b_med > 1.30:
+                        errors.append(
+                            f"Board '{bname}' median amount/(volume*close)={b_med:.4f} outside [0.75, 1.30] (board-specific unit mismatch?)."
+                        )
 
     amt_scale_ratio = float("nan")
     if old_t > 0 and "amount" in out_panel and np.any(pva_mask):
@@ -1110,6 +1195,7 @@ def validate_panel_quality(
             "min_traded_per_day": min_traded,
             "median_turnover_rate": round(med_turn, 6) if np.isfinite(med_turn) else None,
             "median_amt_over_vc": round(pva_ratio, 4) if np.isfinite(pva_ratio) else None,
+            "board_median_amt_over_vc": board_pva,
             "median_amt_scale_ratio": round(amt_scale_ratio, 4) if np.isfinite(amt_scale_ratio) else None,
             "max_extreme_ret_per_day": max(ext_ret_counts) if ext_ret_counts else 0,
             "latest_circ_mv_coverage": round(circ_cov, 4) if np.isfinite(circ_cov) else None,

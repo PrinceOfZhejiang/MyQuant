@@ -1601,6 +1601,159 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         health_bad = mod.audit_archive_health(p2, h2, bad_e)
         self.assertFalse(health_bad["passed"])
 
+    def test_star_board_volume_unit_per_board_gate_bse_margin_and_etf_nav_healing(self) -> None:
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "update_a_share_panel_fixes_test",
+            root / "scripts" / "equities" / "update_a_share_panel.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # 1. Tencent qt.gtimg.cn: STAR (688/689) reports shares (x1), Main/ChiNext/BSE report lots (x100)
+        def _make_qt_payload(name: str, code: str, close: float, vol_raw: float, amt_wan: float) -> str:
+            f = ["0"] * 50
+            f[1] = name
+            f[2] = code
+            f[3] = str(close)
+            f[4] = str(close)
+            f[5] = str(close)
+            f[6] = str(vol_raw)
+            f[30] = "20261202150000"
+            f[33] = str(close * 1.01)
+            f[34] = str(close * 0.99)
+            f[36] = str(vol_raw)
+            f[37] = str(amt_wan)
+            f[38] = "1.50"
+            f[39] = "25.0"
+            f[44] = "500.0"
+            f[45] = "600.0"
+            f[46] = "3.0"
+            return "~".join(f)
+
+        raw_txt = (
+            f'v_sh600519="{_make_qt_payload("贵州茅台", "600519", 1500.0, 40000.0, 600000.0)}";\n'
+            f'v_sh688981="{_make_qt_payload("中芯国际", "688981", 100.0, 47000000.0, 470000.0)}";\n'
+        )
+        parsed = mod._parse_tencent_quote_text(
+            raw_txt, {"sh600519": "600519.SH", "sh688981": "688981.SH"}
+        )
+        self.assertAlmostEqual(parsed["600519.SH"]["volume"], 4_000_000.0, places=2)
+        self.assertAlmostEqual(parsed["688981.SH"]["volume"], 47_000_000.0, places=2)
+        for sym in ("600519.SH", "688981.SH"):
+            pva = parsed[sym]["amount"] / (parsed[sym]["volume"] * parsed[sym]["close"])
+            self.assertAlmostEqual(pva, 1.0, places=3)
+
+        # 2. Per-board Quality Gate MUST block a STAR-only 100x volume bug even if full-market median is ~1.0
+        n_main, n_star = 200, 30
+        n_s = n_main + n_star
+        boards = np.array(["main"] * n_main + ["star"] * n_star, dtype="<U16")
+        syms = np.array(
+            [f"{600000 + i:06d}.SH" for i in range(n_main)]
+            + [f"{688001 + i:06d}.SH" for i in range(n_star)],
+            dtype="<U16",
+        )
+        close = np.full((3, n_s), 20.0, dtype=np.float32)
+        vol = np.full((3, n_s), 500_000.0, dtype=np.float32)
+        amt = (vol * close).astype(np.float32)
+        panel_ok = {
+            "symbols": syms,
+            "board": boards,
+            "open": close.copy(),
+            "high": (close * 1.01).astype(np.float32),
+            "low": (close * 0.99).astype(np.float32),
+            "close": close,
+            "volume": vol,
+            "amount": amt,
+            "returns": np.zeros((3, n_s), dtype=np.float32),
+            "traded": np.ones((3, n_s), dtype=np.bool_),
+            "turnover_rate": np.full((3, n_s), 0.02, dtype=np.float32),
+            "days_since_ipo": np.full((3, n_s), 500.0, dtype=np.float32),
+            "val_circ_mv": np.full((3, n_s), 5e9, dtype=np.float32),
+        }
+        rep_ok = mod.validate_panel_quality(panel_ok, old_t=2)
+        self.assertTrue(rep_ok["passed"], rep_ok["errors"])
+        self.assertAlmostEqual(rep_ok["metrics"]["board_median_amt_over_vc"]["star"], 1.0, places=3)
+
+        panel_bad_star = {k: v.copy() for k, v in panel_ok.items()}
+        panel_bad_star["volume"][2, n_main:] *= 100.0
+        rep_bad = mod.validate_panel_quality(panel_bad_star, old_t=2)
+        self.assertFalse(rep_bad["passed"])
+        self.assertTrue(any("Board 'star'" in err for err in rep_bad["errors"]), rep_bad["errors"])
+
+        # 3. BSE margin unit conversion MUST stay accurate even when daily margin_buy < 2000 Wan Yuan
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(400.0), 0.04, places=6)
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(1500.0), 0.15, places=6)
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(77125.15), 7.712515, places=6)
+        self.assertAlmostEqual(mod._bse_to_1e8_rmb(7.4e9), 74.0, places=6)
+
+        # 4. Macro ETF updater MUST self-heal an early-crawl zero-premium fallback row once official NAV publishes
+        with tempfile.TemporaryDirectory() as td:
+            etf_dir = Path(td)
+            d_idx = pd.to_datetime(["2026-11-30", "2026-12-01"], utc=True)
+            stale_df = pd.DataFrame(
+                {
+                    "净值日期": ["2026-11-30", "2026-12-01"],
+                    "单位净值": [136.00, 136.50],
+                    "累计净值": [136.00, 136.50],
+                    "日增长率": [0.10, 0.3676],
+                    "unit_nav": [136.00, 136.50],  # 12-01 polluted with mkt_close
+                    "acc_nav": [136.00, 136.50],
+                    "daily_ret_pct": [0.10, 0.3676],
+                    "tr_ret": [0.0010, 0.003676],
+                    "tr_nav": [1.5000, 1.5000 * 1.003676],
+                    "mkt_open": [135.95, 136.20],
+                    "mkt_close": [136.05, 136.50],
+                    "mkt_volume": [1e6, 1e6],
+                    "premium_pct": [136.05 / 136.00 - 1.0, 0.0],
+                },
+                index=d_idx,
+            )
+            stale_df.index.name = "datetime"
+            stale_df.to_parquet(etf_dir / "511260.SH.parquet", engine="pyarrow")
+
+            px_mock = pd.DataFrame(
+                {
+                    "dt": ["2026-11-30", "2026-12-01"],
+                    "mkt_open": [135.95, 136.20],
+                    "mkt_close": [136.05, 136.50],
+                    "mkt_volume": [1e6, 1e6],
+                }
+            )
+            nav_mock = pd.DataFrame(
+                {
+                    "净值日期": ["2026-11-30", "2026-12-01"],
+                    "单位净值": [136.00, 136.261],
+                    "日增长率": [0.10, 0.19],
+                }
+            )
+            acc_mock = pd.DataFrame(
+                {
+                    "净值日期": ["2026-11-30", "2026-12-01"],
+                    "累计净值": [136.00, 136.261],
+                }
+            )
+
+            def _fake_fund_info(symbol: str, indicator: str) -> pd.DataFrame:
+                return nav_mock if indicator == "单位净值走势" else acc_mock
+
+            with patch.object(mod, "DOMESTIC_MACRO_ETFS", {"511260.SH": "10Y_Treasury"}), patch.object(
+                mod, "_fetch_macro_etf_price_history", return_value=px_mock
+            ), patch.object(mod.ak, "fund_open_fund_info_em", side_effect=_fake_fund_info):
+                mod.update_macro_etf_parquets(etf_dir, pd.Timestamp("2026-12-01", tz="UTC"))
+
+            healed = pd.read_parquet(etf_dir / "511260.SH.parquet")
+            self.assertAlmostEqual(float(healed["unit_nav"].iloc[-1]), 136.261, places=4)
+            self.assertAlmostEqual(float(healed["tr_ret"].iloc[-1]), 0.0019, places=6)
+            self.assertAlmostEqual(float(healed["tr_nav"].iloc[-1]), 1.5000 * 1.0019, places=6)
+            self.assertAlmostEqual(float(healed["premium_pct"].iloc[-1]), 136.50 / 136.261 - 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
