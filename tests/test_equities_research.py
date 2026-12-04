@@ -11,12 +11,16 @@ import numpy as np
 import pandas as pd
 
 from myquant.equities.features import PackedFeatureMatrix
+from myquant.equities.macro_shield import DOMESTIC_MACRO_ETFS, MACRO_SHIELD_POOLS, build_macro_etf_shield_weights
+from myquant.equities.models import _compute_refit_boundaries
 from myquant.equities.research import (
     ABLATION_EXPERIMENT_MAP,
     DEFAULT_ABLATION_EXPERIMENTS,
     DEFAULT_MODEL_EXPERIMENTS,
     MODEL_EXPERIMENT_MAP,
     apply_gradual_reentry_scale,
+    apply_selective_gradual_reentry_scale,
+    build_strict_bear_regime_mask,
     confirm_consecutive_true,
     fit_weighted_ridge,
     inspect_paper_ledgers,
@@ -335,21 +339,122 @@ class TestStrategyResearchComponents(unittest.TestCase):
             report = run_strategy_research(
                 cfg,
                 suite="full",
-                model_names=["baseline_prod_85f", "ridge_linear_only", "four_model_tree_plus_ridge"],
-                ablation_names=["prod_binary_switch", "confirm_2d_plus_gradual_3d"],
+                model_names=[
+                    "baseline_prod_85f",
+                    "monthly_strong_reg_85f",
+                    "monthly_strong_reg_low_cls_85f",
+                    "monthly_strong_reg_plus_ridge",
+                ],
+                ablation_names=[
+                    "prod_binary_switch",
+                    "half_below_ma60",
+                    "strict_ma20_exit_2d",
+                    "half_ma60_plus_top20_hold10d",
+                ],
                 output_dir=out_dir,
                 verbose=False,
             )
-            self.assertEqual(len(report["model_comparison"]), 3)
-            self.assertGreaterEqual(len(report["ablation_comparison"]), 2)
+            self.assertEqual(len(report["model_comparison"]), 4)
+            self.assertEqual(len(report["ablation_comparison"]), 4)
+            self.assertIsNotNone(report["candidate_summary"])
+            self.assertEqual(len(report["candidate_summary"]["rows"]), 2)
             self.assertTrue((out_dir / "ai_handoff_report.md").exists())
             self.assertTrue((out_dir / "ai_handoff_report.json").exists())
             parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
             self.assertEqual(parsed["meta"]["suite"], "full")
             md_txt = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
             self.assertIn("[AI_HANDOFF_BEGIN]", md_txt)
-            self.assertIn("four_model_tree_plus_ridge", md_txt)
-            self.assertIn("confirm_2d_plus_gradual_3d", md_txt)
+            self.assertIn("monthly_strong_reg_plus_ridge", md_txt)
+            self.assertIn("half_ma60_plus_top20_hold10d", md_txt)
+            self.assertIn("Top Combined Candidate", md_txt)
+
+    def test_refit_boundaries_zero_tail_slice_parity_drift(self) -> None:
+        dates = pd.date_range("2018-01-02", periods=1100, freq="B", tz="UTC")
+        mismatches = 0
+        for offset in range(60):
+            end_i = len(dates) - 60 + offset + 1
+            d_full = dates[:end_i]
+            d_tail = dates[end_i - 760 : end_i]
+            rf_full = _compute_refit_boundaries(d_full, refit_months=2)
+            rf_tail = _compute_refit_boundaries(d_tail, refit_months=2)
+            if d_full[rf_full[-2]] != d_tail[rf_tail[-2]]:
+                mismatches += 1
+        self.assertEqual(mismatches, 0)
+
+    def test_macro_etf_shield_zero_live_lastday_drift(self) -> None:
+        dates = pd.date_range("2023-01-03", periods=220, freq="B", tz="UTC")
+        cols = list(DOMESTIC_MACRO_ETFS.keys())
+        rng = np.random.default_rng(77)
+        rets = pd.DataFrame(rng.normal(0.0004, 0.006, size=(len(dates), len(cols))), index=dates, columns=cols)
+        nav = (1.0 + rets).cumprod()
+        prem = pd.DataFrame(0.0, index=dates, columns=cols)
+        elig = pd.DataFrame(True, index=dates, columns=cols)
+        pool = MACRO_SHIELD_POOLS["domestic_plus_energy"]
+
+        w_full = build_macro_etf_shield_weights(
+            nav, rets, prem, elig, pool=pool, top_k=2, hold_buf=3, rebal_weeks=2, weighting="inv_vol"
+        )
+        drift_days = 0
+        for offset in range(30):
+            end_i = len(dates) - 30 + offset + 1
+            w_live = build_macro_etf_shield_weights(
+                nav.iloc[:end_i],
+                rets.iloc[:end_i],
+                prem.iloc[:end_i],
+                elig.iloc[:end_i],
+                pool=pool,
+                top_k=2,
+                hold_buf=3,
+                rebal_weeks=2,
+                weighting="inv_vol",
+            ).iloc[-1]
+            if float(np.abs(w_live - w_full.iloc[end_i - 1]).sum()) > 1e-9:
+                drift_days += 1
+        self.assertEqual(drift_days, 0)
+
+    def test_selective_gradual_reentry_preserves_instant_fast_exit(self) -> None:
+        raw = np.array([0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+        fast_exit = np.array([False, False, False, False, True, False, False])
+        out = apply_selective_gradual_reentry_scale(raw, fast_exit, ramp_days=2)
+        expected = np.array([0.0, 0.5, 1.0, 0.0, 1.0, 1.0, 0.0])
+        np.testing.assert_allclose(out, expected, atol=1e-12)
+
+    def test_strict_bear_regime_mask_filters_single_day_ma20_whipsaw(self) -> None:
+        n = 15
+        sc_ma60 = np.full(n, 1.0)
+        mkt_ma60 = np.full(n, 1.0)
+        sc_ma20 = np.full(n, 0.92)
+        sc_nav = np.full(n, 0.88)
+        mkt_nav = np.full(n, 0.90)
+        breadth = np.full(n, 0.30)
+        ret5 = np.full(n, -0.02)
+        ld_rat = np.zeros(n)
+
+        # Day 7: 1-day weak bounce above 1.01*MA20 with breadth 0.55 -> must stay in bear
+        sc_nav[7] = 0.94
+        breadth[7] = 0.55
+        # Days 11-12: 2 consecutive days above 1.01*MA20 with breadth >= 0.50 -> exit on day 12
+        sc_nav[11:13] = 0.94
+        breadth[11:13] = 0.55
+
+        mask = build_strict_bear_regime_mask(
+            sc_nav,
+            sc_ma20,
+            sc_ma60,
+            mkt_nav,
+            mkt_ma60,
+            breadth,
+            ret5,
+            ld_rat,
+            min_dwell=3,
+            exit_ma20_mult=1.010,
+            exit_breadth_min=0.50,
+            exit_confirm_days=2,
+        )
+        self.assertTrue(bool(mask[3]))
+        self.assertTrue(bool(mask[7]))
+        self.assertTrue(bool(mask[11]))
+        self.assertFalse(bool(mask[12]))
 
 
 if __name__ == "__main__":

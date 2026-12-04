@@ -188,11 +188,15 @@ def gather_causal_training_samples(
 
 
 def _compute_refit_boundaries(dates: pd.DatetimeIndex, refit_months: int) -> list[int]:
-    """Compute walk-forward refit indices spaced by `refit_months` covering [0, len(dates)]."""
+    """Compute slice-invariant walk-forward refit indices anchored to absolute calendar months."""
     n_t = len(dates)
-    months = dates.year * 100 + dates.month
-    m_starts = [0] + [t for t in range(1, n_t) if months[t] != months[t - 1]]
-    refit_starts = m_starts[::refit_months]
+    if n_t == 0:
+        return [0]
+    abs_month = (dates.year * 12 + (dates.month - 1)).to_numpy(dtype=np.int64)
+    m_starts = [0] + [t for t in range(1, n_t) if abs_month[t] != abs_month[t - 1]]
+    refit_starts = [t for t in m_starts if int(abs_month[t]) % refit_months == 0]
+    if not refit_starts or refit_starts[0] != 0:
+        refit_starts.insert(0, 0)
     if refit_starts[-1] != n_t:
         refit_starts.append(n_t)
     return refit_starts

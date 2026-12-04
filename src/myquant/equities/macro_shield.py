@@ -331,12 +331,16 @@ def build_macro_etf_shield_weights(
     score_df = (0.50 * (ret20 / v20_eff) + 0.50 * (ret60 / v60_eff)).rolling(3, min_periods=1).mean()
 
     dates = nav_df.index
-    iso = dates.isocalendar()
-    wk_id = iso.year.to_numpy() * 100 + iso.week.to_numpy()
-    wk_ends = np.flatnonzero(wk_id[:-1] != wk_id[1:])
+    dates_naive = dates.tz_localize(None) if dates.tz is not None else dates
+    # Monday-anchored absolute week index (invariant to slice start and year boundaries)
+    anchor_monday = pd.Timestamp("2018-01-01")
+    abs_wk = ((dates_naive.normalize() - anchor_monday).days // 7).to_numpy(dtype=np.int64)
+    wk_ends = np.flatnonzero(abs_wk[:-1] != abs_wk[1:])
     rebal_days = np.zeros(n_t, dtype=bool)
-    rebal_days[wk_ends[::rebal_weeks]] = True
-    if n_t > 0:
+    if len(wk_ends) > 0:
+        rebal_days[wk_ends[abs_wk[wk_ends] % rebal_weeks == 0]] = True
+    # Trigger on the final session only if it is a scheduled Friday close (zero daily live drift)
+    if n_t > 0 and int(dates_naive[-1].weekday()) == 4 and (int(abs_wk[-1]) % rebal_weeks == 0):
         rebal_days[-1] = True
 
     anchor_bond = "511260.SH"

@@ -71,7 +71,7 @@ from myquant.equities.strategy import (
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
 ResearchSuite = Literal["diagnostics", "models", "ablations", "full"]
-ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge"]
+ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
 RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
     {
@@ -107,6 +107,22 @@ RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
     }
 )
 
+STRONG_REG_LGBM_PARAMS: dict[str, Any] = {
+    "max_depth": 3,
+    "num_leaves": 8,
+    "min_data_in_leaf": 300,
+    "lambda_l2": 250.0,
+    "n_rounds": 90,
+}
+
+STRONG_REG_ET_PARAMS: dict[str, Any] = {
+    "max_depth": 3,
+    "num_leaves": 10,
+    "min_data_in_leaf": 350,
+    "lambda_l2": 300.0,
+    "n_rounds": 110,
+}
+
 
 @dataclass(frozen=True)
 class ModelExperimentSpec:
@@ -125,6 +141,7 @@ class ModelExperimentSpec:
     cls_params: dict[str, Any] = field(default_factory=dict)
     ridge_alpha: float = 5000.0
     ridge_weight: float = 0.15
+    source_model_name: str = "baseline_prod_85f"
 
 
 @dataclass(frozen=True)
@@ -142,8 +159,17 @@ class AblationExperimentSpec:
     use_fast_exit: bool = True
     fast_exit_confirm_days: int = 1
     reentry_ramp_days: int = 1
+    selective_reentry_ramp_days: int = 1
+    half_below_ma60: bool = False
+    below_ma60_cap: float = 0.50
+    strict_bear_exit: bool = False
+    strict_exit_ma20_mult: float = 1.010
+    strict_exit_breadth_min: float = 0.50
+    strict_exit_confirm_days: int = 2
+    is_stress_test: bool = False
 
 
+# Round-2 focused high-signal model experiments (only 4 tree fits -> 8 evaluated models)
 DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ModelExperimentSpec(
         name="baseline_prod_85f",
@@ -152,14 +178,87 @@ DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
         feature_set="extended",
     ),
     ModelExperimentSpec(
+        name="monthly_strong_reg_85f",
+        description="Monthly refit + strong regularization shallow trees (0.35/0.35/0.30).",
+        kind="three_tree",
+        feature_set="extended",
+        refit_months=1,
+        lgbm_params=STRONG_REG_LGBM_PARAMS,
+        et_params=STRONG_REG_ET_PARAMS,
+    ),
+    ModelExperimentSpec(
+        name="monthly_strong_reg_low_cls_85f",
+        description="Reuse monthly strong-reg trees with reduced classifier weight (0.45/0.45/0.10).",
+        kind="reweight_submodels",
+        feature_set="extended",
+        source_model_name="monthly_strong_reg_85f",
+        model_weights=(0.45, 0.45, 0.10),
+    ),
+    ModelExperimentSpec(
+        name="monthly_strong_reg_reg_only_85f",
+        description="Reuse monthly strong-reg trees dropping weak classifier entirely (0.50/0.50/0.00).",
+        kind="reweight_submodels",
+        feature_set="extended",
+        source_model_name="monthly_strong_reg_85f",
+        model_weights=(0.50, 0.50, 0.00),
+    ),
+    ModelExperimentSpec(
+        name="monthly_strong_reg_plus_ridge",
+        description="85% monthly_strong_reg_low_cls_85f + 15% monthly weighted Ridge linear blend.",
+        kind="hybrid_tree_ridge",
+        feature_set="extended",
+        refit_months=1,
+        source_model_name="monthly_strong_reg_low_cls_85f",
+        ridge_alpha=5000.0,
+        ridge_weight=0.15,
+    ),
+    ModelExperimentSpec(
+        name="monthly_strong_reg_core64_low_cls",
+        description="Monthly refit + strong regularization on 64 core features (0.45/0.45/0.10).",
+        kind="three_tree",
+        feature_set="core",
+        refit_months=1,
+        model_weights=(0.45, 0.45, 0.10),
+        lgbm_params=STRONG_REG_LGBM_PARAMS,
+        et_params=STRONG_REG_ET_PARAMS,
+    ),
+    ModelExperimentSpec(
+        name="strong_reg_win720_low_cls_85f",
+        description="720d window (360d half-life) + strong reg + bi-monthly refit (0.45/0.45/0.10).",
+        kind="three_tree",
+        feature_set="extended",
+        refit_months=2,
+        train_window=720,
+        half_life=360.0,
+        model_weights=(0.45, 0.45, 0.10),
+        lgbm_params=STRONG_REG_LGBM_PARAMS,
+        et_params=STRONG_REG_ET_PARAMS,
+    ),
+    ModelExperimentSpec(
+        name="strong_reg_win720_plus_ridge",
+        description="80% strong_reg_win720_low_cls_85f + 20% 720d weighted Ridge linear blend.",
+        kind="hybrid_tree_ridge",
+        feature_set="extended",
+        refit_months=2,
+        train_window=720,
+        half_life=360.0,
+        source_model_name="strong_reg_win720_low_cls_85f",
+        ridge_alpha=5000.0,
+        ridge_weight=0.20,
+    ),
+)
+
+# Round-1 legacy model specs kept registered so --models remains 100% backward-compatible
+EXTRA_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
+    ModelExperimentSpec(
         name="core_64f_ensemble",
-        description="Core 64-feature 3-tree ensemble to test whether 21 extended features add OOS alpha.",
+        description="Core 64-feature 3-tree ensemble (480d window, 2m refit).",
         kind="three_tree",
         feature_set="core",
     ),
     ModelExperimentSpec(
         name="longer_window_720d",
-        description="Longer 720d training window with slower 360d exponential decay.",
+        description="Longer 720d training window with 360d exponential decay.",
         kind="three_tree",
         feature_set="extended",
         train_window=720,
@@ -167,27 +266,15 @@ DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ),
     ModelExperimentSpec(
         name="stronger_regularization",
-        description="Shallower trees with stronger L2 regularization and larger leaf support.",
+        description="Shallower trees with stronger L2 regularization (480d window, 2m refit).",
         kind="three_tree",
         feature_set="extended",
-        lgbm_params={
-            "max_depth": 3,
-            "num_leaves": 8,
-            "min_data_in_leaf": 300,
-            "lambda_l2": 250.0,
-            "n_rounds": 90,
-        },
-        et_params={
-            "max_depth": 3,
-            "num_leaves": 10,
-            "min_data_in_leaf": 350,
-            "lambda_l2": 300.0,
-            "n_rounds": 110,
-        },
+        lgbm_params=STRONG_REG_LGBM_PARAMS,
+        et_params=STRONG_REG_ET_PARAMS,
     ),
     ModelExperimentSpec(
         name="monthly_refit_1m",
-        description="Monthly model refit (refit_months=1) vs production bi-monthly refit.",
+        description="Monthly refit with production tree hyperparameters.",
         kind="three_tree",
         feature_set="extended",
         refit_months=1,
@@ -201,19 +288,93 @@ DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ),
     ModelExperimentSpec(
         name="four_model_tree_plus_ridge",
-        description="Heterogeneous 4-model Probit blend: 85% production 3-tree + 15% Ridge linear.",
+        description="85% baseline_prod_85f + 15% bi-monthly Ridge linear blend.",
         kind="hybrid_tree_ridge",
         feature_set="extended",
+        source_model_name="baseline_prod_85f",
         ridge_alpha=5000.0,
         ridge_weight=0.15,
     ),
 )
 
+# Round-2 targeted ablations: preserve fast_exit, surgically fix BEAR_SHIELD -> NORMAL_EQUITY whipsaws
 DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="prod_binary_switch",
-        description="Production baseline: binary 0/100 switch, 1-day fast-exit, 8 bps slippage.",
+        description="Production baseline: binary 0/100 switch, top_k=15, min_hold=5d, 8 bps slippage.",
     ),
+    AblationExperimentSpec(
+        name="half_below_ma60",
+        description="Cap NORMAL_EQUITY at 50% when small-cap < MA60; keep BEAR_LIQ_FAST_EXIT at 100%.",
+        half_below_ma60=True,
+        below_ma60_cap=0.50,
+    ),
+    AblationExperimentSpec(
+        name="strict_ma20_exit_2d",
+        description="Tighten BEAR->NORMAL exit (2 consecutive days >1.01*MA20 & breadth>=50%); keep fast_exit instant.",
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+    ),
+    AblationExperimentSpec(
+        name="selective_gradual_2d",
+        description="Ramp NORMAL_EQUITY re-entry over 2 days while keeping BEAR_LIQ_FAST_EXIT instant 100%.",
+        selective_reentry_ramp_days=2,
+    ),
+    AblationExperimentSpec(
+        name="half_ma60_plus_strict_exit",
+        description="Combine MA60 50% trend cap with strict 2-day MA20 bear exit; fast_exit stays instant 100%.",
+        half_below_ma60=True,
+        below_ma60_cap=0.50,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+    ),
+    AblationExperimentSpec(
+        name="diversified_top20_hold10d",
+        description="Lower-turnover leg: top_k=20, sell_buffer_k=120, min_hold_days=10, max_ind_weight=0.25.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+    ),
+    AblationExperimentSpec(
+        name="half_ma60_plus_top20_hold10d",
+        description="Combine MA60 50% trend cap + diversified Top-20 / 10d min-hold.",
+        half_below_ma60=True,
+        below_ma60_cap=0.50,
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_plus_top20_hold10d",
+        description="Combine strict 2-day MA20 bear exit + diversified Top-20 / 10d min-hold.",
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+    ),
+    AblationExperimentSpec(
+        name="stress_slippage_20bps_top20",
+        description="Cost stress test (20 bps one-way slippage) on diversified Top-20 / 10d min-hold.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        slippage_bps=20.0,
+        is_stress_test=True,
+    ),
+)
+
+EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="fast_exit_confirm_2d",
         description="Require 2 consecutive days of margin fast-exit signal before overriding bear shield.",
@@ -221,12 +382,12 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     ),
     AblationExperimentSpec(
         name="no_fast_exit",
-        description="Disable margin bear_fast_exit override (rely strictly on bear state machine).",
+        description="Disable margin bear_fast_exit override completely.",
         use_fast_exit=False,
     ),
     AblationExperimentSpec(
         name="gradual_reentry_3d",
-        description="Ramp equity exposure 33% -> 67% -> 100% over 3 days on re-entry; keep defense instant.",
+        description="Ramp all equity re-entries over 3 days; keep defense instant.",
         reentry_ramp_days=3,
     ),
     AblationExperimentSpec(
@@ -236,22 +397,19 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         reentry_ramp_days=3,
     ),
     AblationExperimentSpec(
-        name="diversified_top20_hold10d",
-        description="More diversified, lower-turnover leg: top_k=20, sell_buffer_k=120, min_hold_days=10.",
-        top_k=20,
-        sell_buffer_k=120,
-        min_hold_days=10,
-        max_ind_weight=0.25,
-    ),
-    AblationExperimentSpec(
         name="stress_slippage_20bps",
         description="Execution cost stress test with 20 bps one-way equity slippage.",
         slippage_bps=20.0,
+        is_stress_test=True,
     ),
 )
 
-MODEL_EXPERIMENT_MAP: dict[str, ModelExperimentSpec] = {spec.name: spec for spec in DEFAULT_MODEL_EXPERIMENTS}
-ABLATION_EXPERIMENT_MAP: dict[str, AblationExperimentSpec] = {spec.name: spec for spec in DEFAULT_ABLATION_EXPERIMENTS}
+MODEL_EXPERIMENT_MAP: dict[str, ModelExperimentSpec] = {
+    spec.name: spec for spec in (*DEFAULT_MODEL_EXPERIMENTS, *EXTRA_MODEL_EXPERIMENTS)
+}
+ABLATION_EXPERIMENT_MAP: dict[str, AblationExperimentSpec] = {
+    spec.name: spec for spec in (*DEFAULT_ABLATION_EXPERIMENTS, *EXTRA_ABLATION_EXPERIMENTS)
+}
 
 
 def confirm_consecutive_true(mask: np.ndarray, days: int = 2) -> np.ndarray:
@@ -285,6 +443,85 @@ def apply_gradual_reentry_scale(raw_scale: np.ndarray, ramp_days: int = 3) -> np
     return out
 
 
+def apply_selective_gradual_reentry_scale(
+    raw_scale: np.ndarray,
+    fast_exit_mask: np.ndarray,
+    ramp_days: int = 2,
+) -> np.ndarray:
+    """Ramp ordinary re-entries over `ramp_days`, but allow instant full entry on `fast_exit_mask`."""
+    arr = np.asarray(raw_scale, dtype=np.float64)
+    fe = np.asarray(fast_exit_mask, dtype=bool)
+    if ramp_days <= 1 or arr.size == 0:
+        return arr.copy()
+    out = np.zeros_like(arr, dtype=np.float64)
+    step = 1.0 / float(ramp_days)
+    cur = 0.0
+    for t in range(len(arr)):
+        tgt = float(arr[t])
+        if tgt <= cur + 1e-12 or bool(fe[t]):
+            cur = tgt
+        else:
+            cur = min(tgt, cur + step)
+        out[t] = cur
+    return out
+
+
+def build_strict_bear_regime_mask(
+    sc_ew_nav: np.ndarray,
+    sc_ew_ma20: np.ndarray,
+    sc_ew_ma60: np.ndarray,
+    mkt_ew_nav: np.ndarray,
+    mkt_ew_ma60: np.ndarray,
+    breadth_ma20: np.ndarray,
+    sc_ew_ret5: np.ndarray,
+    ld_ratio: np.ndarray,
+    *,
+    min_dwell: int = 3,
+    exit_ma20_mult: float = 1.010,
+    exit_breadth_min: float = 0.50,
+    exit_confirm_days: int = 2,
+) -> np.ndarray:
+    """Bear-defense state machine with tighter MA20 exit confirmation to reduce dead-cat whipsaws."""
+    n = len(sc_ew_nav)
+    out = np.zeros(n, dtype=bool)
+    in_bear = False
+    dwell = 0
+    ma20_exit_streak = 0
+
+    for t in range(n):
+        if not (np.isfinite(sc_ew_ma60[t]) and np.isfinite(mkt_ew_ma60[t]) and np.isfinite(sc_ew_ma20[t])):
+            out[t] = False
+            continue
+        dwell += 1
+        struct_enter = (
+            (sc_ew_nav[t] < sc_ew_ma60[t])
+            and (mkt_ew_nav[t] < mkt_ew_ma60[t])
+            and (sc_ew_nav[t] < sc_ew_ma20[t])
+        )
+        fast_sc_crash = (
+            np.isfinite(sc_ew_ret5[t])
+            and (sc_ew_ret5[t] < -0.055)
+            and (sc_ew_nav[t] < 0.97 * sc_ew_ma20[t])
+            and (ld_ratio[t] >= 0.012)
+        )
+        ma20_reclaim_ok = (sc_ew_nav[t] > exit_ma20_mult * sc_ew_ma20[t]) and (breadth_ma20[t] >= exit_breadth_min)
+        ma20_exit_streak = (ma20_exit_streak + 1) if ma20_reclaim_ok else 0
+        ma60_reclaim_ok = (sc_ew_nav[t] > 1.005 * sc_ew_ma60[t]) and (sc_ew_nav[t] > sc_ew_ma20[t])
+        clear_exit = (ma20_exit_streak >= exit_confirm_days) or ma60_reclaim_ok
+
+        if not in_bear:
+            if (struct_enter and dwell >= min_dwell) or fast_sc_crash:
+                in_bear = True
+                dwell = 0
+                ma20_exit_streak = 0
+        else:
+            if clear_exit and dwell >= min_dwell:
+                in_bear = False
+                dwell = 0
+        out[t] = in_bear
+    return out
+
+
 def fit_weighted_ridge(
     X: np.ndarray,
     y: np.ndarray,
@@ -307,7 +544,6 @@ def fit_weighted_ridge(
     Xc = X_clean - x_mean[None, :]
     yc = y_clean - y_mean
 
-    # Scale regularization relative to effective sample weights (matches sklearn sample_weight convention)
     Xw = Xc * w[:, None]
     gram = Xc.T @ Xw
     n_f = gram.shape[0]
@@ -419,6 +655,13 @@ class ResearchContext:
     is_april: np.ndarray
     regime_df: pd.DataFrame
     sc_ew_nav: np.ndarray
+    sc_ew_ma20: np.ndarray
+    sc_ew_ma60: np.ndarray
+    mkt_ew_nav: np.ndarray
+    mkt_ew_ma60: np.ndarray
+    breadth_ma20: np.ndarray
+    sc_ew_ret5: np.ndarray
+    ld_ratio: np.ndarray
     X_ext: PackedFeatureMatrix | None = None
     X_core: PackedFeatureMatrix | None = None
     bind_tgts: dict[int, np.ndarray] = field(default_factory=dict)
@@ -504,7 +747,6 @@ def build_research_context(
     margin_bal = panel_data.get("margin_balance")
     margin_buy = panel_data.get("margin_buy")
 
-    # Compute transparent regime internals matching production bear & liquidity state machines
     ret_a = np.where(traded, ret, np.nan)
     ma20 = rolling_mean(close_p, 20, min_p=15)
     mkt_ew_ret = safe_row_mean(ret_a, univ.base_liquid)
@@ -648,6 +890,13 @@ def build_research_context(
         is_april=is_april,
         regime_df=regime_df,
         sc_ew_nav=sc_ew_nav,
+        sc_ew_ma20=sc_ew_ma20,
+        sc_ew_ma60=sc_ew_ma60,
+        mkt_ew_nav=mkt_ew_nav,
+        mkt_ew_ma60=mkt_ew_ma60,
+        breadth_ma20=breadth,
+        sc_ew_ret5=sc_ew_ret5,
+        ld_ratio=ld_rat,
         X_ext=X_ext,
         X_core=X_core,
         bind_tgts=bind_tgts,
@@ -685,7 +934,6 @@ def audit_regime_and_switches(
     spells_df = pd.DataFrame(spells)
     whipsaws_df = spells_df[spells_df["duration_days"] <= 3].copy() if not spells_df.empty else pd.DataFrame()
 
-    # Forward small-cap equal-weight performance after ETF -> Equity re-entry
     reentry_rows: list[dict[str, Any]] = []
     for idx in switch_idx:
         if not is_eq_active[idx]:
@@ -743,7 +991,7 @@ def audit_regime_and_switches(
         if str(d_full[rf_full[-2]].date()) != str(d_tail[rf_tail[-2]].date()):
             tail_refit_mismatch += 1
 
-    # Check B: macro ETF shield `rebal_days[-1] = True` daily re-trigger drift over recent 30 sessions
+    # Check B: macro ETF shield live-vs-backtest consistency over recent 30 sessions
     etf_drift_days = 0
     etf_max_l1 = 0.0
     etf_checked = 0
@@ -836,7 +1084,6 @@ def audit_features_and_health(ctx: ResearchContext) -> dict[str, Any]:
     )
     std_rec60 = np.nanstd(vals_rec60, axis=0) if len(vals_rec60) > 0 else np.full(len(feat_names), np.nan)
 
-    # Single-factor O10 RankIC over recent 2 years
     rec_ic_start = max(0, n_t_all - 484)
     r_o10_full = fast_cs_rank(ctx.tgt_o10, mask=ctx.univ.smallcap_pool, pct=True)
     ic_mean = np.full(len(feat_names), np.nan)
@@ -863,7 +1110,6 @@ def audit_features_and_health(ctx: ResearchContext) -> dict[str, Any]:
             ic_mean[f_idx] = float(np.mean(arr_c) * 100.0)
             ic_ir[f_idx] = float(np.mean(arr_c) / max(float(np.std(arr_c, ddof=1)), 1e-8))
 
-    # Latest-window LightGBM + ExtraTrees gain share
     gain_lgbm = np.zeros(len(feat_names), dtype=np.float64)
     gain_et = np.zeros(len(feat_names), dtype=np.float64)
     packed_latest = gather_causal_training_samples(
@@ -1033,6 +1279,25 @@ def evaluate_score_strategy(
         min_hold_days=min_hold_days,
         check_every=cfg.check_every,
     )
+
+    if ab.strict_bear_exit:
+        bear_mask_eff = build_strict_bear_regime_mask(
+            ctx.sc_ew_nav,
+            ctx.sc_ew_ma20,
+            ctx.sc_ew_ma60,
+            ctx.mkt_ew_nav,
+            ctx.mkt_ew_ma60,
+            ctx.breadth_ma20,
+            ctx.sc_ew_ret5,
+            ctx.ld_ratio,
+            min_dwell=cfg.bear_min_dwell,
+            exit_ma20_mult=ab.strict_exit_ma20_mult,
+            exit_breadth_min=ab.strict_exit_breadth_min,
+            exit_confirm_days=ab.strict_exit_confirm_days,
+        )
+    else:
+        bear_mask_eff = ctx.in_bear
+
     fe_mask = (
         confirm_consecutive_true(ctx.bear_fast_exit, ab.fast_exit_confirm_days)
         if ab.use_fast_exit
@@ -1040,14 +1305,32 @@ def evaluate_score_strategy(
     )
     w_scaled = apply_regime_state_machine(
         w_topk,
-        ctx.in_bear,
+        bear_mask_eff,
         april_mask=ctx.is_april,
         april_scale=cfg.april_scale,
         bear_fast_exit=fe_mask,
         frozen_liquidity=ctx.frozen_liq,
         frozen_scale=cfg.liquidity_frozen_scale,
     )
-    if ab.reentry_ramp_days > 1:
+
+    if ab.half_below_ma60:
+        below_ma60 = np.isfinite(ctx.sc_ew_ma60) & (ctx.sc_ew_nav < ctx.sc_ew_ma60)
+        # Keep fast-exit ignition unrestricted at 100%; cap ordinary below-MA60 bounces
+        is_fast_exit_active = bear_mask_eff & fe_mask
+        cap_mask = below_ma60 & (~is_fast_exit_active)
+        raw_sc = np.sum(w_scaled, axis=1)
+        capped_sc = np.where(cap_mask, np.minimum(raw_sc, float(ab.below_ma60_cap)), raw_sc)
+        ratio = np.where(raw_sc > 1e-9, capped_sc / np.where(raw_sc > 1e-9, raw_sc, 1.0), 0.0)
+        w_scaled = w_scaled * ratio[:, None]
+
+    if ab.selective_reentry_ramp_days > 1:
+        raw_sc = np.sum(w_scaled, axis=1)
+        ramped_sc = apply_selective_gradual_reentry_scale(
+            raw_sc, bear_mask_eff & fe_mask, ramp_days=ab.selective_reentry_ramp_days
+        )
+        ratio = np.where(raw_sc > 1e-9, ramped_sc / np.where(raw_sc > 1e-9, raw_sc, 1.0), 0.0)
+        w_scaled = w_scaled * ratio[:, None]
+    elif ab.reentry_ramp_days > 1:
         raw_sc = np.sum(w_scaled, axis=1)
         ramped_sc = apply_gradual_reentry_scale(raw_sc, ramp_days=ab.reentry_ramp_days)
         ratio = np.where(raw_sc > 1e-9, ramped_sc / np.where(raw_sc > 1e-9, raw_sc, 1.0), 0.0)
@@ -1117,10 +1400,7 @@ def evaluate_score_strategy(
             rec_1y_ir = round(float(ic_1y.mean() / max(float(ic_1y.std(ddof=1)), 1e-8)), 2)
         idx_naive = daily_ic.index.tz_localize(None)
         q_ser = daily_ic.groupby([idx_naive.year, idx_naive.quarter]).mean() * 100.0
-        quarterly_ic = {
-            f"{yr}-Q{qt}": round(float(val), 2)
-            for (yr, qt), val in q_ser.dropna().items()
-        }
+        quarterly_ic = {f"{yr}-Q{qt}": round(float(val), 2) for (yr, qt), val in q_ser.dropna().items()}
 
     m_full = compute_perf_summary(tot_s, cfg.trading_days_per_year)
     m_is = compute_perf_summary(tot_s.iloc[ctx.is_slice], cfg.trading_days_per_year) if np.any(ctx.is_slice) else {}
@@ -1166,11 +1446,29 @@ def evaluate_score_strategy(
     }
 
 
+def _blend_probit_submodels(
+    submodels: dict[str, np.ndarray],
+    mask: np.ndarray,
+    weights: tuple[float, float, float],
+) -> np.ndarray:
+    """Probit-blend cached (lgbm, et, cls) scores with arbitrary non-negative weights."""
+    w1, w2, w3 = weights
+    out: np.ndarray | None = None
+    for key, w in (("lgbm", w1), ("et", w2), ("cls", w3)):
+        if w <= 0.0:
+            continue
+        term = float(w) * probit_rank_score(submodels[key], mask)
+        out = term if out is None else (out + term)
+    assert out is not None
+    return out
+
+
 def train_model_experiment(
     ctx: ResearchContext,
     spec: ModelExperimentSpec,
     *,
     cached_scores: dict[str, np.ndarray] | None = None,
+    submodel_cache: dict[str, dict[str, np.ndarray]] | None = None,
     verbose: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Train a single registered model experiment strictly causally and serially."""
@@ -1179,6 +1477,7 @@ def train_model_experiment(
 
     X_mat = ctx.X_ext if spec.feature_set == "extended" else ctx.X_core
     cache = cached_scores if cached_scores is not None else {}
+    sub_cache = submodel_cache if submodel_cache is not None else {}
     t0 = time.time()
     extra_meta: dict[str, Any] = {}
 
@@ -1197,20 +1496,51 @@ def train_model_experiment(
             half_life=spec.half_life,
             alpha=spec.ridge_alpha,
         )
+    elif spec.kind == "reweight_submodels":
+        src = spec.source_model_name
+        if src not in sub_cache:
+            src_sc, _ = train_model_experiment(
+                ctx,
+                MODEL_EXPERIMENT_MAP[src],
+                cached_scores=cache,
+                submodel_cache=sub_cache,
+                verbose=verbose,
+            )
+            cache[src] = src_sc
+        sc = _blend_probit_submodels(sub_cache[src], ctx.univ.smallcap_pool, spec.model_weights)
     elif spec.kind == "hybrid_tree_ridge":
-        if "baseline_prod_85f" not in cache:
-            base_sc, _ = train_model_experiment(
-                ctx, MODEL_EXPERIMENT_MAP["baseline_prod_85f"], cached_scores=cache, verbose=verbose
+        src = spec.source_model_name
+        if src not in cache:
+            src_sc, _ = train_model_experiment(
+                ctx,
+                MODEL_EXPERIMENT_MAP[src],
+                cached_scores=cache,
+                submodel_cache=sub_cache,
+                verbose=verbose,
             )
-            cache["baseline_prod_85f"] = base_sc
-        if "ridge_linear_only" not in cache:
-            ridge_sc, _ = train_model_experiment(
-                ctx, MODEL_EXPERIMENT_MAP["ridge_linear_only"], cached_scores=cache, verbose=verbose
+            cache[src] = src_sc
+        ridge_cache_key = (
+            f"__ridge_{spec.feature_set}_m{spec.refit_months}_w{spec.train_window}_"
+            f"hl{int(spec.half_life)}_a{int(spec.ridge_alpha)}"
+        )
+        if ridge_cache_key not in cache:
+            cache[ridge_cache_key] = run_walkforward_ridge(
+                X_mat,
+                ctx.univ.smallcap_pool,
+                ctx.univ.smallcap_pool,
+                ctx.bind_tgts,
+                ctx.univ.vol_20,
+                ctx.all_dates,
+                horizons=ctx.cfg.horizons,
+                horizon_weights=ctx.cfg.horizon_weights,
+                refit_months=spec.refit_months,
+                train_window=spec.train_window,
+                half_life=spec.half_life,
+                alpha=spec.ridge_alpha,
             )
-            cache["ridge_linear_only"] = ridge_sc
         rw = float(spec.ridge_weight)
-        sc = (1.0 - rw) * probit_rank_score(cache["baseline_prod_85f"], ctx.univ.smallcap_pool) + rw * probit_rank_score(
-            cache["ridge_linear_only"], ctx.univ.smallcap_pool
+        sc = (1.0 - rw) * probit_rank_score(cache[src], ctx.univ.smallcap_pool) + rw * probit_rank_score(
+            cache[ridge_cache_key], ctx.univ.smallcap_pool
         )
     elif spec.name == "baseline_prod_85f" and not (spec.lgbm_params or spec.et_params or spec.cls_params):
         ens = train_smallcap_ml_ensemble(
@@ -1224,6 +1554,11 @@ def train_model_experiment(
             verbose=verbose,
         )
         sc = ens["probit_ensemble"]
+        sub_cache[spec.name] = {
+            "lgbm": ens["lgbm_regression"],
+            "et": ens["extratrees_regression"],
+            "cls": ens["extratrees_asymmetric_classifier"],
+        }
         if ctx.tgt_o10 is not None and ctx.ind_o10 is not None:
             ic_tbl = _summarize_model_ics(
                 ens, ctx.univ.smallcap_pool, ctx.tgt_o10, ctx.ind_o10, ctx.eval_mask, ctx.is_slice, ctx.oos_slice
@@ -1326,12 +1661,8 @@ def train_model_experiment(
         del p3
         gc.collect()
 
-        w1, w2, w3 = spec.model_weights
-        sc = (
-            w1 * probit_rank_score(sc1, ctx.univ.smallcap_pool)
-            + w2 * probit_rank_score(sc2, ctx.univ.smallcap_pool)
-            + w3 * probit_rank_score(sc3, ctx.univ.smallcap_pool)
-        )
+        sub_cache[spec.name] = {"lgbm": sc1, "et": sc2, "cls": sc3}
+        sc = _blend_probit_submodels(sub_cache[spec.name], ctx.univ.smallcap_pool, spec.model_weights)
 
     elapsed = round(time.time() - t0, 1)
     extra_meta["elapsed_sec"] = elapsed
@@ -1380,12 +1711,20 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
     ledgers = report.get("paper_ledgers") or {}
     if ledgers.get("recent_equity"):
         lines.append("## 0. Paper-Trading Ledger Snapshot (Recent Equity & Trades)")
-        eq_cols = [c for c in ("date", "nav", "daily_ret_pct", "cum_ret_pct", "cash", "n_positions") if c in ledgers["recent_equity"][0]]
+        eq_cols = [
+            c
+            for c in ("date", "nav", "daily_ret_pct", "cum_ret_pct", "cash", "n_positions")
+            if c in ledgers["recent_equity"][0]
+        ]
         lines.append(_df_to_markdown_table(ledgers["recent_equity"][-7:], eq_cols or None))
         if ledgers.get("recent_trades"):
             lines.append("")
             lines.append("Recent trades (tail 10):")
-            tr_cols = [c for c in ("date", "symbol", "name", "side", "volume", "price", "amount") if c in ledgers["recent_trades"][0]]
+            tr_cols = [
+                c
+                for c in ("date", "symbol", "name", "side", "volume", "price", "amount")
+                if c in ledgers["recent_trades"][0]
+            ]
             lines.append(_df_to_markdown_table(ledgers["recent_trades"][-10:], tr_cols or None))
         lines.append("")
 
@@ -1523,6 +1862,38 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         )
         lines.append("")
 
+    cand = report.get("candidate_summary")
+    if cand:
+        lines.append("## 5. Top Combined Candidate (Best Model + Best Non-Stress Ablation)")
+        lines.append(
+            f"- best_model: `{cand['best_model']}` | best_ablation: `{cand['best_ablation']}`"
+        )
+        lines.append(
+            _df_to_markdown_table(
+                cand["rows"],
+                [
+                    "variant",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "rec1y_sharpe",
+                    "ann_turnover",
+                    "switches",
+                    "whipsaw_3d",
+                ],
+            )
+        )
+        if cand.get("yearly_returns"):
+            lines.append(f"- candidate_yearly_returns_pct: `{json.dumps(cand['yearly_returns'])}`")
+        if cand.get("quarterly_ic"):
+            q_items = list(cand["quarterly_ic"].items())[-12:]
+            lines.append(f"- candidate_recent_12q_o10_ic_pct: `{json.dumps(dict(q_items))}`")
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -1572,6 +1943,7 @@ def run_strategy_research(
     feature_audit = audit_features_and_health(ctx) if need_features else None
 
     model_scores: dict[str, np.ndarray] = {}
+    submodel_cache: dict[str, dict[str, np.ndarray]] = {}
     model_evals: dict[str, dict[str, Any]] = {}
     baseline_detail: dict[str, Any] = {}
 
@@ -1590,7 +1962,13 @@ def run_strategy_research(
             spec = MODEL_EXPERIMENT_MAP[m_name]
             if verbose:
                 print(f"[Research] Training model experiment: {m_name} ({spec.description})", flush=True)
-            sc, extra_meta = train_model_experiment(ctx, spec, cached_scores=model_scores, verbose=verbose)
+            sc, extra_meta = train_model_experiment(
+                ctx,
+                spec,
+                cached_scores=model_scores,
+                submodel_cache=submodel_cache,
+                verbose=verbose,
+            )
             model_scores[m_name] = sc
             ev = evaluate_score_strategy(ctx, sc, name=m_name)
             ev["summary"]["elapsed_sec"] = extra_meta.get("elapsed_sec")
@@ -1610,6 +1988,7 @@ def run_strategy_research(
     )
 
     ablation_rows: list[dict[str, Any]] = []
+    candidate_summary: dict[str, Any] | None = None
     if suite in ("ablations", "full"):
         if ablation_names:
             unknown_a = [a for a in ablation_names if a not in ABLATION_EXPERIMENT_MAP]
@@ -1623,27 +2002,49 @@ def run_strategy_research(
 
         base_key = "baseline_prod_85f" if "baseline_prod_85f" in model_scores else next(iter(model_scores))
         base_sc = model_scores[base_key]
+        ablation_evals: dict[str, dict[str, Any]] = {}
         for a_name in selected_abls:
             a_spec = ABLATION_EXPERIMENT_MAP[a_name]
             ev = evaluate_score_strategy(ctx, base_sc, name=a_name, ablation=a_spec)
+            ablation_evals[a_name] = ev
             ablation_rows.append(ev["summary"])
 
-        # Also evaluate top-ranked model combined with 2d confirmation + 3d gradual re-entry
-        if model_comp_rows:
+        # Combine best model with best non-stress ablation + 20 bps slippage stress test
+        non_stress_abls = [
+            a_name for a_name in selected_abls if not ABLATION_EXPERIMENT_MAP[a_name].is_stress_test
+        ]
+        if model_comp_rows and non_stress_abls:
             best_m = str(model_comp_rows[0]["variant"])
-            if best_m != base_key and best_m in model_scores and "confirm_2d_plus_gradual_3d" in ABLATION_EXPERIMENT_MAP:
-                combo_spec = ABLATION_EXPERIMENT_MAP["confirm_2d_plus_gradual_3d"]
-                ev_combo = evaluate_score_strategy(
-                    ctx,
-                    model_scores[best_m],
-                    name=f"{best_m}__confirm2d_gradual3d",
-                    ablation=combo_spec,
-                )
-                ablation_rows.append(ev_combo["summary"])
+            best_a = max(
+                non_stress_abls,
+                key=lambda k: float(ablation_evals[k]["summary"]["oos_sharpe"])
+                if ablation_evals[k]["summary"].get("oos_sharpe") is not None
+                else -1e9,
+            )
+            best_a_spec = ABLATION_EXPERIMENT_MAP[best_a]
+            combo_name = f"{best_m}__{best_a}"
+            ev_combo = evaluate_score_strategy(ctx, model_scores[best_m], name=combo_name, ablation=best_a_spec)
+            stress_spec = AblationExperimentSpec(
+                **{
+                    **asdict(best_a_spec),
+                    "name": f"{combo_name}__slip20bps",
+                    "slippage_bps": 20.0,
+                    "is_stress_test": True,
+                }
+            )
+            ev_stress = evaluate_score_strategy(
+                ctx, model_scores[best_m], name=stress_spec.name, ablation=stress_spec
+            )
+            candidate_summary = {
+                "best_model": best_m,
+                "best_ablation": best_a,
+                "rows": [ev_combo["summary"], ev_stress["summary"]],
+                "yearly_returns": ev_combo["yearly_returns"],
+                "quarterly_ic": ev_combo["quarterly_ic"],
+            }
 
     elapsed_total = round(time.time() - t_start, 1)
 
-    # Strip non-JSON DataFrames from report bundle while exporting clean CSVs separately
     reg_json = {k: v for k, v in regime_audit.items() if k not in ("spells_df", "reentry_df")}
     feat_json = {k: v for k, v in feature_audit.items() if k != "feature_df"} if feature_audit else None
 
@@ -1669,9 +2070,9 @@ def run_strategy_research(
         "model_comparison": model_comp_rows,
         "baseline_detail": baseline_detail,
         "ablation_comparison": ablation_rows,
+        "candidate_summary": candidate_summary,
     }
 
-    # Export structured CSVs, full JSON, and compact AI handoff Markdown
     ctx.regime_df.tail(120).to_csv(out_dir / "recent_120d_regime_audit.csv", index=False)
     if not regime_audit["reentry_df"].empty:
         regime_audit["reentry_df"].to_csv(out_dir / "etf_to_equity_reentry_events.csv", index=False)
