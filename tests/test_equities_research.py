@@ -127,8 +127,9 @@ class TestStrategyResearchComponents(unittest.TestCase):
         self.assertGreater(corr_last, 0.85)
 
     def test_registries_and_cli_parsing(self) -> None:
-        self.assertEqual(len(DEFAULT_MODEL_EXPERIMENTS), 3)
-        self.assertGreaterEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 8)
+        self.assertEqual(len(DEFAULT_MODEL_EXPERIMENTS), 1)
+        self.assertEqual(DEFAULT_MODEL_EXPERIMENTS[0].name, "stronger_regularization")
+        self.assertEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 4)
         self.assertTrue(all(spec.n_seeds_override == 2 for spec in DEFAULT_MODEL_EXPERIMENTS))
         self.assertIn("baseline_prod_85f", MODEL_EXPERIMENT_MAP)
         self.assertIn("stronger_regularization", MODEL_EXPERIMENT_MAP)
@@ -136,6 +137,7 @@ class TestStrategyResearchComponents(unittest.TestCase):
         self.assertIn("four_model_tree_plus_ridge", MODEL_EXPERIMENT_MAP)
         self.assertIn("prod_binary_switch", ABLATION_EXPERIMENT_MAP)
         self.assertIn("strict_exit_top20_hold10d__energy_wk1", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("strict_exit_top20_hold10d__energy_wk1__slip20bps", ABLATION_EXPERIMENT_MAP)
         self.assertIn("confirm_2d_plus_gradual_3d", ABLATION_EXPERIMENT_MAP)
 
         args = research_cli.parse_args(
@@ -340,43 +342,39 @@ class TestStrategyResearchComponents(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
+            # Test default Kaggle Run-All path (focused_signoff=True, trains only stronger_regularization)
             report = run_strategy_research(
                 cfg,
                 suite="full",
-                model_names=[
-                    "baseline_prod_85f",
-                    "stronger_regularization",
-                ],
-                ablation_names=[
-                    "prod_binary_switch",
-                    "strict_exit_top20_hold10d__energy_wk2_p0",
-                    "strict_exit_top20_hold10d__energy_wk1",
-                    "strict_exit_top20_hold10d__core_wk1",
-                    "strict_exit_top20_hold10d__bond_gold",
-                ],
                 output_dir=out_dir,
                 verbose=False,
             )
-            # 2 finalist models + 1 old_live_baseline_ref row
-            self.assertEqual(len(report["model_comparison"]), 3)
-            self.assertEqual(len(report["ablation_comparison"]), 5)
-            self.assertEqual(len(report["shield_audit"]), 6)
-            self.assertIsNotNone(report["candidate_summary"])
-            # 2 finalist models x (8bps + 20bps) = 4 scorecard rows
-            self.assertEqual(len(report["candidate_summary"]["rows"]), 4)
+            self.assertTrue(report["meta"]["focused_signoff"])
+            self.assertEqual(len(report["model_comparison"]), 1)
+            self.assertEqual(len(report["ablation_comparison"]), 4)
+            # 4 variants + 1 equity_only reference row
+            self.assertEqual(len(report["ablation_yearly_table"]), 5)
+            self.assertIsNotNone(report["equity_leg_summary"])
+            self.assertIsNone(report["feature_audit"])
             self.assertTrue((out_dir / "ai_handoff_report.md").exists())
             self.assertTrue((out_dir / "ai_handoff_report.json").exists())
-            self.assertTrue((out_dir / "shield_comparison.csv").exists())
+            self.assertTrue((out_dir / "ablation_yearly_returns.csv").exists())
             parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(parsed["meta"]["suite"], "full")
-            # Confirm n_seeds_override=2 was honored even when cfg.n_seeds=1
-            fin_rows = [r for r in parsed["model_comparison"] if r["variant"] == "baseline_prod_85f"]
-            self.assertEqual(fin_rows[0]["n_seeds"], 2)
+            self.assertEqual(parsed["meta"]["primary_model"], "stronger_regularization")
+            self.assertEqual(parsed["meta"]["primary_model_n_seeds"], 2)
+            # Verify exact IS columns are present
+            first_row = parsed["ablation_comparison"][0]
+            self.assertIn("is_cagr_pct", first_row)
+            self.assertIn("is_sharpe", first_row)
+            self.assertIn("is_mdd_pct", first_row)
             md_txt = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
             self.assertIn("[AI_HANDOFF_BEGIN]", md_txt)
-            self.assertIn("Standalone Macro ETF Shield Comparison", md_txt)
-            self.assertIn("strict_exit_top20_hold10d__energy_wk1", md_txt)
-            self.assertIn("Final Go-Live Championship Scorecard", md_txt)
+            self.assertIn("Full-Period, In-Sample (IS), Blind OOS", md_txt)
+            self.assertIn("Calendar-Year Returns Comparison", md_txt)
+            self.assertIn("strict_exit_top20_hold10d__energy_wk1__slip20bps", md_txt)
+            self.assertIn("__equity_only", md_txt)
+            # Confirm redundant already-printed sections are omitted in focused sign-off mode
+            self.assertNotIn("Standalone Macro ETF Shield Comparison", md_txt)
 
     def test_refit_boundaries_zero_tail_slice_parity_drift(self) -> None:
         dates = pd.date_range("2018-01-02", periods=1100, freq="B", tz="UTC")
