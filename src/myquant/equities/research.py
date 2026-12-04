@@ -1,0 +1,1697 @@
+"""Modular strategy research, anomaly diagnostics, and model optimization engine.
+
+Designed to run strictly read-only against the shared A-share research archive
+(locally or on Kaggle via a thin, unchanging notebook wrapper) and emit compact,
+high-signal Markdown + JSON handoff reports with zero plotting dependencies.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import gc
+import json
+from pathlib import Path
+import time
+from typing import Any, Literal
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
+from myquant.core.engine import SimConfig, simulate_exposures
+from myquant.core.panel import MarketPanel
+from myquant.core.utils import ensure_utc
+from myquant.equities.config import (
+    DEFAULT_EQUITY_DATA_DIR,
+    DEFAULT_EQUITY_OUTPUT_DIR,
+    DEFAULT_MACRO_ETF_DIR,
+    FeatureSet,
+    SmallCapMLConfig,
+)
+from myquant.equities.features import (
+    PackedFeatureMatrix,
+    build_packed_smallcap_features,
+    fast_cs_rank,
+    fast_rowwise_corr,
+    rolling_mean,
+    safe_row_mean,
+)
+from myquant.equities.macro_shield import (
+    MACRO_SHIELD_POOLS,
+    build_bear_regime_mask,
+    build_macro_etf_shield_weights,
+    build_macro_shield,
+    compute_liquidity_regime_signals,
+    load_macro_etf_panel,
+    overlay_idle_cash_with_etf,
+)
+from myquant.equities.models import (
+    _compute_refit_boundaries,
+    build_beta_ind_residual_target,
+    build_industry_residual_target,
+    build_open_to_open_target,
+    combine_asymmetric_classifier_horizons,
+    combine_gbdt_horizons,
+    gather_causal_training_samples,
+    probit_rank_score,
+    run_walkforward_asym_binary_gbdt,
+    run_walkforward_gbdt,
+    train_smallcap_ml_ensemble,
+)
+from myquant.equities.strategy import (
+    _summarize_model_ics,
+    apply_regime_state_machine,
+    build_buffered_topk_weights,
+    cache_to_market_panel,
+    compute_perf_summary,
+    compute_yearly_returns,
+    count_weekly_orders,
+)
+from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
+
+ResearchSuite = Literal["diagnostics", "models", "ablations", "full"]
+ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge"]
+
+RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
+    {
+        "dates_ns",
+        "symbols",
+        "sw_l1",
+        "board",
+        "days_since_ipo",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "returns",
+        "volatility",
+        "traded",
+        "eligible",
+        "turnover_rate",
+        "outstanding_share",
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "margin_balance",
+        "margin_buy",
+        "bench_000852_SH",
+        "bench_932000_CSI",
+        "is_st",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ModelExperimentSpec:
+    """Declarative specification for a walk-forward model experiment."""
+
+    name: str
+    description: str
+    kind: ModelKind = "three_tree"
+    feature_set: FeatureSet = "extended"
+    refit_months: int = 2
+    train_window: int = 480
+    half_life: float = 240.0
+    model_weights: tuple[float, float, float] = (0.35, 0.35, 0.30)
+    lgbm_params: dict[str, Any] = field(default_factory=dict)
+    et_params: dict[str, Any] = field(default_factory=dict)
+    cls_params: dict[str, Any] = field(default_factory=dict)
+    ridge_alpha: float = 5000.0
+    ridge_weight: float = 0.15
+
+
+@dataclass(frozen=True)
+class AblationExperimentSpec:
+    """Declarative specification for a regime-switch or execution ablation."""
+
+    name: str
+    description: str
+    top_k: int | None = None
+    sell_buffer_k: int | None = None
+    min_hold_days: int | None = None
+    max_ind_weight: float | None = None
+    score_smooth_days: int | None = None
+    slippage_bps: float | None = None
+    use_fast_exit: bool = True
+    fast_exit_confirm_days: int = 1
+    reentry_ramp_days: int = 1
+
+
+DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
+    ModelExperimentSpec(
+        name="baseline_prod_85f",
+        description="Production 85-feature 3-tree Probit ensemble (480d window, 2m refit).",
+        kind="three_tree",
+        feature_set="extended",
+    ),
+    ModelExperimentSpec(
+        name="core_64f_ensemble",
+        description="Core 64-feature 3-tree ensemble to test whether 21 extended features add OOS alpha.",
+        kind="three_tree",
+        feature_set="core",
+    ),
+    ModelExperimentSpec(
+        name="longer_window_720d",
+        description="Longer 720d training window with slower 360d exponential decay.",
+        kind="three_tree",
+        feature_set="extended",
+        train_window=720,
+        half_life=360.0,
+    ),
+    ModelExperimentSpec(
+        name="stronger_regularization",
+        description="Shallower trees with stronger L2 regularization and larger leaf support.",
+        kind="three_tree",
+        feature_set="extended",
+        lgbm_params={
+            "max_depth": 3,
+            "num_leaves": 8,
+            "min_data_in_leaf": 300,
+            "lambda_l2": 250.0,
+            "n_rounds": 90,
+        },
+        et_params={
+            "max_depth": 3,
+            "num_leaves": 10,
+            "min_data_in_leaf": 350,
+            "lambda_l2": 300.0,
+            "n_rounds": 110,
+        },
+    ),
+    ModelExperimentSpec(
+        name="monthly_refit_1m",
+        description="Monthly model refit (refit_months=1) vs production bi-monthly refit.",
+        kind="three_tree",
+        feature_set="extended",
+        refit_months=1,
+    ),
+    ModelExperimentSpec(
+        name="ridge_linear_only",
+        description="Pure NumPy weighted walk-forward Ridge regression on 85 features.",
+        kind="ridge",
+        feature_set="extended",
+        ridge_alpha=5000.0,
+    ),
+    ModelExperimentSpec(
+        name="four_model_tree_plus_ridge",
+        description="Heterogeneous 4-model Probit blend: 85% production 3-tree + 15% Ridge linear.",
+        kind="hybrid_tree_ridge",
+        feature_set="extended",
+        ridge_alpha=5000.0,
+        ridge_weight=0.15,
+    ),
+)
+
+DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
+    AblationExperimentSpec(
+        name="prod_binary_switch",
+        description="Production baseline: binary 0/100 switch, 1-day fast-exit, 8 bps slippage.",
+    ),
+    AblationExperimentSpec(
+        name="fast_exit_confirm_2d",
+        description="Require 2 consecutive days of margin fast-exit signal before overriding bear shield.",
+        fast_exit_confirm_days=2,
+    ),
+    AblationExperimentSpec(
+        name="no_fast_exit",
+        description="Disable margin bear_fast_exit override (rely strictly on bear state machine).",
+        use_fast_exit=False,
+    ),
+    AblationExperimentSpec(
+        name="gradual_reentry_3d",
+        description="Ramp equity exposure 33% -> 67% -> 100% over 3 days on re-entry; keep defense instant.",
+        reentry_ramp_days=3,
+    ),
+    AblationExperimentSpec(
+        name="confirm_2d_plus_gradual_3d",
+        description="Combine 2-day fast-exit confirmation with 3-day gradual equity re-entry.",
+        fast_exit_confirm_days=2,
+        reentry_ramp_days=3,
+    ),
+    AblationExperimentSpec(
+        name="diversified_top20_hold10d",
+        description="More diversified, lower-turnover leg: top_k=20, sell_buffer_k=120, min_hold_days=10.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+    ),
+    AblationExperimentSpec(
+        name="stress_slippage_20bps",
+        description="Execution cost stress test with 20 bps one-way equity slippage.",
+        slippage_bps=20.0,
+    ),
+)
+
+MODEL_EXPERIMENT_MAP: dict[str, ModelExperimentSpec] = {spec.name: spec for spec in DEFAULT_MODEL_EXPERIMENTS}
+ABLATION_EXPERIMENT_MAP: dict[str, AblationExperimentSpec] = {spec.name: spec for spec in DEFAULT_ABLATION_EXPERIMENTS}
+
+
+def confirm_consecutive_true(mask: np.ndarray, days: int = 2) -> np.ndarray:
+    """Return True only when `mask` has remained True for at least `days` consecutive steps."""
+    m = np.asarray(mask, dtype=bool)
+    if days <= 1 or m.size == 0:
+        return m.copy()
+    out = np.zeros_like(m, dtype=bool)
+    streak = 0
+    for t in range(len(m)):
+        streak = (streak + 1) if m[t] else 0
+        out[t] = streak >= days
+    return out
+
+
+def apply_gradual_reentry_scale(raw_scale: np.ndarray, ramp_days: int = 3) -> np.ndarray:
+    """Ramp equity exposure upward over `ramp_days` while keeping downward defense instantaneous."""
+    arr = np.asarray(raw_scale, dtype=np.float64)
+    if ramp_days <= 1 or arr.size == 0:
+        return arr.copy()
+    out = np.zeros_like(arr, dtype=np.float64)
+    step = 1.0 / float(ramp_days)
+    cur = 0.0
+    for t in range(len(arr)):
+        tgt = float(arr[t])
+        if tgt <= cur + 1e-12:
+            cur = tgt
+        else:
+            cur = min(tgt, cur + step)
+        out[t] = cur
+    return out
+
+
+def fit_weighted_ridge(
+    X: np.ndarray,
+    y: np.ndarray,
+    sample_weight: np.ndarray,
+    *,
+    alpha: float = 5000.0,
+    fill_value: float = 0.5,
+) -> tuple[np.ndarray, float]:
+    """Closed-form weighted Ridge regression in pure NumPy (zero sklearn dependency)."""
+    X_clean = np.nan_to_num(np.asarray(X, dtype=np.float64), nan=fill_value, posinf=1.0, neginf=0.0)
+    y_clean = np.asarray(y, dtype=np.float64)
+    w = np.maximum(np.asarray(sample_weight, dtype=np.float64), 0.0)
+    w_sum = float(np.sum(w))
+    if w_sum <= 1e-12 or X_clean.shape[0] == 0:
+        return np.zeros(X_clean.shape[1], dtype=np.float64), 0.0
+
+    w_norm = w / w_sum
+    x_mean = w_norm @ X_clean
+    y_mean = float(w_norm @ y_clean)
+    Xc = X_clean - x_mean[None, :]
+    yc = y_clean - y_mean
+
+    # Scale regularization relative to effective sample weights (matches sklearn sample_weight convention)
+    Xw = Xc * w[:, None]
+    gram = Xc.T @ Xw
+    n_f = gram.shape[0]
+    gram[np.diag_indices(n_f)] += float(alpha)
+    rhs = Xw.T @ yc
+    try:
+        coef = np.linalg.solve(gram, rhs)
+    except np.linalg.LinAlgError:
+        coef = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+    intercept = float(y_mean - x_mean @ coef)
+    return coef.astype(np.float64), intercept
+
+
+def run_walkforward_ridge(
+    X_stack: PackedFeatureMatrix,
+    train_mask: np.ndarray,
+    pred_mask: np.ndarray,
+    targets: dict[int, np.ndarray],
+    vol20: np.ndarray,
+    dates: pd.DatetimeIndex,
+    *,
+    horizons: tuple[int, ...] = (5, 10, 20),
+    horizon_weights: tuple[float, ...] = (0.30, 0.45, 0.25),
+    refit_months: int = 2,
+    train_window: int = 480,
+    half_life: float = 240.0,
+    alpha: float = 5000.0,
+    predict_start_idx: int = 0,
+    min_train_end: int = 160,
+    min_daily_obs: int = 60,
+    min_groups: int = 12,
+) -> np.ndarray:
+    """Strictly causal walk-forward weighted Ridge regression aligned with tree embargo boundaries."""
+    n_t, n_s, _ = X_stack.shape
+    preds = {h: np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons}
+    refit_starts = _compute_refit_boundaries(dates, refit_months)
+
+    for k in range(len(refit_starts) - 1):
+        t0, t1 = refit_starts[k], refit_starts[k + 1]
+        if t1 <= predict_start_idx:
+            continue
+        p_lo = max(t0, predict_start_idx)
+        a0, a1 = int(X_stack.offsets[p_lo]), int(X_stack.offsets[t1])
+        if a1 <= a0:
+            continue
+        Xt_blk = np.nan_to_num(X_stack.values[a0:a1].astype(np.float64), nan=0.5, posinf=1.0, neginf=0.0)
+
+        for h in horizons:
+            tgt = targets[h]
+            st_stride = 5 if h <= 5 else (10 if h <= 20 else 15)
+            packed = gather_causal_training_samples(
+                X_stack,
+                train_mask,
+                tgt,
+                vol20,
+                t0,
+                embargo=h + 2,
+                train_window=train_window,
+                stride=st_stride,
+                half_life=half_life,
+                min_train_end=min_train_end,
+                min_daily_obs=min_daily_obs,
+                min_groups=min_groups,
+            )
+            if packed is None:
+                continue
+            X_tr, _y_raw, y_shp, w_row, _ = packed
+            coef, intercept = fit_weighted_ridge(X_tr, y_shp, w_row, alpha=alpha)
+            p_blk = (Xt_blk @ coef + intercept).astype(np.float32)
+            for t in range(p_lo, t1):
+                ta, tb = int(X_stack.offsets[t]), int(X_stack.offsets[t + 1])
+                if tb <= ta:
+                    continue
+                cols = X_stack.col_s[ta:tb]
+                ok = pred_mask[t, cols]
+                if np.any(ok):
+                    preds[h][t, cols[ok]] = p_blk[ta - a0 : tb - a0][ok]
+
+    total: np.ndarray | None = None
+    for h, hw in zip(horizons, horizon_weights):
+        rk = fast_cs_rank(preds[h].astype(np.float64), mask=pred_mask, pct=True)
+        total = hw * rk if total is None else (total + hw * rk)
+    assert total is not None
+    return total
+
+
+@dataclass
+class ResearchContext:
+    """Shared read-only data bundle constructed once and reused across diagnostics and experiments."""
+
+    cfg: SmallCapMLConfig
+    all_dates: pd.DatetimeIndex
+    eval_dates: pd.DatetimeIndex
+    eval_mask: np.ndarray
+    is_slice: np.ndarray
+    oos_slice: np.ndarray
+    recent_1y_slice: np.ndarray
+    recent_2y_slice: np.ndarray
+    symbols: list[str]
+    sw_l1: np.ndarray
+    ind_codes: np.ndarray
+    n_ind: int
+    univ: CausalUniverseMasks
+    panel_eval: MarketPanel
+    sh_ret_eval: np.ndarray
+    in_bear: np.ndarray
+    bear_fast_exit: np.ndarray
+    frozen_liq: np.ndarray
+    is_april: np.ndarray
+    regime_df: pd.DataFrame
+    sc_ew_nav: np.ndarray
+    X_ext: PackedFeatureMatrix | None = None
+    X_core: PackedFeatureMatrix | None = None
+    bind_tgts: dict[int, np.ndarray] = field(default_factory=dict)
+    tgt_o10: np.ndarray | None = None
+    ind_o10: np.ndarray | None = None
+
+
+def build_research_context(
+    cfg: SmallCapMLConfig,
+    *,
+    build_features: bool = True,
+    verbose: bool = True,
+) -> ResearchContext:
+    """Load read-only archives, compute regime internals, and optionally build packed features."""
+    t0 = time.time()
+    for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required equity research file not found: {p}")
+
+    with np.load(cfg.panel_path, allow_pickle=False) as zp:
+        panel_data = {k: zp[k] for k in zp.files if k in RESEARCH_PANEL_KEYS}
+
+    all_dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
+    symbols = [str(s) for s in panel_data["symbols"]]
+    sw_l1 = panel_data["sw_l1"]
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
+
+    start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+    eval_mask = np.asarray(all_dates >= start_ts, dtype=bool)
+    if cfg.eval_end is not None:
+        eval_mask = eval_mask & np.asarray(all_dates <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool)
+    if not np.any(eval_mask):
+        raise ValueError(f"No trading dates match eval window [{cfg.eval_start}, {cfg.eval_end}]")
+
+    eval_dates = all_dates[eval_mask]
+    is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))
+    is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
+    oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
+    recent_1y_slice = np.zeros(len(eval_dates), dtype=bool)
+    recent_1y_slice[-min(242, len(eval_dates)) :] = True
+    recent_2y_slice = np.zeros(len(eval_dates), dtype=bool)
+    recent_2y_slice[-min(484, len(eval_dates)) :] = True
+
+    with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(
+        cfg.hetero_extra_path, allow_pickle=True
+    ) as zh2:
+        univ = build_causal_liquid_universe(panel_data, zh1, zh2, all_dates, cfg)
+        X_ext: PackedFeatureMatrix | None = None
+        X_core: PackedFeatureMatrix | None = None
+        if build_features:
+            if verbose:
+                print(f"[Research] Building 85-feature packed matrix ({len(all_dates)} x {len(symbols)})...", flush=True)
+            X_ext = build_packed_smallcap_features(
+                panel_data,
+                zh1,
+                zh2,
+                univ.base_liquid,
+                univ.smallcap_pool,
+                univ.pv_mv,
+                feature_set="extended",
+            )
+            X_core = PackedFeatureMatrix(
+                values=X_ext.values[:, :64],
+                offsets=X_ext.offsets,
+                row_t=X_ext.row_t,
+                col_s=X_ext.col_s,
+                shape_ts=X_ext.shape_ts,
+                feature_names=X_ext.feature_names[:64],
+            )
+            if verbose:
+                print(
+                    f"[Research] Feature matrix ready: shape={X_ext.shape}, "
+                    f"RAM={X_ext.nbytes / 1e9:.2f} GB ({time.time() - t0:.1f}s)",
+                    flush=True,
+                )
+
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    ret = panel_data["returns"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+    amount_p = panel_data["amount"].astype(np.float64)
+    margin_bal = panel_data.get("margin_balance")
+    margin_buy = panel_data.get("margin_buy")
+
+    # Compute transparent regime internals matching production bear & liquidity state machines
+    ret_a = np.where(traded, ret, np.nan)
+    ma20 = rolling_mean(close_p, 20, min_p=15)
+    mkt_ew_ret = safe_row_mean(ret_a, univ.base_liquid)
+    mkt_ew_nav = np.cumprod(1.0 + mkt_ew_ret)
+    mkt_ew_ma60 = pd.Series(mkt_ew_nav).rolling(60, min_periods=40).mean().to_numpy()
+
+    sc_ew_ret = safe_row_mean(ret_a, univ.base_liquid & (univ.mv_rank <= 0.30))
+    sc_ew_nav = np.cumprod(1.0 + sc_ew_ret)
+    sc_ew_ma20 = pd.Series(sc_ew_nav).rolling(20, min_periods=15).mean().to_numpy()
+    sc_ew_ma60 = pd.Series(sc_ew_nav).rolling(60, min_periods=40).mean().to_numpy()
+    prev_sc5 = pd.Series(sc_ew_nav).shift(5).to_numpy()
+    sc_ew_ret5 = sc_ew_nav / np.where(prev_sc5 > 0.0, prev_sc5, np.nan) - 1.0
+
+    tot_b = np.maximum(np.sum(univ.base_liquid, axis=1), 1)
+    breadth = np.sum(univ.base_liquid & np.isfinite(ma20) & (close_p > ma20), axis=1) / tot_b
+    ld_rat = np.sum(univ.base_liquid & univ.limit_down, axis=1).astype(np.float64) / tot_b
+
+    in_bear = build_bear_regime_mask(
+        sc_ew_nav,
+        sc_ew_ma20,
+        sc_ew_ma60,
+        mkt_ew_nav,
+        mkt_ew_ma60,
+        breadth,
+        sc_ew_ret5,
+        ld_rat,
+        min_dwell=cfg.bear_min_dwell,
+    )
+    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+        len(all_dates),
+        mode=cfg.liquidity_regime_mode,
+        margin_balance=margin_bal,
+        margin_buy=margin_buy,
+        amount=amount_p,
+        traded=traded,
+        z_window=cfg.liquidity_z_window,
+        ignite_z=cfg.liquidity_ignite_z,
+        market_amount_ignite_z=cfg.market_amount_ignite_z,
+        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
+        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
+        frozen_z=cfg.liquidity_frozen_z,
+    )
+    is_april = np.asarray(all_dates.month == 4, dtype=bool)
+
+    if margin_bal is not None and margin_buy is not None:
+        m_bal_s = pd.Series(np.asarray(margin_bal, dtype=np.float64)).replace(0.0, np.nan)
+        m_buy_s = pd.Series(np.asarray(margin_buy, dtype=np.float64))
+        m_ratio = m_buy_s / m_bal_s
+        mu_r = m_ratio.rolling(cfg.liquidity_z_window, min_periods=40).mean()
+        sd_r = m_ratio.rolling(cfg.liquidity_z_window, min_periods=40).std().replace(0.0, np.nan)
+        mbuy_z = ((m_ratio - mu_r) / sd_r).to_numpy(dtype=np.float64)
+        margin_chg20 = (m_bal_s / m_bal_s.shift(20) - 1.0).to_numpy(dtype=np.float64)
+    else:
+        mbuy_z = np.full(len(all_dates), np.nan, dtype=np.float64)
+        margin_chg20 = np.full(len(all_dates), np.nan, dtype=np.float64)
+
+    regime_labels: list[str] = []
+    eq_scale = np.ones(len(all_dates), dtype=np.float64)
+    for t in range(len(all_dates)):
+        if is_april[t] and cfg.april_scale <= 0.0:
+            regime_labels.append("APRIL_SHIELD")
+            eq_scale[t] = 0.0
+        elif in_bear[t] and not bear_fast_exit[t]:
+            regime_labels.append("BEAR_SHIELD")
+            eq_scale[t] = 0.0
+        elif in_bear[t] and bear_fast_exit[t]:
+            regime_labels.append("BEAR_LIQ_FAST_EXIT")
+            eq_scale[t] = cfg.liquidity_frozen_scale if frozen_liq[t] else 1.0
+        elif frozen_liq[t]:
+            regime_labels.append("FROZEN_LIQ_HALF")
+            eq_scale[t] = cfg.liquidity_frozen_scale
+        else:
+            regime_labels.append("NORMAL_EQUITY")
+            eq_scale[t] = 1.0
+
+    regime_df = pd.DataFrame(
+        {
+            "date": all_dates.strftime("%Y-%m-%d"),
+            "regime": regime_labels,
+            "eq_scale": eq_scale,
+            "in_bear": in_bear,
+            "fast_exit": bear_fast_exit,
+            "frozen_liq": frozen_liq,
+            "is_april": is_april,
+            "sc_vs_ma20_pct": np.round((sc_ew_nav / sc_ew_ma20 - 1.0) * 100.0, 2),
+            "sc_vs_ma60_pct": np.round((sc_ew_nav / sc_ew_ma60 - 1.0) * 100.0, 2),
+            "mkt_vs_ma60_pct": np.round((mkt_ew_nav / mkt_ew_ma60 - 1.0) * 100.0, 2),
+            "breadth_pct": np.round(breadth * 100.0, 1),
+            "ld_ratio_pct": np.round(ld_rat * 100.0, 2),
+            "mbuy_z": np.round(mbuy_z, 2),
+            "margin_chg20_pct": np.round(margin_chg20 * 100.0, 2),
+            "sc_ret1d_pct": np.round(sc_ew_ret * 100.0, 2),
+            "sc_ret5d_pct": np.round(sc_ew_ret5 * 100.0, 2),
+        },
+        index=all_dates,
+    )
+
+    bind_tgts: dict[int, np.ndarray] = {}
+    tgt_o10: np.ndarray | None = None
+    ind_o10: np.ndarray | None = None
+    if build_features:
+        raw_tgts = {h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in cfg.horizons}
+        bind_tgts = {
+            h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, univ.smallcap_pool, ind_codes, n_ind)
+            for h in cfg.horizons
+        }
+        tgt_o10 = raw_tgts[10] if 10 in raw_tgts else build_open_to_open_target(open_p, traded, univ.limit_up_open, 10)
+        ind_o10 = build_industry_residual_target(tgt_o10, univ.smallcap_pool, ind_codes, n_ind)
+        del raw_tgts
+
+    panel_eval = cache_to_market_panel(
+        panel_data,
+        idx_slice=eval_mask,
+        causal_limits=(univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open),
+    )
+    sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
+    sh_ret_eval = sh_ret_all[eval_mask]
+
+    del panel_data
+    gc.collect()
+
+    return ResearchContext(
+        cfg=cfg,
+        all_dates=all_dates,
+        eval_dates=eval_dates,
+        eval_mask=eval_mask,
+        is_slice=is_slice,
+        oos_slice=oos_slice,
+        recent_1y_slice=recent_1y_slice,
+        recent_2y_slice=recent_2y_slice,
+        symbols=symbols,
+        sw_l1=sw_l1,
+        ind_codes=ind_codes,
+        n_ind=n_ind,
+        univ=univ,
+        panel_eval=panel_eval,
+        sh_ret_eval=sh_ret_eval,
+        in_bear=in_bear,
+        bear_fast_exit=bear_fast_exit,
+        frozen_liq=frozen_liq,
+        is_april=is_april,
+        regime_df=regime_df,
+        sc_ew_nav=sc_ew_nav,
+        X_ext=X_ext,
+        X_core=X_core,
+        bind_tgts=bind_tgts,
+        tgt_o10=tgt_o10,
+        ind_o10=ind_o10,
+    )
+
+
+def audit_regime_and_switches(
+    ctx: ResearchContext,
+    *,
+    recent_days: int = 30,
+) -> dict[str, Any]:
+    """Audit recent regime triggers, full-history ETF<->Equity switches, whipsaws, and live drift."""
+    reg_eval = ctx.regime_df.loc[ctx.eval_mask].copy().reset_index(drop=True)
+    nav_eval = ctx.sc_ew_nav[ctx.eval_mask]
+
+    is_eq_active = reg_eval["eq_scale"].to_numpy() > 0.0
+    prev_active = np.concatenate([[is_eq_active[0]], is_eq_active[:-1]])
+    switch_idx = np.flatnonzero(is_eq_active != prev_active)
+
+    spells: list[dict[str, Any]] = []
+    starts = np.concatenate([[0], switch_idx])
+    ends = np.concatenate([switch_idx, [len(reg_eval)]])
+    for s_i, e_i in zip(starts, ends):
+        spells.append(
+            {
+                "start_date": str(reg_eval.loc[s_i, "date"]),
+                "end_date": str(reg_eval.loc[e_i - 1, "date"]),
+                "state": "EQUITY" if bool(is_eq_active[s_i]) else "FULL_ETF",
+                "entry_regime": str(reg_eval.loc[s_i, "regime"]),
+                "duration_days": int(e_i - s_i),
+            }
+        )
+    spells_df = pd.DataFrame(spells)
+    whipsaws_df = spells_df[spells_df["duration_days"] <= 3].copy() if not spells_df.empty else pd.DataFrame()
+
+    # Forward small-cap equal-weight performance after ETF -> Equity re-entry
+    reentry_rows: list[dict[str, Any]] = []
+    for idx in switch_idx:
+        if not is_eq_active[idx]:
+            continue
+        prev_reg = str(reg_eval.loc[idx - 1, "regime"]) if idx > 0 else "START"
+        cur_reg = str(reg_eval.loc[idx, "regime"])
+        row: dict[str, Any] = {
+            "signal_date": str(reg_eval.loc[idx, "date"]),
+            "trigger_type": f"{prev_reg} -> {cur_reg}",
+            "mbuy_z": float(reg_eval.loc[idx, "mbuy_z"]) if pd.notna(reg_eval.loc[idx, "mbuy_z"]) else None,
+        }
+        for h in (1, 3, 5, 10, 20):
+            if idx + 1 + h < len(nav_eval) and nav_eval[idx + 1] > 0.0:
+                row[f"fwd_{h}d_pct"] = round(float((nav_eval[idx + 1 + h] / nav_eval[idx + 1] - 1.0) * 100.0), 2)
+            else:
+                row[f"fwd_{h}d_pct"] = None
+        reentry_rows.append(row)
+    reentry_df = pd.DataFrame(reentry_rows)
+
+    reentry_by_trigger: list[dict[str, Any]] = []
+    if not reentry_df.empty:
+        for trig, grp in reentry_df.groupby("trigger_type"):
+            def _mean(col: str) -> float | None:
+                s = pd.to_numeric(grp[col], errors="coerce").dropna()
+                return round(float(s.mean()), 2) if not s.empty else None
+
+            def _win(col: str) -> float | None:
+                s = pd.to_numeric(grp[col], errors="coerce").dropna()
+                return round(float((s > 0.0).mean() * 100.0), 1) if not s.empty else None
+
+            s5 = pd.to_numeric(grp["fwd_5d_pct"], errors="coerce").dropna()
+            reentry_by_trigger.append(
+                {
+                    "trigger_type": str(trig),
+                    "count": int(len(grp)),
+                    "avg_1d_pct": _mean("fwd_1d_pct"),
+                    "win_1d_pct": _win("fwd_1d_pct"),
+                    "avg_5d_pct": _mean("fwd_5d_pct"),
+                    "win_5d_pct": _win("fwd_5d_pct"),
+                    "worst_5d_pct": round(float(s5.min()), 2) if not s5.empty else None,
+                    "avg_10d_pct": _mean("fwd_10d_pct"),
+                    "avg_20d_pct": _mean("fwd_20d_pct"),
+                }
+            )
+
+    # Check A: tail_days=760 refit boundary parity drift over recent 60 sessions
+    tail_refit_mismatch = 0
+    tail_refit_checked = min(60, max(0, len(ctx.all_dates) - 760))
+    for offset in range(tail_refit_checked):
+        end_i = len(ctx.all_dates) - tail_refit_checked + offset + 1
+        d_full = ctx.all_dates[:end_i]
+        d_tail = ctx.all_dates[max(0, end_i - 760) : end_i]
+        rf_full = _compute_refit_boundaries(d_full, ctx.cfg.refit_months)
+        rf_tail = _compute_refit_boundaries(d_tail, ctx.cfg.refit_months)
+        if str(d_full[rf_full[-2]].date()) != str(d_tail[rf_tail[-2]].date()):
+            tail_refit_mismatch += 1
+
+    # Check B: macro ETF shield `rebal_days[-1] = True` daily re-trigger drift over recent 30 sessions
+    etf_drift_days = 0
+    etf_max_l1 = 0.0
+    etf_checked = 0
+    if ctx.cfg.shield_pool in MACRO_SHIELD_POOLS:
+        ret_tr, _, nav_etf, prem_etf, elig_etf = load_macro_etf_panel(ctx.all_dates, etf_dir=ctx.cfg.macro_etf_dir)
+        pool = MACRO_SHIELD_POOLS[ctx.cfg.shield_pool]
+        w_full = build_macro_etf_shield_weights(
+            nav_etf,
+            ret_tr,
+            prem_etf,
+            elig_etf,
+            pool=pool,
+            top_k=ctx.cfg.shield_top_k,
+            hold_buf=ctx.cfg.shield_hold_buf,
+            rebal_weeks=ctx.cfg.shield_rebal_weeks,
+            ma_w=ctx.cfg.shield_ma_window,
+            entry_prem_cap=ctx.cfg.shield_entry_prem_cap,
+            hold_prem_cap=ctx.cfg.shield_hold_prem_cap,
+            weighting=ctx.cfg.shield_weighting,
+        )
+        etf_checked = min(30, max(0, len(ctx.all_dates) - 100))
+        for offset in range(etf_checked):
+            end_i = len(ctx.all_dates) - etf_checked + offset + 1
+            w_live = build_macro_etf_shield_weights(
+                nav_etf.iloc[:end_i],
+                ret_tr.iloc[:end_i],
+                prem_etf.iloc[:end_i],
+                elig_etf.iloc[:end_i],
+                pool=pool,
+                top_k=ctx.cfg.shield_top_k,
+                hold_buf=ctx.cfg.shield_hold_buf,
+                rebal_weeks=ctx.cfg.shield_rebal_weeks,
+                ma_w=ctx.cfg.shield_ma_window,
+                entry_prem_cap=ctx.cfg.shield_entry_prem_cap,
+                hold_prem_cap=ctx.cfg.shield_hold_prem_cap,
+                weighting=ctx.cfg.shield_weighting,
+            ).iloc[-1]
+            l1 = float(np.abs(w_live - w_full.iloc[end_i - 1]).sum())
+            if l1 > 1e-4:
+                etf_drift_days += 1
+                etf_max_l1 = max(etf_max_l1, l1)
+
+    n_years = max(len(reg_eval) / float(ctx.cfg.trading_days_per_year), 1e-6)
+    regime_dist = (reg_eval["regime"].value_counts(normalize=True) * 100.0).round(2).to_dict()
+
+    return {
+        "summary": {
+            "eval_days": int(len(reg_eval)),
+            "total_switches": int(len(switch_idx)),
+            "switches_per_year": round(float(len(switch_idx) / n_years), 2),
+            "median_spell_days": round(float(spells_df["duration_days"].median()), 1) if not spells_df.empty else 0.0,
+            "whipsaw_spells_le3d": int(len(whipsaws_df)),
+            "whipsaw_share_pct": round(float(len(whipsaws_df) / max(len(spells_df), 1) * 100.0), 1),
+            "regime_time_share_pct": regime_dist,
+            "tail760_refit_drift_days": int(tail_refit_mismatch),
+            "tail760_refit_checked_days": int(tail_refit_checked),
+            "etf_rebal_lastday_drift_days": int(etf_drift_days),
+            "etf_rebal_checked_days": int(etf_checked),
+            "etf_rebal_max_l1_pct": round(etf_max_l1 * 100.0, 2),
+        },
+        "recent_regime_rows": ctx.regime_df.tail(recent_days).reset_index(drop=True).to_dict(orient="records"),
+        "reentry_by_trigger": reentry_by_trigger,
+        "recent_reentry_events": reentry_df.tail(12).to_dict(orient="records") if not reentry_df.empty else [],
+        "recent_whipsaws": whipsaws_df.tail(15).to_dict(orient="records") if not whipsaws_df.empty else [],
+        "spells_df": spells_df,
+        "reentry_df": reentry_df,
+    }
+
+
+def audit_features_and_health(ctx: ResearchContext) -> dict[str, Any]:
+    """Audit feature missingness spikes, recent 2Y single-factor O10 RankIC, and gain importance."""
+    if ctx.X_ext is None or ctx.tgt_o10 is None or 10 not in ctx.bind_tgts:
+        raise ValueError("ResearchContext was built with build_features=False; cannot audit features.")
+
+    X_ext = ctx.X_ext
+    feat_names = list(X_ext.feature_names)
+    n_t_all = len(ctx.all_dates)
+    rec60_start = max(0, n_t_all - 60)
+    a_rec = int(X_ext.offsets[rec60_start])
+    a_end = int(X_ext.offsets[n_t_all])
+
+    vals_all = X_ext.values
+    vals_rec60 = X_ext.values[a_rec:a_end]
+
+    nan_all = np.mean(~np.isfinite(vals_all), axis=0) * 100.0
+    nan_rec60 = (
+        np.mean(~np.isfinite(vals_rec60), axis=0) * 100.0
+        if len(vals_rec60) > 0
+        else np.full(len(feat_names), np.nan)
+    )
+    std_rec60 = np.nanstd(vals_rec60, axis=0) if len(vals_rec60) > 0 else np.full(len(feat_names), np.nan)
+
+    # Single-factor O10 RankIC over recent 2 years
+    rec_ic_start = max(0, n_t_all - 484)
+    r_o10_full = fast_cs_rank(ctx.tgt_o10, mask=ctx.univ.smallcap_pool, pct=True)
+    ic_mean = np.full(len(feat_names), np.nan)
+    ic_ir = np.full(len(feat_names), np.nan)
+    for f_idx in range(len(feat_names)):
+        corrs: list[float] = []
+        for t in range(rec_ic_start, max(rec_ic_start, n_t_all - 12)):
+            ta, tb = int(X_ext.offsets[t]), int(X_ext.offsets[t + 1])
+            if tb - ta < 30:
+                continue
+            cols = X_ext.col_s[ta:tb]
+            fx = vals_all[ta:tb, f_idx].astype(np.float64)
+            fy = r_o10_full[t, cols]
+            ok = np.isfinite(fx) & np.isfinite(fy)
+            if int(np.sum(ok)) < 30:
+                continue
+            xc = fx[ok] - np.mean(fx[ok])
+            yc = fy[ok] - np.mean(fy[ok])
+            den = float(np.sqrt(np.sum(xc * xc) * np.sum(yc * yc)))
+            if den > 1e-12:
+                corrs.append(float(np.sum(xc * yc) / den))
+        if len(corrs) >= 20:
+            arr_c = np.asarray(corrs, dtype=np.float64)
+            ic_mean[f_idx] = float(np.mean(arr_c) * 100.0)
+            ic_ir[f_idx] = float(np.mean(arr_c) / max(float(np.std(arr_c, ddof=1)), 1e-8))
+
+    # Latest-window LightGBM + ExtraTrees gain share
+    gain_lgbm = np.zeros(len(feat_names), dtype=np.float64)
+    gain_et = np.zeros(len(feat_names), dtype=np.float64)
+    packed_latest = gather_causal_training_samples(
+        X_ext,
+        ctx.univ.smallcap_pool,
+        ctx.bind_tgts[10],
+        ctx.univ.vol_20,
+        n_t_all - 1,
+        embargo=12,
+        train_window=ctx.cfg.train_window,
+        stride=10,
+        half_life=ctx.cfg.half_life,
+    )
+    if packed_latest is not None:
+        Xl, yl_raw, _yl_shp, wl, _ = packed_latest
+        ds_diag = lgb.Dataset(Xl, label=yl_raw, weight=wl, params={"max_bin": 63, "verbose": -1}).construct()
+        m_lgb = lgb.train(
+            {
+                "boosting_type": "gbdt",
+                "objective": "regression",
+                "learning_rate": 0.04,
+                "num_leaves": 12,
+                "max_depth": 3,
+                "min_data_in_leaf": 200,
+                "feature_fraction": 0.45,
+                "bagging_fraction": 0.70,
+                "bagging_freq": 1,
+                "lambda_l1": 2.0,
+                "lambda_l2": 120.0,
+                "max_bin": 63,
+                "extra_trees": False,
+                "num_threads": ctx.cfg.num_threads,
+                "verbose": -1,
+                "deterministic": True,
+                "force_col_wise": True,
+                "seed": 42,
+            },
+            ds_diag,
+            num_boost_round=105,
+        )
+        m_et = lgb.train(
+            {
+                "boosting_type": "gbdt",
+                "objective": "regression",
+                "learning_rate": 0.04,
+                "num_leaves": 16,
+                "max_depth": 4,
+                "min_data_in_leaf": 250,
+                "feature_fraction": 0.35,
+                "bagging_fraction": 0.70,
+                "bagging_freq": 1,
+                "lambda_l1": 2.0,
+                "lambda_l2": 150.0,
+                "max_bin": 63,
+                "extra_trees": True,
+                "num_threads": ctx.cfg.num_threads,
+                "verbose": -1,
+                "deterministic": True,
+                "force_col_wise": True,
+                "seed": 42,
+            },
+            ds_diag,
+            num_boost_round=130,
+        )
+        gain_lgbm = m_lgb.feature_importance(importance_type="gain")
+        gain_et = m_et.feature_importance(importance_type="gain")
+        gain_lgbm = gain_lgbm / max(float(gain_lgbm.sum()), 1e-12) * 100.0
+        gain_et = gain_et / max(float(gain_et.sum()), 1e-12) * 100.0
+        del ds_diag, m_lgb, m_et, Xl, yl_raw, wl
+        gc.collect()
+
+    feat_df = pd.DataFrame(
+        {
+            "feature": feat_names,
+            "group": ["core_64" if i < 64 else "extended_21" for i in range(len(feat_names))],
+            "avg_gain_pct": np.round(0.5 * (gain_lgbm + gain_et), 3),
+            "rec2y_o10_ic_pct": np.round(ic_mean, 3),
+            "rec2y_o10_ir": np.round(ic_ir, 3),
+            "nan_full_pct": np.round(nan_all, 2),
+            "nan_rec60_pct": np.round(nan_rec60, 2),
+            "nan_spike_pct": np.round(nan_rec60 - nan_all, 2),
+            "std_rec60": np.round(std_rec60, 4),
+        }
+    ).sort_values("avg_gain_pct", ascending=False).reset_index(drop=True)
+
+    anomalies = feat_df[
+        (feat_df["nan_spike_pct"] > 15.0)
+        | (feat_df["nan_rec60_pct"] > 90.0)
+        | (feat_df["std_rec60"] < 1e-6)
+    ].copy()
+
+    return {
+        "n_features": len(feat_names),
+        "n_anomalies": int(len(anomalies)),
+        "anomalies": anomalies.to_dict(orient="records"),
+        "top_gain_features": feat_df.head(15).to_dict(orient="records"),
+        "bottom_ic_features": feat_df.dropna(subset=["rec2y_o10_ic_pct"])
+        .sort_values("rec2y_o10_ic_pct", ascending=True)
+        .head(10)
+        .to_dict(orient="records"),
+        "feature_df": feat_df,
+    }
+
+
+def inspect_paper_ledgers(equity_data_dir: Path | str) -> dict[str, Any]:
+    """Read optional paper-trading ledgers co-located inside the shared dataset (read-only)."""
+    root = Path(equity_data_dir)
+    out: dict[str, Any] = {}
+    eq_p = root / "gmtrade_daily_equity.csv"
+    if eq_p.exists():
+        try:
+            df = pd.read_csv(eq_p)
+            out["equity_rows"] = int(len(df))
+            out["recent_equity"] = df.tail(10).to_dict(orient="records")
+        except Exception as exc:
+            out["equity_error"] = str(exc)
+
+    tr_p = root / "gmtrade_daily_trades.csv"
+    if tr_p.exists():
+        try:
+            df = pd.read_csv(tr_p)
+            out["trade_rows"] = int(len(df))
+            out["recent_trades"] = df.tail(15).to_dict(orient="records")
+        except Exception as exc:
+            out["trade_error"] = str(exc)
+
+    pos_p = root / "gmtrade_daily_positions.csv"
+    if pos_p.exists():
+        try:
+            df = pd.read_csv(pos_p)
+            if not df.empty and "date" in df.columns:
+                latest_d = df["date"].max()
+                out["latest_position_date"] = str(latest_d)
+                out["latest_positions"] = df[df["date"] == latest_d].to_dict(orient="records")
+        except Exception as exc:
+            out["position_error"] = str(exc)
+
+    return out
+
+
+def evaluate_score_strategy(
+    ctx: ResearchContext,
+    score_mat: np.ndarray,
+    *,
+    name: str,
+    ablation: AblationExperimentSpec | None = None,
+) -> dict[str, Any]:
+    """Simulate a strategy variant from a cross-sectional score matrix and compute full diagnostics."""
+    ab = ablation or AblationExperimentSpec(name=name, description="")
+    cfg = ctx.cfg
+
+    top_k = ab.top_k if ab.top_k is not None else cfg.top_k
+    sell_buffer_k = ab.sell_buffer_k if ab.sell_buffer_k is not None else cfg.sell_buffer_k
+    min_hold_days = ab.min_hold_days if ab.min_hold_days is not None else cfg.min_hold_days
+    max_ind_weight = ab.max_ind_weight if ab.max_ind_weight is not None else cfg.max_ind_weight
+    smooth_days = ab.score_smooth_days if ab.score_smooth_days is not None else cfg.score_smooth_days
+    slippage_bps = ab.slippage_bps if ab.slippage_bps is not None else cfg.slippage_bps
+
+    sc_s = rolling_mean(score_mat, smooth_days, min_p=1) if smooth_days > 1 else score_mat
+    w_topk = build_buffered_topk_weights(
+        sc_s,
+        ctx.univ.tradable_universe,
+        ctx.sw_l1,
+        top_k=top_k,
+        sell_buffer_k=sell_buffer_k,
+        max_ind_weight=max_ind_weight,
+        min_hold_days=min_hold_days,
+        check_every=cfg.check_every,
+    )
+    fe_mask = (
+        confirm_consecutive_true(ctx.bear_fast_exit, ab.fast_exit_confirm_days)
+        if ab.use_fast_exit
+        else np.zeros_like(ctx.bear_fast_exit, dtype=bool)
+    )
+    w_scaled = apply_regime_state_machine(
+        w_topk,
+        ctx.in_bear,
+        april_mask=ctx.is_april,
+        april_scale=cfg.april_scale,
+        bear_fast_exit=fe_mask,
+        frozen_liquidity=ctx.frozen_liq,
+        frozen_scale=cfg.liquidity_frozen_scale,
+    )
+    if ab.reentry_ramp_days > 1:
+        raw_sc = np.sum(w_scaled, axis=1)
+        ramped_sc = apply_gradual_reentry_scale(raw_sc, ramp_days=ab.reentry_ramp_days)
+        ratio = np.where(raw_sc > 1e-9, ramped_sc / np.where(raw_sc > 1e-9, raw_sc, 1.0), 0.0)
+        w_scaled = w_scaled * ratio[:, None]
+
+    sim_cfg = SimConfig(
+        initial_capital=cfg.initial_capital,
+        target_vol=0.25,
+        use_instrument_vol_target=False,
+        use_strategy_vol_target=False,
+        max_leverage=1.0,
+        allow_short=False,
+        execution_price="next_open",
+        rebalance_freq="daily",
+        rebalance_buffer=cfg.rebalance_buffer,
+        lock_suspended=True,
+        enforce_price_limits=True,
+        lot_size=cfg.lot_size,
+        max_adv_pct=cfg.max_adv_pct,
+        commission_bps=cfg.commission_bps,
+        slippage_bps=slippage_bps,
+        stamp_duty_bps=cfg.stamp_duty_bps,
+        trading_days_per_year=cfg.trading_days_per_year,
+    )
+    eq_res = simulate_exposures(ctx.panel_eval, w_scaled[ctx.eval_mask], sim_cfg, name=name)
+    eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
+    eq_open_lev = eq_res.portfolio["open_leverage"].to_numpy(dtype=np.float64)
+    tot_ret = overlay_idle_cash_with_etf(
+        eq_ret,
+        eq_open_lev,
+        ctx.sh_ret_eval,
+        cfg.effective_shield_cost_bps,
+        aligned_at_open=True,
+    )
+    tot_s = pd.Series(tot_ret, index=ctx.eval_dates)
+    eq_s = pd.Series(eq_ret, index=ctx.eval_dates)
+
+    eq_on = np.sum(w_scaled[ctx.eval_mask], axis=1) > 0.05
+    sw_idx = np.flatnonzero(eq_on[1:] != eq_on[:-1]) + 1
+    sp_starts = np.concatenate([[0], sw_idx])
+    sp_ends = np.concatenate([sw_idx, [len(eq_on)]])
+    whipsaws = int(np.sum((sp_ends - sp_starts) <= 3))
+
+    oos_ic = float("nan")
+    oos_ir = float("nan")
+    rec_1y_ic = float("nan")
+    rec_1y_ir = float("nan")
+    quarterly_ic: dict[str, float] = {}
+    if ctx.tgt_o10 is not None and ctx.ind_o10 is not None:
+        ic_df = _summarize_model_ics(
+            {"score": score_mat},
+            ctx.univ.smallcap_pool,
+            ctx.tgt_o10,
+            ctx.ind_o10,
+            ctx.eval_mask,
+            ctx.is_slice,
+            ctx.oos_slice,
+        )
+        oos_ic = float(ic_df.loc[0, "OOS_O10_IC%"])
+        oos_ir = float(ic_df.loc[0, "OOS_O10_IR"])
+        fr_sc = fast_cs_rank(score_mat, mask=ctx.univ.smallcap_pool, pct=True)[ctx.eval_mask]
+        fr_o10 = fast_cs_rank(ctx.tgt_o10, mask=ctx.univ.smallcap_pool, pct=True)[ctx.eval_mask]
+        daily_ic = pd.Series(fast_rowwise_corr(fr_sc, fr_o10), index=ctx.eval_dates)
+        ic_1y = daily_ic.iloc[ctx.recent_1y_slice].dropna()
+        if len(ic_1y) > 10:
+            rec_1y_ic = round(float(ic_1y.mean() * 100.0), 2)
+            rec_1y_ir = round(float(ic_1y.mean() / max(float(ic_1y.std(ddof=1)), 1e-8)), 2)
+        idx_naive = daily_ic.index.tz_localize(None)
+        q_ser = daily_ic.groupby([idx_naive.year, idx_naive.quarter]).mean() * 100.0
+        quarterly_ic = {
+            f"{yr}-Q{qt}": round(float(val), 2)
+            for (yr, qt), val in q_ser.dropna().items()
+        }
+
+    m_full = compute_perf_summary(tot_s, cfg.trading_days_per_year)
+    m_is = compute_perf_summary(tot_s.iloc[ctx.is_slice], cfg.trading_days_per_year) if np.any(ctx.is_slice) else {}
+    m_oos = compute_perf_summary(tot_s.iloc[ctx.oos_slice], cfg.trading_days_per_year) if np.any(ctx.oos_slice) else {}
+    m_1y = compute_perf_summary(tot_s.iloc[ctx.recent_1y_slice], cfg.trading_days_per_year)
+    m_2y = compute_perf_summary(tot_s.iloc[ctx.recent_2y_slice], cfg.trading_days_per_year)
+    m_eq = compute_perf_summary(eq_s, cfg.trading_days_per_year)
+    yr_ret = {str(k): float(v) for k, v in compute_yearly_returns(tot_s).items()}
+
+    summary = {
+        "variant": name,
+        "full_cagr_pct": m_full.get("CAGR%"),
+        "full_sharpe": m_full.get("Sharpe"),
+        "full_mdd_pct": m_full.get("MDD%"),
+        "is_sharpe": m_is.get("Sharpe"),
+        "oos_cagr_pct": m_oos.get("CAGR%"),
+        "oos_sharpe": m_oos.get("Sharpe"),
+        "oos_mdd_pct": m_oos.get("MDD%"),
+        "rec2y_cagr_pct": m_2y.get("CAGR%"),
+        "rec2y_sharpe": m_2y.get("Sharpe"),
+        "rec1y_ret_pct": m_1y.get("Total%"),
+        "rec1y_sharpe": m_1y.get("Sharpe"),
+        "rec1y_mdd_pct": m_1y.get("MDD%"),
+        "oos_ic_pct": oos_ic,
+        "oos_ir": oos_ir,
+        "rec1y_ic_pct": rec_1y_ic,
+        "rec1y_ir": rec_1y_ir,
+        "ann_turnover": round(float(eq_res.portfolio["turnover"].mean() * cfg.trading_days_per_year), 2),
+        "orders_wk": round(float(count_weekly_orders(w_scaled[ctx.eval_mask], eq_on)), 1),
+        "switches": int(len(sw_idx)),
+        "whipsaw_3d": whipsaws,
+    }
+    return {
+        "summary": summary,
+        "metrics_full": m_full,
+        "metrics_is": m_is,
+        "metrics_oos": m_oos,
+        "metrics_1y": m_1y,
+        "metrics_2y": m_2y,
+        "metrics_eq": m_eq,
+        "yearly_returns": yr_ret,
+        "quarterly_ic": quarterly_ic,
+    }
+
+
+def train_model_experiment(
+    ctx: ResearchContext,
+    spec: ModelExperimentSpec,
+    *,
+    cached_scores: dict[str, np.ndarray] | None = None,
+    verbose: bool = True,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Train a single registered model experiment strictly causally and serially."""
+    if ctx.X_ext is None or ctx.X_core is None:
+        raise ValueError("ResearchContext has no feature matrices built.")
+
+    X_mat = ctx.X_ext if spec.feature_set == "extended" else ctx.X_core
+    cache = cached_scores if cached_scores is not None else {}
+    t0 = time.time()
+    extra_meta: dict[str, Any] = {}
+
+    if spec.kind == "ridge":
+        sc = run_walkforward_ridge(
+            X_mat,
+            ctx.univ.smallcap_pool,
+            ctx.univ.smallcap_pool,
+            ctx.bind_tgts,
+            ctx.univ.vol_20,
+            ctx.all_dates,
+            horizons=ctx.cfg.horizons,
+            horizon_weights=ctx.cfg.horizon_weights,
+            refit_months=spec.refit_months,
+            train_window=spec.train_window,
+            half_life=spec.half_life,
+            alpha=spec.ridge_alpha,
+        )
+    elif spec.kind == "hybrid_tree_ridge":
+        if "baseline_prod_85f" not in cache:
+            base_sc, _ = train_model_experiment(
+                ctx, MODEL_EXPERIMENT_MAP["baseline_prod_85f"], cached_scores=cache, verbose=verbose
+            )
+            cache["baseline_prod_85f"] = base_sc
+        if "ridge_linear_only" not in cache:
+            ridge_sc, _ = train_model_experiment(
+                ctx, MODEL_EXPERIMENT_MAP["ridge_linear_only"], cached_scores=cache, verbose=verbose
+            )
+            cache["ridge_linear_only"] = ridge_sc
+        rw = float(spec.ridge_weight)
+        sc = (1.0 - rw) * probit_rank_score(cache["baseline_prod_85f"], ctx.univ.smallcap_pool) + rw * probit_rank_score(
+            cache["ridge_linear_only"], ctx.univ.smallcap_pool
+        )
+    elif spec.name == "baseline_prod_85f" and not (spec.lgbm_params or spec.et_params or spec.cls_params):
+        ens = train_smallcap_ml_ensemble(
+            X_mat,
+            ctx.univ.smallcap_pool,
+            ctx.bind_tgts,
+            ctx.univ.vol_20,
+            ctx.all_dates,
+            ctx.cfg,
+            predict_start_idx=0,
+            verbose=verbose,
+        )
+        sc = ens["probit_ensemble"]
+        if ctx.tgt_o10 is not None and ctx.ind_o10 is not None:
+            ic_tbl = _summarize_model_ics(
+                ens, ctx.univ.smallcap_pool, ctx.tgt_o10, ctx.ind_o10, ctx.eval_mask, ctx.is_slice, ctx.oos_slice
+            )
+            extra_meta["submodel_ic"] = ic_tbl.to_dict(orient="records")
+    else:
+        lgbm_kw: dict[str, Any] = {
+            "max_depth": 3,
+            "num_leaves": 12,
+            "min_data_in_leaf": 200,
+            "feature_fraction": 0.45 if X_mat.shape[2] > 64 else 0.50,
+            "lambda_l2": 120.0,
+            "n_rounds": 105,
+        }
+        lgbm_kw.update(spec.lgbm_params)
+
+        et_kw: dict[str, Any] = {
+            "max_depth": 4,
+            "num_leaves": 16,
+            "min_data_in_leaf": 250,
+            "feature_fraction": 0.35 if X_mat.shape[2] > 64 else 0.40,
+            "lambda_l2": 150.0,
+            "n_rounds": 130,
+        }
+        et_kw.update(spec.et_params)
+
+        cls_kw = dict(et_kw)
+        cls_kw.update(spec.cls_params)
+
+        p1 = run_walkforward_gbdt(
+            X_mat,
+            ctx.univ.smallcap_pool,
+            ctx.univ.smallcap_pool,
+            ctx.bind_tgts,
+            ctx.univ.vol_20,
+            ctx.all_dates,
+            refit_months=spec.refit_months,
+            train_window=spec.train_window,
+            half_life=spec.half_life,
+            n_seeds=ctx.cfg.n_seeds,
+            extra_trees=False,
+            num_threads=ctx.cfg.num_threads,
+            tag=f"{spec.name}_lgbm",
+            verbose=False,
+            **lgbm_kw,
+        )
+        sc1 = combine_gbdt_horizons(
+            p1, ctx.univ.smallcap_pool, horizons=ctx.cfg.horizons, horizon_weights=ctx.cfg.horizon_weights
+        )
+        del p1
+        gc.collect()
+
+        p2 = run_walkforward_gbdt(
+            X_mat,
+            ctx.univ.smallcap_pool,
+            ctx.univ.smallcap_pool,
+            ctx.bind_tgts,
+            ctx.univ.vol_20,
+            ctx.all_dates,
+            refit_months=spec.refit_months,
+            train_window=spec.train_window,
+            half_life=spec.half_life,
+            n_seeds=ctx.cfg.n_seeds,
+            extra_trees=True,
+            num_threads=ctx.cfg.num_threads,
+            tag=f"{spec.name}_et",
+            verbose=False,
+            **et_kw,
+        )
+        sc2 = combine_gbdt_horizons(
+            p2, ctx.univ.smallcap_pool, horizons=ctx.cfg.horizons, horizon_weights=ctx.cfg.horizon_weights
+        )
+        del p2
+        gc.collect()
+
+        p3 = run_walkforward_asym_binary_gbdt(
+            X_mat,
+            ctx.univ.smallcap_pool,
+            ctx.univ.smallcap_pool,
+            ctx.bind_tgts,
+            ctx.univ.vol_20,
+            ctx.all_dates,
+            refit_months=spec.refit_months,
+            train_window=spec.train_window,
+            half_life=spec.half_life,
+            n_seeds=ctx.cfg.n_seeds,
+            extra_trees=True,
+            num_threads=ctx.cfg.num_threads,
+            tag=f"{spec.name}_cls",
+            verbose=False,
+            **cls_kw,
+        )
+        sc3 = combine_asymmetric_classifier_horizons(
+            p3,
+            ctx.univ.smallcap_pool,
+            w_bot=ctx.cfg.asym_bot_weight,
+            horizons=ctx.cfg.horizons,
+            horizon_weights=ctx.cfg.horizon_weights,
+        )
+        del p3
+        gc.collect()
+
+        w1, w2, w3 = spec.model_weights
+        sc = (
+            w1 * probit_rank_score(sc1, ctx.univ.smallcap_pool)
+            + w2 * probit_rank_score(sc2, ctx.univ.smallcap_pool)
+            + w3 * probit_rank_score(sc3, ctx.univ.smallcap_pool)
+        )
+
+    elapsed = round(time.time() - t0, 1)
+    extra_meta["elapsed_sec"] = elapsed
+    if verbose:
+        print(f"  [Model] {spec.name} finished in {elapsed:.1f}s", flush=True)
+    return sc, extra_meta
+
+
+def _df_to_markdown_table(rows: list[dict[str, Any]], columns: list[str] | None = None) -> str:
+    """Render a list of dicts as a compact GitHub-flavored Markdown table without extra deps."""
+    if not rows:
+        return "_(empty)_"
+    cols = columns or list(rows[0].keys())
+    header = "| " + " | ".join(str(c) for c in cols) + " |"
+    sep = "| " + " | ".join("---" for _ in cols) + " |"
+    lines = [header, sep]
+    for r in rows:
+        vals = []
+        for c in cols:
+            v = r.get(c, "")
+            if v is None or (isinstance(v, float) and np.isnan(v)):
+                vals.append("")
+            else:
+                vals.append(str(v))
+        lines.append("| " + " | ".join(vals) + " |")
+    return "\n".join(lines)
+
+
+def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
+    """Render a compact, high-density Markdown report built for direct paste/upload to AI."""
+    meta = report["meta"]
+    lines: list[str] = [
+        "[AI_HANDOFF_BEGIN]",
+        "# MyQuant Strategy Research & Diagnostics Handoff",
+        (
+            f"- generated_utc: `{meta['generated_utc']}` | suite: `{meta['suite']}` | "
+            f"data_range: `{meta['data_start']} .. {meta['data_end']}` ({meta['n_days']}d x {meta['n_symbols']} syms)"
+        ),
+        (
+            f"- eval_window: `{meta['eval_start']} .. {meta['eval_end']}` | is_end: `{meta['is_end']}` | "
+            f"n_seeds: `{meta['n_seeds']}` | elapsed_sec: `{meta['elapsed_sec']}`"
+        ),
+        "",
+    ]
+
+    ledgers = report.get("paper_ledgers") or {}
+    if ledgers.get("recent_equity"):
+        lines.append("## 0. Paper-Trading Ledger Snapshot (Recent Equity & Trades)")
+        eq_cols = [c for c in ("date", "nav", "daily_ret_pct", "cum_ret_pct", "cash", "n_positions") if c in ledgers["recent_equity"][0]]
+        lines.append(_df_to_markdown_table(ledgers["recent_equity"][-7:], eq_cols or None))
+        if ledgers.get("recent_trades"):
+            lines.append("")
+            lines.append("Recent trades (tail 10):")
+            tr_cols = [c for c in ("date", "symbol", "name", "side", "volume", "price", "amount") if c in ledgers["recent_trades"][0]]
+            lines.append(_df_to_markdown_table(ledgers["recent_trades"][-10:], tr_cols or None))
+        lines.append("")
+
+    reg = report.get("regime_audit")
+    if reg:
+        rs = reg["summary"]
+        lines.append("## 1. Regime Switch & Consistency Audit")
+        lines.append(
+            f"- switches: `{rs['total_switches']}` (`{rs['switches_per_year']}/yr`) | "
+            f"median_spell: `{rs['median_spell_days']}d` | "
+            f"whipsaw_le3d: `{rs['whipsaw_spells_le3d']}` (`{rs['whipsaw_share_pct']}%`)"
+        )
+        lines.append(f"- regime_time_share_pct: `{json.dumps(rs['regime_time_share_pct'], ensure_ascii=False)}`")
+        lines.append(
+            f"- consistency_checks: tail760_refit_drift=`{rs['tail760_refit_drift_days']}/{rs['tail760_refit_checked_days']}` days | "
+            f"etf_rebal_lastday_drift=`{rs['etf_rebal_lastday_drift_days']}/{rs['etf_rebal_checked_days']}` days "
+            f"(max_L1=`{rs['etf_rebal_max_l1_pct']}%`)"
+        )
+        lines.append("")
+        lines.append("### Recent 20 Trading Days Regime Triggers")
+        lines.append(
+            _df_to_markdown_table(
+                reg["recent_regime_rows"][-20:],
+                [
+                    "date",
+                    "regime",
+                    "eq_scale",
+                    "in_bear",
+                    "fast_exit",
+                    "frozen_liq",
+                    "sc_vs_ma20_pct",
+                    "sc_vs_ma60_pct",
+                    "breadth_pct",
+                    "mbuy_z",
+                    "margin_chg20_pct",
+                    "sc_ret1d_pct",
+                ],
+            )
+        )
+        lines.append("")
+        if reg.get("reentry_by_trigger"):
+            lines.append("### ETF -> Equity Re-Entry Forward Small-Cap Return by Trigger")
+            lines.append(_df_to_markdown_table(reg["reentry_by_trigger"]))
+            lines.append("")
+        if reg.get("recent_whipsaws"):
+            lines.append("### Recent Short Whipsaw Spells (<= 3 Trading Days)")
+            lines.append(_df_to_markdown_table(reg["recent_whipsaws"][-10:]))
+            lines.append("")
+
+    feat = report.get("feature_audit")
+    if feat:
+        lines.append("## 2. Feature Health & Importance Audit")
+        lines.append(f"- total_features: `{feat['n_features']}` | recent_60d_anomalies: `{feat['n_anomalies']}`")
+        if feat.get("anomalies"):
+            lines.append("### Detected Feature Anomalies (Last 60d)")
+            lines.append(
+                _df_to_markdown_table(
+                    feat["anomalies"],
+                    ["feature", "group", "nan_full_pct", "nan_rec60_pct", "nan_spike_pct", "std_rec60"],
+                )
+            )
+        lines.append("### Top 12 Features by Latest Gain Share")
+        lines.append(
+            _df_to_markdown_table(
+                feat["top_gain_features"][:12],
+                ["feature", "group", "avg_gain_pct", "rec2y_o10_ic_pct", "rec2y_o10_ir", "nan_rec60_pct"],
+            )
+        )
+        lines.append("### Bottom 8 Features by Recent 2Y O10 RankIC")
+        lines.append(
+            _df_to_markdown_table(
+                feat["bottom_ic_features"][:8],
+                ["feature", "group", "avg_gain_pct", "rec2y_o10_ic_pct", "rec2y_o10_ir", "nan_rec60_pct"],
+            )
+        )
+        lines.append("")
+
+    models = report.get("model_comparison")
+    if models:
+        lines.append("## 3. Model Training & Architecture Comparison (Sorted by OOS Sharpe)")
+        lines.append(
+            _df_to_markdown_table(
+                models,
+                [
+                    "variant",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "rec1y_sharpe",
+                    "oos_ic_pct",
+                    "oos_ir",
+                    "rec1y_ic_pct",
+                    "ann_turnover",
+                ],
+            )
+        )
+        base_detail = report.get("baseline_detail") or {}
+        if base_detail.get("submodel_ic"):
+            lines.append("")
+            lines.append("### Baseline Sub-Model O10 RankIC Breakdown")
+            lines.append(_df_to_markdown_table(base_detail["submodel_ic"]))
+        if base_detail.get("yearly_returns"):
+            lines.append("")
+            lines.append(f"- baseline_yearly_returns_pct: `{json.dumps(base_detail['yearly_returns'])}`")
+        if base_detail.get("quarterly_ic"):
+            q_items = list(base_detail["quarterly_ic"].items())[-12:]
+            lines.append(f"- baseline_recent_12q_o10_ic_pct: `{json.dumps(dict(q_items))}`")
+        lines.append("")
+
+    abls = report.get("ablation_comparison")
+    if abls:
+        lines.append("## 4. Regime Switch & Portfolio Execution Ablations")
+        lines.append(
+            _df_to_markdown_table(
+                abls,
+                [
+                    "variant",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "rec1y_sharpe",
+                    "ann_turnover",
+                    "switches",
+                    "whipsaw_3d",
+                ],
+            )
+        )
+        lines.append("")
+
+    lines.append("[AI_HANDOFF_END]")
+    return "\n".join(lines) + "\n"
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating,)):
+        val = float(obj)
+        return None if (np.isnan(val) or np.isinf(val)) else val
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def run_strategy_research(
+    cfg: SmallCapMLConfig | None = None,
+    *,
+    suite: ResearchSuite = "full",
+    model_names: list[str] | None = None,
+    ablation_names: list[str] | None = None,
+    output_dir: Path | str = DEFAULT_EQUITY_OUTPUT_DIR / "research",
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
+    if suite not in ("diagnostics", "models", "ablations", "full"):
+        raise ValueError(f"Unsupported research suite: {suite}")
+
+    cfg = cfg or SmallCapMLConfig(
+        equity_data_dir=DEFAULT_EQUITY_DATA_DIR,
+        macro_etf_dir=DEFAULT_MACRO_ETF_DIR,
+    )
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t_start = time.time()
+
+    need_features = suite in ("models", "ablations", "full")
+    ctx = build_research_context(cfg, build_features=need_features, verbose=verbose)
+
+    if verbose:
+        print(f"[Research] Running suite={suite} on {ctx.all_dates[0].date()}..{ctx.all_dates[-1].date()}", flush=True)
+
+    paper_ledgers = inspect_paper_ledgers(cfg.equity_data_dir)
+    regime_audit = audit_regime_and_switches(ctx)
+    feature_audit = audit_features_and_health(ctx) if need_features else None
+
+    model_scores: dict[str, np.ndarray] = {}
+    model_evals: dict[str, dict[str, Any]] = {}
+    baseline_detail: dict[str, Any] = {}
+
+    if suite in ("models", "ablations", "full"):
+        if suite == "ablations":
+            selected_models = ["baseline_prod_85f"]
+        elif model_names:
+            unknown = [m for m in model_names if m not in MODEL_EXPERIMENT_MAP]
+            if unknown:
+                raise ValueError(f"Unknown model experiment(s): {unknown}. Available: {sorted(MODEL_EXPERIMENT_MAP)}")
+            selected_models = list(dict.fromkeys(model_names))
+        else:
+            selected_models = [spec.name for spec in DEFAULT_MODEL_EXPERIMENTS]
+
+        for m_name in selected_models:
+            spec = MODEL_EXPERIMENT_MAP[m_name]
+            if verbose:
+                print(f"[Research] Training model experiment: {m_name} ({spec.description})", flush=True)
+            sc, extra_meta = train_model_experiment(ctx, spec, cached_scores=model_scores, verbose=verbose)
+            model_scores[m_name] = sc
+            ev = evaluate_score_strategy(ctx, sc, name=m_name)
+            ev["summary"]["elapsed_sec"] = extra_meta.get("elapsed_sec")
+            model_evals[m_name] = ev
+            if m_name == "baseline_prod_85f":
+                baseline_detail = {
+                    "submodel_ic": extra_meta.get("submodel_ic", []),
+                    "yearly_returns": ev["yearly_returns"],
+                    "quarterly_ic": ev["quarterly_ic"],
+                }
+            gc.collect()
+
+    model_comp_rows = sorted(
+        [ev["summary"] for ev in model_evals.values()],
+        key=lambda r: float(r["oos_sharpe"]) if r.get("oos_sharpe") is not None else -1e9,
+        reverse=True,
+    )
+
+    ablation_rows: list[dict[str, Any]] = []
+    if suite in ("ablations", "full"):
+        if ablation_names:
+            unknown_a = [a for a in ablation_names if a not in ABLATION_EXPERIMENT_MAP]
+            if unknown_a:
+                raise ValueError(
+                    f"Unknown ablation experiment(s): {unknown_a}. Available: {sorted(ABLATION_EXPERIMENT_MAP)}"
+                )
+            selected_abls = list(dict.fromkeys(ablation_names))
+        else:
+            selected_abls = [spec.name for spec in DEFAULT_ABLATION_EXPERIMENTS]
+
+        base_key = "baseline_prod_85f" if "baseline_prod_85f" in model_scores else next(iter(model_scores))
+        base_sc = model_scores[base_key]
+        for a_name in selected_abls:
+            a_spec = ABLATION_EXPERIMENT_MAP[a_name]
+            ev = evaluate_score_strategy(ctx, base_sc, name=a_name, ablation=a_spec)
+            ablation_rows.append(ev["summary"])
+
+        # Also evaluate top-ranked model combined with 2d confirmation + 3d gradual re-entry
+        if model_comp_rows:
+            best_m = str(model_comp_rows[0]["variant"])
+            if best_m != base_key and best_m in model_scores and "confirm_2d_plus_gradual_3d" in ABLATION_EXPERIMENT_MAP:
+                combo_spec = ABLATION_EXPERIMENT_MAP["confirm_2d_plus_gradual_3d"]
+                ev_combo = evaluate_score_strategy(
+                    ctx,
+                    model_scores[best_m],
+                    name=f"{best_m}__confirm2d_gradual3d",
+                    ablation=combo_spec,
+                )
+                ablation_rows.append(ev_combo["summary"])
+
+    elapsed_total = round(time.time() - t_start, 1)
+
+    # Strip non-JSON DataFrames from report bundle while exporting clean CSVs separately
+    reg_json = {k: v for k, v in regime_audit.items() if k not in ("spells_df", "reentry_df")}
+    feat_json = {k: v for k, v in feature_audit.items() if k != "feature_df"} if feature_audit else None
+
+    report: dict[str, Any] = {
+        "meta": {
+            "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "suite": suite,
+            "data_start": str(ctx.all_dates[0].date()),
+            "data_end": str(ctx.all_dates[-1].date()),
+            "n_days": int(len(ctx.all_dates)),
+            "n_symbols": int(len(ctx.symbols)),
+            "eval_start": str(ctx.eval_dates[0].date()),
+            "eval_end": str(ctx.eval_dates[-1].date()),
+            "is_end": cfg.is_end,
+            "n_seeds": int(cfg.n_seeds),
+            "num_threads": int(cfg.num_threads),
+            "elapsed_sec": elapsed_total,
+            "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+        },
+        "paper_ledgers": paper_ledgers,
+        "regime_audit": reg_json,
+        "feature_audit": feat_json,
+        "model_comparison": model_comp_rows,
+        "baseline_detail": baseline_detail,
+        "ablation_comparison": ablation_rows,
+    }
+
+    # Export structured CSVs, full JSON, and compact AI handoff Markdown
+    ctx.regime_df.tail(120).to_csv(out_dir / "recent_120d_regime_audit.csv", index=False)
+    if not regime_audit["reentry_df"].empty:
+        regime_audit["reentry_df"].to_csv(out_dir / "etf_to_equity_reentry_events.csv", index=False)
+    if not regime_audit["spells_df"].empty:
+        regime_audit["spells_df"].to_csv(out_dir / "regime_spell_durations.csv", index=False)
+    if feature_audit is not None:
+        feature_audit["feature_df"].to_csv(out_dir / "feature_diagnostics.csv", index=False)
+    if model_comp_rows:
+        pd.DataFrame(model_comp_rows).to_csv(out_dir / "model_comparison.csv", index=False)
+    if ablation_rows:
+        pd.DataFrame(ablation_rows).to_csv(out_dir / "ablation_comparison.csv", index=False)
+
+    json_path = out_dir / "ai_handoff_report.json"
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=_json_default), encoding="utf-8")
+
+    md_text = render_ai_handoff_markdown(report)
+    md_path = out_dir / "ai_handoff_report.md"
+    md_path.write_text(md_text, encoding="utf-8")
+
+    if verbose:
+        print(f"[Research] Completed in {elapsed_total:.1f}s. Saved handoff report -> {md_path}", flush=True)
+
+    return report
