@@ -127,11 +127,15 @@ class TestStrategyResearchComponents(unittest.TestCase):
         self.assertGreater(corr_last, 0.85)
 
     def test_registries_and_cli_parsing(self) -> None:
-        self.assertGreaterEqual(len(DEFAULT_MODEL_EXPERIMENTS), 5)
-        self.assertGreaterEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 5)
+        self.assertEqual(len(DEFAULT_MODEL_EXPERIMENTS), 3)
+        self.assertGreaterEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 8)
+        self.assertTrue(all(spec.n_seeds_override == 2 for spec in DEFAULT_MODEL_EXPERIMENTS))
         self.assertIn("baseline_prod_85f", MODEL_EXPERIMENT_MAP)
+        self.assertIn("stronger_regularization", MODEL_EXPERIMENT_MAP)
+        self.assertIn("monthly_strong_reg_85f", MODEL_EXPERIMENT_MAP)
         self.assertIn("four_model_tree_plus_ridge", MODEL_EXPERIMENT_MAP)
         self.assertIn("prod_binary_switch", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("strict_exit_top20_hold10d__energy_wk1", ABLATION_EXPERIMENT_MAP)
         self.assertIn("confirm_2d_plus_gradual_3d", ABLATION_EXPERIMENT_MAP)
 
         args = research_cli.parse_args(
@@ -341,32 +345,38 @@ class TestStrategyResearchComponents(unittest.TestCase):
                 suite="full",
                 model_names=[
                     "baseline_prod_85f",
-                    "monthly_strong_reg_85f",
-                    "monthly_strong_reg_low_cls_85f",
-                    "monthly_strong_reg_plus_ridge",
+                    "stronger_regularization",
                 ],
                 ablation_names=[
                     "prod_binary_switch",
-                    "half_below_ma60",
-                    "strict_ma20_exit_2d",
-                    "half_ma60_plus_top20_hold10d",
+                    "strict_exit_top20_hold10d__energy_wk2_p0",
+                    "strict_exit_top20_hold10d__energy_wk1",
+                    "strict_exit_top20_hold10d__core_wk1",
+                    "strict_exit_top20_hold10d__bond_gold",
                 ],
                 output_dir=out_dir,
                 verbose=False,
             )
-            self.assertEqual(len(report["model_comparison"]), 4)
-            self.assertEqual(len(report["ablation_comparison"]), 4)
+            # 2 finalist models + 1 old_live_baseline_ref row
+            self.assertEqual(len(report["model_comparison"]), 3)
+            self.assertEqual(len(report["ablation_comparison"]), 5)
+            self.assertEqual(len(report["shield_audit"]), 6)
             self.assertIsNotNone(report["candidate_summary"])
-            self.assertEqual(len(report["candidate_summary"]["rows"]), 2)
+            # 2 finalist models x (8bps + 20bps) = 4 scorecard rows
+            self.assertEqual(len(report["candidate_summary"]["rows"]), 4)
             self.assertTrue((out_dir / "ai_handoff_report.md").exists())
             self.assertTrue((out_dir / "ai_handoff_report.json").exists())
+            self.assertTrue((out_dir / "shield_comparison.csv").exists())
             parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
             self.assertEqual(parsed["meta"]["suite"], "full")
+            # Confirm n_seeds_override=2 was honored even when cfg.n_seeds=1
+            fin_rows = [r for r in parsed["model_comparison"] if r["variant"] == "baseline_prod_85f"]
+            self.assertEqual(fin_rows[0]["n_seeds"], 2)
             md_txt = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
             self.assertIn("[AI_HANDOFF_BEGIN]", md_txt)
-            self.assertIn("monthly_strong_reg_plus_ridge", md_txt)
-            self.assertIn("half_ma60_plus_top20_hold10d", md_txt)
-            self.assertIn("Top Combined Candidate", md_txt)
+            self.assertIn("Standalone Macro ETF Shield Comparison", md_txt)
+            self.assertIn("strict_exit_top20_hold10d__energy_wk1", md_txt)
+            self.assertIn("Final Go-Live Championship Scorecard", md_txt)
 
     def test_refit_boundaries_zero_tail_slice_parity_drift(self) -> None:
         dates = pd.date_range("2018-01-02", periods=1100, freq="B", tz="UTC")

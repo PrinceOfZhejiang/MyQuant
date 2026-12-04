@@ -7,7 +7,7 @@ high-signal Markdown + JSON handoff reports with zero plotting dependencies.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import gc
 import json
@@ -27,6 +27,7 @@ from myquant.equities.config import (
     DEFAULT_EQUITY_OUTPUT_DIR,
     DEFAULT_MACRO_ETF_DIR,
     FeatureSet,
+    ShieldPool,
     SmallCapMLConfig,
 )
 from myquant.equities.features import (
@@ -142,11 +143,12 @@ class ModelExperimentSpec:
     ridge_alpha: float = 5000.0
     ridge_weight: float = 0.15
     source_model_name: str = "baseline_prod_85f"
+    n_seeds_override: int | None = None
 
 
 @dataclass(frozen=True)
 class AblationExperimentSpec:
-    """Declarative specification for a regime-switch or execution ablation."""
+    """Declarative specification for a regime-switch, ETF shield, or execution ablation."""
 
     name: str
     description: str
@@ -166,26 +168,45 @@ class AblationExperimentSpec:
     strict_exit_ma20_mult: float = 1.010
     strict_exit_breadth_min: float = 0.50
     strict_exit_confirm_days: int = 2
+    shield_pool: ShieldPool | None = None
+    shield_rebal_weeks: int | None = None
+    shield_week_phase: int = 0
     is_stress_test: bool = False
 
 
-# Round-2 focused high-signal model experiments (only 4 tree fits -> 8 evaluated models)
+# Round-3 Championship Finals (exact production n_seeds=2 head-to-head across the top 3 models)
 DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ModelExperimentSpec(
         name="baseline_prod_85f",
-        description="Production 85-feature 3-tree Probit ensemble (480d window, 2m refit).",
+        description="Production 85-feature 3-tree Probit ensemble (480d window, 2m refit, n_seeds=2).",
         kind="three_tree",
         feature_set="extended",
+        n_seeds_override=2,
+    ),
+    ModelExperimentSpec(
+        name="stronger_regularization",
+        description="Bi-monthly strong regularization shallow trees (480d window, 2m refit, n_seeds=2).",
+        kind="three_tree",
+        feature_set="extended",
+        refit_months=2,
+        lgbm_params=STRONG_REG_LGBM_PARAMS,
+        et_params=STRONG_REG_ET_PARAMS,
+        n_seeds_override=2,
     ),
     ModelExperimentSpec(
         name="monthly_strong_reg_85f",
-        description="Monthly refit + strong regularization shallow trees (0.35/0.35/0.30).",
+        description="Monthly refit + strong regularization shallow trees (480d window, 1m refit, n_seeds=2).",
         kind="three_tree",
         feature_set="extended",
         refit_months=1,
         lgbm_params=STRONG_REG_LGBM_PARAMS,
         et_params=STRONG_REG_ET_PARAMS,
+        n_seeds_override=2,
     ),
+)
+
+# All prior round-1 / round-2 model specs retained so --models stays 100% backward-compatible
+EXTRA_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ModelExperimentSpec(
         name="monthly_strong_reg_low_cls_85f",
         description="Reuse monthly strong-reg trees with reduced classifier weight (0.45/0.45/0.10).",
@@ -196,7 +217,7 @@ DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ),
     ModelExperimentSpec(
         name="monthly_strong_reg_reg_only_85f",
-        description="Reuse monthly strong-reg trees dropping weak classifier entirely (0.50/0.50/0.00).",
+        description="Reuse monthly strong-reg trees dropping classifier (0.50/0.50/0.00).",
         kind="reweight_submodels",
         feature_set="extended",
         source_model_name="monthly_strong_reg_85f",
@@ -246,10 +267,6 @@ DEFAULT_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
         ridge_alpha=5000.0,
         ridge_weight=0.20,
     ),
-)
-
-# Round-1 legacy model specs kept registered so --models remains 100% backward-compatible
-EXTRA_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ModelExperimentSpec(
         name="core_64f_ensemble",
         description="Core 64-feature 3-tree ensemble (480d window, 2m refit).",
@@ -263,14 +280,6 @@ EXTRA_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
         feature_set="extended",
         train_window=720,
         half_life=360.0,
-    ),
-    ModelExperimentSpec(
-        name="stronger_regularization",
-        description="Shallower trees with stronger L2 regularization (480d window, 2m refit).",
-        kind="three_tree",
-        feature_set="extended",
-        lgbm_params=STRONG_REG_LGBM_PARAMS,
-        et_params=STRONG_REG_ET_PARAMS,
     ),
     ModelExperimentSpec(
         name="monthly_refit_1m",
@@ -297,11 +306,159 @@ EXTRA_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
     ),
 )
 
-# Round-2 targeted ablations: preserve fast_exit, surgically fix BEAR_SHIELD -> NORMAL_EQUITY whipsaws
+# Unified benchmark execution framework used for fair head-to-head model ranking in Section 3
+FINALS_BENCHMARK_ABLATION = AblationExperimentSpec(
+    name="strict_exit_top20_hold10d__energy_wk2_p0",
+    description="Strict 2d MA20 bear exit + Top-20 / 10d min-hold + domestic_plus_energy bi-weekly phase 0.",
+    top_k=20,
+    sell_buffer_k=120,
+    min_hold_days=10,
+    max_ind_weight=0.25,
+    strict_bear_exit=True,
+    strict_exit_ma20_mult=1.010,
+    strict_exit_breadth_min=0.50,
+    strict_exit_confirm_days=2,
+    shield_pool="domestic_plus_energy",
+    shield_rebal_weeks=2,
+    shield_week_phase=0,
+)
+
+# Round-3 Championship Finals ablations: ETF shield stability + parameter neighborhood robustness
 DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="prod_binary_switch",
-        description="Production baseline: binary 0/100 switch, top_k=15, min_hold=5d, 8 bps slippage.",
+        description="Old live baseline: binary 0/100 switch, top_k=15, min_hold=5d, energy wk2 phase 0.",
+    ),
+    FINALS_BENCHMARK_ABLATION,
+    AblationExperimentSpec(
+        name="strict_exit_top20_hold10d__energy_wk2_p1",
+        description="Same as benchmark but bi-weekly phase 1 (measures odd/even week luck variance).",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=2,
+        shield_week_phase=1,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_top20_hold10d__energy_wk1",
+        description="Eliminate odd/even week phase variance via weekly macro ETF rebalance (rebal_weeks=1).",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_top20_hold10d__core_wk1",
+        description="Drop Energy Chemical ETF (domestic_core) + weekly macro ETF rebalance.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_core",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_top20_hold10d__core_wk2_p0",
+        description="Drop Energy Chemical ETF (domestic_core) + bi-weekly rebalance phase 0.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_core",
+        shield_rebal_weeks=2,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_top20_hold10d__bond_gold",
+        description="Ultra-defensive bond_gold_trend shield (70% 10Y Treasury + 30% trend Gold).",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="bond_gold_trend",
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_top20_hold8d__energy_wk1",
+        description="Neighborhood robustness check: min_hold_days=8 (vs 10) + energy weekly shield.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=8,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_top25_hold10d__energy_wk1",
+        description="Neighborhood robustness check: top_k=25, sell_buffer_k=140 + energy weekly shield.",
+        top_k=25,
+        sell_buffer_k=140,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+    ),
+    AblationExperimentSpec(
+        name="strict_exit_confirm3d_top20__energy_wk1",
+        description="Neighborhood robustness check: 3-day MA20 bear-exit confirmation (vs 2d).",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=3,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+    ),
+)
+
+EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
+    AblationExperimentSpec(
+        name="strict_exit_plus_top20_hold10d",
+        description="Alias for strict 2d MA20 bear exit + Top-20 / 10d min-hold.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
     ),
     AblationExperimentSpec(
         name="half_below_ma60",
@@ -311,7 +468,7 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     ),
     AblationExperimentSpec(
         name="strict_ma20_exit_2d",
-        description="Tighten BEAR->NORMAL exit (2 consecutive days >1.01*MA20 & breadth>=50%); keep fast_exit instant.",
+        description="Tighten BEAR->NORMAL exit (2 consecutive days >1.01*MA20 & breadth>=50%).",
         strict_bear_exit=True,
         strict_exit_ma20_mult=1.010,
         strict_exit_breadth_min=0.50,
@@ -319,18 +476,8 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     ),
     AblationExperimentSpec(
         name="selective_gradual_2d",
-        description="Ramp NORMAL_EQUITY re-entry over 2 days while keeping BEAR_LIQ_FAST_EXIT instant 100%.",
+        description="Ramp NORMAL_EQUITY re-entry over 2 days while keeping fast_exit instant 100%.",
         selective_reentry_ramp_days=2,
-    ),
-    AblationExperimentSpec(
-        name="half_ma60_plus_strict_exit",
-        description="Combine MA60 50% trend cap with strict 2-day MA20 bear exit; fast_exit stays instant 100%.",
-        half_below_ma60=True,
-        below_ma60_cap=0.50,
-        strict_bear_exit=True,
-        strict_exit_ma20_mult=1.010,
-        strict_exit_breadth_min=0.50,
-        strict_exit_confirm_days=2,
     ),
     AblationExperimentSpec(
         name="diversified_top20_hold10d",
@@ -350,31 +497,6 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         min_hold_days=10,
         max_ind_weight=0.25,
     ),
-    AblationExperimentSpec(
-        name="strict_exit_plus_top20_hold10d",
-        description="Combine strict 2-day MA20 bear exit + diversified Top-20 / 10d min-hold.",
-        strict_bear_exit=True,
-        strict_exit_ma20_mult=1.010,
-        strict_exit_breadth_min=0.50,
-        strict_exit_confirm_days=2,
-        top_k=20,
-        sell_buffer_k=120,
-        min_hold_days=10,
-        max_ind_weight=0.25,
-    ),
-    AblationExperimentSpec(
-        name="stress_slippage_20bps_top20",
-        description="Cost stress test (20 bps one-way slippage) on diversified Top-20 / 10d min-hold.",
-        top_k=20,
-        sell_buffer_k=120,
-        min_hold_days=10,
-        max_ind_weight=0.25,
-        slippage_bps=20.0,
-        is_stress_test=True,
-    ),
-)
-
-EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="fast_exit_confirm_2d",
         description="Require 2 consecutive days of margin fast-exit signal before overriding bear shield.",
@@ -662,11 +784,73 @@ class ResearchContext:
     breadth_ma20: np.ndarray
     sc_ew_ret5: np.ndarray
     ld_ratio: np.ndarray
+    shield_cache: dict[tuple[str, int, int], tuple[np.ndarray, float]] = field(default_factory=dict)
     X_ext: PackedFeatureMatrix | None = None
     X_core: PackedFeatureMatrix | None = None
     bind_tgts: dict[int, np.ndarray] = field(default_factory=dict)
     tgt_o10: np.ndarray | None = None
     ind_o10: np.ndarray | None = None
+
+
+def get_cached_shield_return(
+    ctx: ResearchContext,
+    *,
+    shield_pool: ShieldPool | None = None,
+    rebal_weeks: int | None = None,
+    week_phase: int = 0,
+) -> tuple[np.ndarray, float]:
+    """Return `(sh_ret_eval, switch_cost_bps)` for any macro ETF shield variant (cached)."""
+    pool = shield_pool or ctx.cfg.shield_pool
+    rw = rebal_weeks if rebal_weeks is not None else ctx.cfg.shield_rebal_weeks
+    phase = 0 if pool == "bond_gold_trend" else (int(week_phase) % max(1, int(rw)))
+    key = (str(pool), int(rw), int(phase))
+    if key not in ctx.shield_cache:
+        sh_cfg = replace(ctx.cfg, shield_pool=pool, shield_rebal_weeks=rw)
+        sh_ret_all, _, _ = build_macro_shield(ctx.all_dates, sh_cfg, week_phase=phase)
+        ctx.shield_cache[key] = (sh_ret_all[ctx.eval_mask], sh_cfg.effective_shield_cost_bps)
+    return ctx.shield_cache[key]
+
+
+def audit_macro_etf_shields(ctx: ResearchContext) -> list[dict[str, Any]]:
+    """Standalone comparison of macro ETF shield pools, rebalance frequencies, and week phases."""
+    specs: list[tuple[str, ShieldPool, int, int]] = [
+        ("domestic_plus_energy__wk2_p0", "domestic_plus_energy", 2, 0),
+        ("domestic_plus_energy__wk2_p1", "domestic_plus_energy", 2, 1),
+        ("domestic_plus_energy__wk1", "domestic_plus_energy", 1, 0),
+        ("domestic_core__wk2_p0", "domestic_core", 2, 0),
+        ("domestic_core__wk1", "domestic_core", 1, 0),
+        ("bond_gold_trend", "bond_gold_trend", 2, 0),
+    ]
+    rows: list[dict[str, Any]] = []
+    for label, pool, rw, phase in specs:
+        sh_cfg = replace(ctx.cfg, shield_pool=pool, shield_rebal_weeks=rw)
+        sh_ret_all, _, ann_to = build_macro_shield(ctx.all_dates, sh_cfg, week_phase=phase)
+        sh_eval = sh_ret_all[ctx.eval_mask]
+        ctx.shield_cache[(str(pool), int(rw), 0 if pool == "bond_gold_trend" else phase)] = (
+            sh_eval,
+            sh_cfg.effective_shield_cost_bps,
+        )
+        s = pd.Series(sh_eval, index=ctx.eval_dates)
+        m_full = compute_perf_summary(s, ctx.cfg.trading_days_per_year)
+        m_oos = compute_perf_summary(s.iloc[ctx.oos_slice], ctx.cfg.trading_days_per_year) if np.any(ctx.oos_slice) else {}
+        m_1y = compute_perf_summary(s.iloc[ctx.recent_1y_slice], ctx.cfg.trading_days_per_year)
+        yr = compute_yearly_returns(s)
+        y_latest = float(yr.iloc[-1]) if not yr.empty else float("nan")
+        rows.append(
+            {
+                "shield_variant": label,
+                "full_cagr_pct": m_full.get("CAGR%"),
+                "full_sharpe": m_full.get("Sharpe"),
+                "full_mdd_pct": m_full.get("MDD%"),
+                "oos_cagr_pct": m_oos.get("CAGR%"),
+                "oos_sharpe": m_oos.get("Sharpe"),
+                "oos_mdd_pct": m_oos.get("MDD%"),
+                "rec1y_ret_pct": m_1y.get("Total%"),
+                "latest_yr_pct": round(y_latest, 2) if np.isfinite(y_latest) else None,
+                "ann_turnover": round(float(ann_to), 2),
+            }
+        )
+    return rows
 
 
 def build_research_context(
@@ -864,6 +1048,7 @@ def build_research_context(
     )
     sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
     sh_ret_eval = sh_ret_all[eval_mask]
+    default_sh_key = (str(cfg.shield_pool), int(cfg.shield_rebal_weeks), 0)
 
     del panel_data
     gc.collect()
@@ -897,6 +1082,7 @@ def build_research_context(
         breadth_ma20=breadth,
         sc_ew_ret5=sc_ew_ret5,
         ld_ratio=ld_rat,
+        shield_cache={default_sh_key: (sh_ret_eval, cfg.effective_shield_cost_bps)},
         X_ext=X_ext,
         X_core=X_core,
         bind_tgts=bind_tgts,
@@ -979,7 +1165,6 @@ def audit_regime_and_switches(
                 }
             )
 
-    # Check A: tail_days=760 refit boundary parity drift over recent 60 sessions
     tail_refit_mismatch = 0
     tail_refit_checked = min(60, max(0, len(ctx.all_dates) - 760))
     for offset in range(tail_refit_checked):
@@ -991,7 +1176,6 @@ def audit_regime_and_switches(
         if str(d_full[rf_full[-2]].date()) != str(d_tail[rf_tail[-2]].date()):
             tail_refit_mismatch += 1
 
-    # Check B: macro ETF shield live-vs-backtest consistency over recent 30 sessions
     etf_drift_days = 0
     etf_max_l1 = 0.0
     etf_checked = 0
@@ -1315,7 +1499,6 @@ def evaluate_score_strategy(
 
     if ab.half_below_ma60:
         below_ma60 = np.isfinite(ctx.sc_ew_ma60) & (ctx.sc_ew_nav < ctx.sc_ew_ma60)
-        # Keep fast-exit ignition unrestricted at 100%; cap ordinary below-MA60 bounces
         is_fast_exit_active = bear_mask_eff & fe_mask
         cap_mask = below_ma60 & (~is_fast_exit_active)
         raw_sc = np.sum(w_scaled, axis=1)
@@ -1358,11 +1541,17 @@ def evaluate_score_strategy(
     eq_res = simulate_exposures(ctx.panel_eval, w_scaled[ctx.eval_mask], sim_cfg, name=name)
     eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
     eq_open_lev = eq_res.portfolio["open_leverage"].to_numpy(dtype=np.float64)
+    sh_ret_eval, sh_cost_bps = get_cached_shield_return(
+        ctx,
+        shield_pool=ab.shield_pool,
+        rebal_weeks=ab.shield_rebal_weeks,
+        week_phase=ab.shield_week_phase,
+    )
     tot_ret = overlay_idle_cash_with_etf(
         eq_ret,
         eq_open_lev,
-        ctx.sh_ret_eval,
-        cfg.effective_shield_cost_bps,
+        sh_ret_eval,
+        sh_cost_bps,
         aligned_at_open=True,
     )
     tot_s = pd.Series(tot_ret, index=ctx.eval_dates)
@@ -1478,8 +1667,9 @@ def train_model_experiment(
     X_mat = ctx.X_ext if spec.feature_set == "extended" else ctx.X_core
     cache = cached_scores if cached_scores is not None else {}
     sub_cache = submodel_cache if submodel_cache is not None else {}
+    eff_seeds = int(spec.n_seeds_override) if spec.n_seeds_override is not None else int(ctx.cfg.n_seeds)
     t0 = time.time()
-    extra_meta: dict[str, Any] = {}
+    extra_meta: dict[str, Any] = {"n_seeds": eff_seeds}
 
     if spec.kind == "ridge":
         sc = run_walkforward_ridge(
@@ -1543,13 +1733,14 @@ def train_model_experiment(
             cache[ridge_cache_key], ctx.univ.smallcap_pool
         )
     elif spec.name == "baseline_prod_85f" and not (spec.lgbm_params or spec.et_params or spec.cls_params):
+        cfg_eff = replace(ctx.cfg, n_seeds=eff_seeds)
         ens = train_smallcap_ml_ensemble(
             X_mat,
             ctx.univ.smallcap_pool,
             ctx.bind_tgts,
             ctx.univ.vol_20,
             ctx.all_dates,
-            ctx.cfg,
+            cfg_eff,
             predict_start_idx=0,
             verbose=verbose,
         )
@@ -1598,7 +1789,7 @@ def train_model_experiment(
             refit_months=spec.refit_months,
             train_window=spec.train_window,
             half_life=spec.half_life,
-            n_seeds=ctx.cfg.n_seeds,
+            n_seeds=eff_seeds,
             extra_trees=False,
             num_threads=ctx.cfg.num_threads,
             tag=f"{spec.name}_lgbm",
@@ -1621,7 +1812,7 @@ def train_model_experiment(
             refit_months=spec.refit_months,
             train_window=spec.train_window,
             half_life=spec.half_life,
-            n_seeds=ctx.cfg.n_seeds,
+            n_seeds=eff_seeds,
             extra_trees=True,
             num_threads=ctx.cfg.num_threads,
             tag=f"{spec.name}_et",
@@ -1644,7 +1835,7 @@ def train_model_experiment(
             refit_months=spec.refit_months,
             train_window=spec.train_window,
             half_life=spec.half_life,
-            n_seeds=ctx.cfg.n_seeds,
+            n_seeds=eff_seeds,
             extra_trees=True,
             num_threads=ctx.cfg.num_threads,
             tag=f"{spec.name}_cls",
@@ -1667,7 +1858,7 @@ def train_model_experiment(
     elapsed = round(time.time() - t0, 1)
     extra_meta["elapsed_sec"] = elapsed
     if verbose:
-        print(f"  [Model] {spec.name} finished in {elapsed:.1f}s", flush=True)
+        print(f"  [Model] {spec.name} (seeds={eff_seeds}) finished in {elapsed:.1f}s", flush=True)
     return sc, extra_meta
 
 
@@ -1703,7 +1894,7 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         ),
         (
             f"- eval_window: `{meta['eval_start']} .. {meta['eval_end']}` | is_end: `{meta['is_end']}` | "
-            f"n_seeds: `{meta['n_seeds']}` | elapsed_sec: `{meta['elapsed_sec']}`"
+            f"default_n_seeds: `{meta['n_seeds']}` | elapsed_sec: `{meta['elapsed_sec']}`"
         ),
         "",
     ]
@@ -1731,85 +1922,66 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
     reg = report.get("regime_audit")
     if reg:
         rs = reg["summary"]
-        lines.append("## 1. Regime Switch & Consistency Audit")
+        lines.append("## 1. Regime Switch, Consistency & Standalone ETF Shield Audit")
         lines.append(
             f"- switches: `{rs['total_switches']}` (`{rs['switches_per_year']}/yr`) | "
             f"median_spell: `{rs['median_spell_days']}d` | "
             f"whipsaw_le3d: `{rs['whipsaw_spells_le3d']}` (`{rs['whipsaw_share_pct']}%`)"
         )
-        lines.append(f"- regime_time_share_pct: `{json.dumps(rs['regime_time_share_pct'], ensure_ascii=False)}`")
         lines.append(
             f"- consistency_checks: tail760_refit_drift=`{rs['tail760_refit_drift_days']}/{rs['tail760_refit_checked_days']}` days | "
             f"etf_rebal_lastday_drift=`{rs['etf_rebal_lastday_drift_days']}/{rs['etf_rebal_checked_days']}` days "
             f"(max_L1=`{rs['etf_rebal_max_l1_pct']}%`)"
         )
         lines.append("")
-        lines.append("### Recent 20 Trading Days Regime Triggers")
+        lines.append("### Recent 10 Trading Days Regime Triggers")
         lines.append(
             _df_to_markdown_table(
-                reg["recent_regime_rows"][-20:],
+                reg["recent_regime_rows"][-10:],
                 [
                     "date",
                     "regime",
                     "eq_scale",
                     "in_bear",
                     "fast_exit",
-                    "frozen_liq",
                     "sc_vs_ma20_pct",
                     "sc_vs_ma60_pct",
                     "breadth_pct",
                     "mbuy_z",
-                    "margin_chg20_pct",
                     "sc_ret1d_pct",
                 ],
             )
         )
         lines.append("")
-        if reg.get("reentry_by_trigger"):
-            lines.append("### ETF -> Equity Re-Entry Forward Small-Cap Return by Trigger")
-            lines.append(_df_to_markdown_table(reg["reentry_by_trigger"]))
-            lines.append("")
-        if reg.get("recent_whipsaws"):
-            lines.append("### Recent Short Whipsaw Spells (<= 3 Trading Days)")
-            lines.append(_df_to_markdown_table(reg["recent_whipsaws"][-10:]))
-            lines.append("")
+
+    shields = report.get("shield_audit")
+    if shields:
+        lines.append("### Standalone Macro ETF Shield Comparison (Pure Defensive Leg)")
+        lines.append(_df_to_markdown_table(shields))
+        lines.append("")
 
     feat = report.get("feature_audit")
     if feat:
-        lines.append("## 2. Feature Health & Importance Audit")
+        lines.append("## 2. Feature Health Summary")
         lines.append(f"- total_features: `{feat['n_features']}` | recent_60d_anomalies: `{feat['n_anomalies']}`")
         if feat.get("anomalies"):
-            lines.append("### Detected Feature Anomalies (Last 60d)")
             lines.append(
                 _df_to_markdown_table(
                     feat["anomalies"],
                     ["feature", "group", "nan_full_pct", "nan_rec60_pct", "nan_spike_pct", "std_rec60"],
                 )
             )
-        lines.append("### Top 12 Features by Latest Gain Share")
-        lines.append(
-            _df_to_markdown_table(
-                feat["top_gain_features"][:12],
-                ["feature", "group", "avg_gain_pct", "rec2y_o10_ic_pct", "rec2y_o10_ir", "nan_rec60_pct"],
-            )
-        )
-        lines.append("### Bottom 8 Features by Recent 2Y O10 RankIC")
-        lines.append(
-            _df_to_markdown_table(
-                feat["bottom_ic_features"][:8],
-                ["feature", "group", "avg_gain_pct", "rec2y_o10_ic_pct", "rec2y_o10_ir", "nan_rec60_pct"],
-            )
-        )
         lines.append("")
 
     models = report.get("model_comparison")
     if models:
-        lines.append("## 3. Model Training & Architecture Comparison (Sorted by OOS Sharpe)")
+        lines.append("## 3. Finals Model Comparison (Evaluated Under Unified Strict-Exit Top-20 Framework)")
         lines.append(
             _df_to_markdown_table(
                 models,
                 [
                     "variant",
+                    "n_seeds",
                     "full_cagr_pct",
                     "full_sharpe",
                     "full_mdd_pct",
@@ -1828,19 +2000,13 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         base_detail = report.get("baseline_detail") or {}
         if base_detail.get("submodel_ic"):
             lines.append("")
-            lines.append("### Baseline Sub-Model O10 RankIC Breakdown")
+            lines.append("### Baseline (n_seeds=2) Sub-Model O10 RankIC Breakdown")
             lines.append(_df_to_markdown_table(base_detail["submodel_ic"]))
-        if base_detail.get("yearly_returns"):
-            lines.append("")
-            lines.append(f"- baseline_yearly_returns_pct: `{json.dumps(base_detail['yearly_returns'])}`")
-        if base_detail.get("quarterly_ic"):
-            q_items = list(base_detail["quarterly_ic"].items())[-12:]
-            lines.append(f"- baseline_recent_12q_o10_ic_pct: `{json.dumps(dict(q_items))}`")
         lines.append("")
 
     abls = report.get("ablation_comparison")
     if abls:
-        lines.append("## 4. Regime Switch & Portfolio Execution Ablations")
+        lines.append("## 4. Macro ETF Shield, Bear Exit & Neighborhood Robustness Ablations")
         lines.append(
             _df_to_markdown_table(
                 abls,
@@ -1864,9 +2030,9 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
 
     cand = report.get("candidate_summary")
     if cand:
-        lines.append("## 5. Top Combined Candidate (Best Model + Best Non-Stress Ablation)")
+        lines.append("## 5. Final Go-Live Championship Scorecard (All Finalist Models x Best Execution + 20 bps Stress)")
         lines.append(
-            f"- best_model: `{cand['best_model']}` | best_ablation: `{cand['best_ablation']}`"
+            f"- champion_model: `{cand['best_model']}` | best_ablation: `{cand['best_ablation']}`"
         )
         lines.append(
             _df_to_markdown_table(
@@ -1887,11 +2053,13 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
                 ],
             )
         )
-        if cand.get("yearly_returns"):
-            lines.append(f"- candidate_yearly_returns_pct: `{json.dumps(cand['yearly_returns'])}`")
+        if cand.get("yearly_returns_by_model"):
+            lines.append("")
+            for m_nm, yr_map in cand["yearly_returns_by_model"].items():
+                lines.append(f"- yearly_returns_pct[{m_nm}]: `{json.dumps(yr_map)}`")
         if cand.get("quarterly_ic"):
             q_items = list(cand["quarterly_ic"].items())[-12:]
-            lines.append(f"- candidate_recent_12q_o10_ic_pct: `{json.dumps(dict(q_items))}`")
+            lines.append(f"- champion_recent_12q_o10_ic_pct: `{json.dumps(dict(q_items))}`")
         lines.append("")
 
     lines.append("[AI_HANDOFF_END]")
@@ -1940,6 +2108,7 @@ def run_strategy_research(
 
     paper_ledgers = inspect_paper_ledgers(cfg.equity_data_dir)
     regime_audit = audit_regime_and_switches(ctx)
+    shield_audit = audit_macro_etf_shields(ctx)
     feature_audit = audit_features_and_health(ctx) if need_features else None
 
     model_scores: dict[str, np.ndarray] = {}
@@ -1970,7 +2139,8 @@ def run_strategy_research(
                 verbose=verbose,
             )
             model_scores[m_name] = sc
-            ev = evaluate_score_strategy(ctx, sc, name=m_name)
+            ev = evaluate_score_strategy(ctx, sc, name=m_name, ablation=FINALS_BENCHMARK_ABLATION)
+            ev["summary"]["n_seeds"] = extra_meta.get("n_seeds")
             ev["summary"]["elapsed_sec"] = extra_meta.get("elapsed_sec")
             model_evals[m_name] = ev
             if m_name == "baseline_prod_85f":
@@ -1987,6 +2157,17 @@ def run_strategy_research(
         reverse=True,
     )
 
+    # Also include old production baseline row for direct visual reference
+    if "baseline_prod_85f" in model_scores:
+        ev_old = evaluate_score_strategy(
+            ctx,
+            model_scores["baseline_prod_85f"],
+            name="old_live_baseline_ref",
+            ablation=ABLATION_EXPERIMENT_MAP["prod_binary_switch"],
+        )
+        ev_old["summary"]["n_seeds"] = model_evals["baseline_prod_85f"]["summary"].get("n_seeds")
+        model_comp_rows.append(ev_old["summary"])
+
     ablation_rows: list[dict[str, Any]] = []
     candidate_summary: dict[str, Any] | None = None
     if suite in ("ablations", "full"):
@@ -2000,47 +2181,70 @@ def run_strategy_research(
         else:
             selected_abls = [spec.name for spec in DEFAULT_ABLATION_EXPERIMENTS]
 
-        base_key = "baseline_prod_85f" if "baseline_prod_85f" in model_scores else next(iter(model_scores))
-        base_sc = model_scores[base_key]
+        # Run ablations on the top-ranked finalist model so ETF shield & neighborhood tuning matches final model
+        ranked_models = [r["variant"] for r in model_comp_rows if r["variant"] in model_scores]
+        primary_model = ranked_models[0] if ranked_models else next(iter(model_scores))
+        primary_sc = model_scores[primary_model]
+
         ablation_evals: dict[str, dict[str, Any]] = {}
         for a_name in selected_abls:
             a_spec = ABLATION_EXPERIMENT_MAP[a_name]
-            ev = evaluate_score_strategy(ctx, base_sc, name=a_name, ablation=a_spec)
+            ev = evaluate_score_strategy(ctx, primary_sc, name=a_name, ablation=a_spec)
             ablation_evals[a_name] = ev
             ablation_rows.append(ev["summary"])
 
-        # Combine best model with best non-stress ablation + 20 bps slippage stress test
-        non_stress_abls = [
-            a_name for a_name in selected_abls if not ABLATION_EXPERIMENT_MAP[a_name].is_stress_test
+        # Pick best non-stress, non-legacy ablation (exclude prod_binary_switch & stress tests)
+        eligible_abls = [
+            a_name
+            for a_name in selected_abls
+            if (not ABLATION_EXPERIMENT_MAP[a_name].is_stress_test) and (a_name != "prod_binary_switch")
         ]
-        if model_comp_rows and non_stress_abls:
-            best_m = str(model_comp_rows[0]["variant"])
+        if not eligible_abls:
+            eligible_abls = [a_name for a_name in selected_abls if not ABLATION_EXPERIMENT_MAP[a_name].is_stress_test]
+
+        if ranked_models and eligible_abls:
             best_a = max(
-                non_stress_abls,
+                eligible_abls,
                 key=lambda k: float(ablation_evals[k]["summary"]["oos_sharpe"])
                 if ablation_evals[k]["summary"].get("oos_sharpe") is not None
                 else -1e9,
             )
             best_a_spec = ABLATION_EXPERIMENT_MAP[best_a]
-            combo_name = f"{best_m}__{best_a}"
-            ev_combo = evaluate_score_strategy(ctx, model_scores[best_m], name=combo_name, ablation=best_a_spec)
-            stress_spec = AblationExperimentSpec(
-                **{
-                    **asdict(best_a_spec),
-                    "name": f"{combo_name}__slip20bps",
-                    "slippage_bps": 20.0,
-                    "is_stress_test": True,
-                }
-            )
-            ev_stress = evaluate_score_strategy(
-                ctx, model_scores[best_m], name=stress_spec.name, ablation=stress_spec
-            )
+
+            scorecard_rows: list[dict[str, Any]] = []
+            yearly_by_model: dict[str, dict[str, float]] = {}
+            champ_eval: dict[str, Any] | None = None
+            champ_name = ranked_models[0]
+            best_oos_sh = -1e9
+
+            for m_nm in ranked_models:
+                ev_m = evaluate_score_strategy(
+                    ctx, model_scores[m_nm], name=f"{m_nm}__8bps", ablation=best_a_spec
+                )
+                stress_spec = AblationExperimentSpec(
+                    **{
+                        **asdict(best_a_spec),
+                        "name": f"{m_nm}__20bps",
+                        "slippage_bps": 20.0,
+                        "is_stress_test": True,
+                    }
+                )
+                ev_s = evaluate_score_strategy(ctx, model_scores[m_nm], name=stress_spec.name, ablation=stress_spec)
+                scorecard_rows.append(ev_m["summary"])
+                scorecard_rows.append(ev_s["summary"])
+                yearly_by_model[m_nm] = ev_m["yearly_returns"]
+                sh_val = float(ev_m["summary"].get("oos_sharpe") or -1e9)
+                if sh_val > best_oos_sh:
+                    best_oos_sh = sh_val
+                    champ_name = m_nm
+                    champ_eval = ev_m
+
             candidate_summary = {
-                "best_model": best_m,
+                "best_model": champ_name,
                 "best_ablation": best_a,
-                "rows": [ev_combo["summary"], ev_stress["summary"]],
-                "yearly_returns": ev_combo["yearly_returns"],
-                "quarterly_ic": ev_combo["quarterly_ic"],
+                "rows": scorecard_rows,
+                "yearly_returns_by_model": yearly_by_model,
+                "quarterly_ic": champ_eval["quarterly_ic"] if champ_eval else {},
             }
 
     elapsed_total = round(time.time() - t_start, 1)
@@ -2066,6 +2270,7 @@ def run_strategy_research(
         },
         "paper_ledgers": paper_ledgers,
         "regime_audit": reg_json,
+        "shield_audit": shield_audit,
         "feature_audit": feat_json,
         "model_comparison": model_comp_rows,
         "baseline_detail": baseline_detail,
@@ -2078,6 +2283,8 @@ def run_strategy_research(
         regime_audit["reentry_df"].to_csv(out_dir / "etf_to_equity_reentry_events.csv", index=False)
     if not regime_audit["spells_df"].empty:
         regime_audit["spells_df"].to_csv(out_dir / "regime_spell_durations.csv", index=False)
+    if shield_audit:
+        pd.DataFrame(shield_audit).to_csv(out_dir / "shield_comparison.csv", index=False)
     if feature_audit is not None:
         feature_audit["feature_df"].to_csv(out_dir / "feature_diagnostics.csv", index=False)
     if model_comp_rows:

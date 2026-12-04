@@ -312,6 +312,7 @@ def build_macro_etf_shield_weights(
     weighting: str = "ew",
     ma_w: int = 60,
     rebal_weeks: int = 2,
+    week_phase: int = 0,
     entry_prem_cap: float = 0.015,
     hold_prem_cap: float = 0.030,
 ) -> pd.DataFrame:
@@ -335,12 +336,13 @@ def build_macro_etf_shield_weights(
     # Monday-anchored absolute week index (invariant to slice start and year boundaries)
     anchor_monday = pd.Timestamp("2018-01-01")
     abs_wk = ((dates_naive.normalize() - anchor_monday).days // 7).to_numpy(dtype=np.int64)
+    phase = int(week_phase) % max(1, int(rebal_weeks))
     wk_ends = np.flatnonzero(abs_wk[:-1] != abs_wk[1:])
     rebal_days = np.zeros(n_t, dtype=bool)
     if len(wk_ends) > 0:
-        rebal_days[wk_ends[abs_wk[wk_ends] % rebal_weeks == 0]] = True
+        rebal_days[wk_ends[abs_wk[wk_ends] % rebal_weeks == phase]] = True
     # Trigger on the final session only if it is a scheduled Friday close (zero daily live drift)
-    if n_t > 0 and int(dates_naive[-1].weekday()) == 4 and (int(abs_wk[-1]) % rebal_weeks == 0):
+    if n_t > 0 and int(dates_naive[-1].weekday()) == 4 and (int(abs_wk[-1]) % rebal_weeks == phase):
         rebal_days[-1] = True
 
     anchor_bond = "511260.SH"
@@ -468,6 +470,8 @@ def overlay_idle_cash_with_etf(
 def build_macro_shield(
     dates: pd.DatetimeIndex,
     cfg: SmallCapMLConfig,
+    *,
+    week_phase: int = 0,
 ) -> tuple[np.ndarray, pd.DataFrame, float]:
     """Build macro ETF shield return series and daily weight table per `cfg`."""
     ret_tr, ret_oo, nav_df, prem_df, elig_df = load_macro_etf_panel(dates, etf_dir=cfg.macro_etf_dir)
@@ -501,6 +505,7 @@ def build_macro_shield(
         top_k=cfg.shield_top_k,
         hold_buf=cfg.shield_hold_buf,
         rebal_weeks=cfg.shield_rebal_weeks,
+        week_phase=week_phase,
         ma_w=cfg.shield_ma_window,
         entry_prem_cap=cfg.shield_entry_prem_cap,
         hold_prem_cap=cfg.shield_hold_prem_cap,
