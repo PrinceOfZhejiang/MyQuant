@@ -169,7 +169,7 @@ class AblationExperimentSpec:
     strict_exit_breadth_min: float = 0.50
     strict_exit_confirm_days: int = 2
     frozen_scale: float | None = None
-    frozen_confirm_days: int = 1
+    frozen_confirm_days: int | None = None
     rebalance_buffer: float | None = None
     equity_weighting: Literal["ew", "inv_vol"] = "ew"
     shield_pool: ShieldPool | None = None
@@ -313,7 +313,7 @@ EXTRA_MODEL_EXPERIMENTS: tuple[ModelExperimentSpec, ...] = (
 # Unified benchmark execution framework used for fair head-to-head model ranking
 FINALS_BENCHMARK_ABLATION = AblationExperimentSpec(
     name="strict_exit_top20_hold10d__energy_wk1",
-    description="Champion execution: strict 2d MA20 bear exit + Top-20 / 10d min-hold + domestic_plus_energy weekly.",
+    description="Prior half-cut baseline: strict 2d MA20 bear exit + Top-20 / 10d + 50% frozen half + weekly shield.",
     top_k=20,
     sell_buffer_k=120,
     min_hold_days=10,
@@ -322,18 +322,20 @@ FINALS_BENCHMARK_ABLATION = AblationExperimentSpec(
     strict_exit_ma20_mult=1.010,
     strict_exit_breadth_min=0.50,
     strict_exit_confirm_days=2,
+    frozen_scale=0.50,
+    frozen_confirm_days=1,
     shield_pool="domestic_plus_energy",
     shield_rebal_weeks=1,
     shield_week_phase=0,
 )
 
 # Final stability & friction sign-off showdown: 5 clean hold=10d candidates x [8 bps, 20 bps]
-# (all strictly binary or current half-cut, reusing 1 stronger_regularization n_seeds=2 model train).
+# (all strictly binary or prior half-cut, reusing 1 stronger_regularization n_seeds=2 model train).
 DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     FINALS_BENCHMARK_ABLATION,
     AblationExperimentSpec(
         name="strict_exit_top20_hold10d__energy_wk1__slip20bps",
-        description="Current production baseline (50% frozen half + EW) under 20 bps slippage stress.",
+        description="Prior half-cut baseline (50% frozen half + EW) under 20 bps slippage stress.",
         top_k=20,
         sell_buffer_k=120,
         min_hold_days=10,
@@ -342,6 +344,8 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         strict_exit_ma20_mult=1.010,
         strict_exit_breadth_min=0.50,
         strict_exit_confirm_days=2,
+        frozen_scale=0.50,
+        frozen_confirm_days=1,
         shield_pool="domestic_plus_energy",
         shield_rebal_weeks=1,
         shield_week_phase=0,
@@ -360,6 +364,7 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         strict_exit_breadth_min=0.50,
         strict_exit_confirm_days=2,
         frozen_scale=0.0,
+        frozen_confirm_days=1,
         shield_pool="domestic_plus_energy",
         shield_rebal_weeks=1,
         shield_week_phase=0,
@@ -376,6 +381,7 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         strict_exit_breadth_min=0.50,
         strict_exit_confirm_days=2,
         frozen_scale=0.0,
+        frozen_confirm_days=1,
         shield_pool="domestic_plus_energy",
         shield_rebal_weeks=1,
         shield_week_phase=0,
@@ -394,6 +400,7 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         strict_exit_breadth_min=0.50,
         strict_exit_confirm_days=2,
         frozen_scale=0.0,
+        frozen_confirm_days=1,
         equity_weighting="inv_vol",
         shield_pool="domestic_plus_energy",
         shield_rebal_weeks=1,
@@ -411,6 +418,7 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         strict_exit_breadth_min=0.50,
         strict_exit_confirm_days=2,
         frozen_scale=0.0,
+        frozen_confirm_days=1,
         equity_weighting="inv_vol",
         shield_pool="domestic_plus_energy",
         shield_rebal_weeks=1,
@@ -1517,6 +1525,7 @@ def build_research_context(
         mbuy_z = np.full(len(all_dates), np.nan, dtype=np.float64)
         margin_chg20 = np.full(len(all_dates), np.nan, dtype=np.float64)
 
+    frozen_liq_eff = confirm_consecutive_true(frozen_liq, cfg.liquidity_frozen_confirm_days)
     regime_labels: list[str] = []
     eq_scale = np.ones(len(all_dates), dtype=np.float64)
     for t in range(len(all_dates)):
@@ -1528,9 +1537,9 @@ def build_research_context(
             eq_scale[t] = 0.0
         elif in_bear[t] and bear_fast_exit[t]:
             regime_labels.append("BEAR_LIQ_FAST_EXIT")
-            eq_scale[t] = cfg.liquidity_frozen_scale if frozen_liq[t] else 1.0
-        elif frozen_liq[t]:
-            regime_labels.append("FROZEN_LIQ_HALF")
+            eq_scale[t] = cfg.liquidity_frozen_scale if frozen_liq_eff[t] else 1.0
+        elif frozen_liq_eff[t]:
+            regime_labels.append("FROZEN_LIQ_SHIELD" if cfg.liquidity_frozen_scale <= 0.0 else "FROZEN_LIQ_HALF")
             eq_scale[t] = cfg.liquidity_frozen_scale
         else:
             regime_labels.append("NORMAL_EQUITY")
@@ -1543,7 +1552,7 @@ def build_research_context(
             "eq_scale": eq_scale,
             "in_bear": in_bear,
             "fast_exit": bear_fast_exit,
-            "frozen_liq": frozen_liq,
+            "frozen_liq": frozen_liq_eff,
             "is_april": is_april,
             "sc_vs_ma20_pct": np.round((sc_ew_nav / sc_ew_ma20 - 1.0) * 100.0, 2),
             "sc_vs_ma60_pct": np.round((sc_ew_nav / sc_ew_ma60 - 1.0) * 100.0, 2),
@@ -2025,9 +2034,14 @@ def evaluate_score_strategy(
         if ab.use_fast_exit
         else np.zeros_like(ctx.bear_fast_exit, dtype=bool)
     )
+    frozen_confirm = (
+        ab.frozen_confirm_days
+        if ab.frozen_confirm_days is not None
+        else cfg.liquidity_frozen_confirm_days
+    )
     frozen_mask = (
-        confirm_consecutive_true(ctx.frozen_liq, ab.frozen_confirm_days)
-        if ab.frozen_confirm_days > 1
+        confirm_consecutive_true(ctx.frozen_liq, frozen_confirm)
+        if frozen_confirm > 1
         else ctx.frozen_liq
     )
     w_scaled = apply_regime_state_machine(

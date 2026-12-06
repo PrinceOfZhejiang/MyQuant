@@ -25,6 +25,7 @@ BJT = timezone(timedelta(hours=8))
 REGIME_CARD_COLORS: dict[str, str] = {
     "NORMAL_EQUITY": "green",
     "BEAR_LIQ_FAST_EXIT": "blue",
+    "FROZEN_LIQ_SHIELD": "orange",
     "FROZEN_LIQ_HALF": "orange",
     "BEAR_SHIELD": "orange",
     "APRIL_SHIELD": "orange",

@@ -374,6 +374,7 @@ def generate_live_signals(
         capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
         capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
         frozen_z=cfg.liquidity_frozen_z,
+        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
     )
     is_april = np.asarray(dates.month == 4, dtype=bool)
 
@@ -450,7 +451,7 @@ def generate_live_signals(
     elif bool(in_bear[-1]) and bool(bear_fast_exit[-1]):
         regime_label = "BEAR_LIQ_FAST_EXIT"
     elif bool(frozen_liq[-1]):
-        regime_label = "FROZEN_LIQ_HALF"
+        regime_label = "FROZEN_LIQ_SHIELD" if cfg.liquidity_frozen_scale <= 0.0 else "FROZEN_LIQ_HALF"
     else:
         regime_label = "NORMAL_EQUITY"
 

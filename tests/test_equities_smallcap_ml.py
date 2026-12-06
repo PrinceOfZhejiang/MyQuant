@@ -1946,6 +1946,8 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertEqual(cfg.shield_pool, "domestic_plus_energy")
         self.assertEqual(cfg.shield_rebal_weeks, 1)
         self.assertAlmostEqual(cfg.rebalance_buffer, 0.020)
+        self.assertAlmostEqual(cfg.liquidity_frozen_scale, 0.0)
+        self.assertEqual(cfg.liquidity_frozen_confirm_days, 2)
         self.assertEqual((cfg.lgbm_max_depth, cfg.lgbm_num_leaves, cfg.lgbm_min_data_in_leaf, cfg.lgbm_n_rounds), (3, 8, 300, 90))
         self.assertAlmostEqual(cfg.lgbm_lambda_l2, 250.0)
         self.assertEqual((cfg.et_max_depth, cfg.et_num_leaves, cfg.et_min_data_in_leaf, cfg.et_n_rounds), (3, 10, 350, 110))
@@ -1954,6 +1956,28 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             SmallCapMLConfig(bear_exit_confirm_days=0)
         with self.assertRaises(ValueError):
             SmallCapMLConfig(shield_rebal_weeks=0)
+        with self.assertRaises(ValueError):
+            SmallCapMLConfig(liquidity_frozen_confirm_days=0)
+
+        # 1b. 2-day frozen liquidity confirmation rejects 1-day dips and preserves margin_lag1 shift
+        from myquant.equities import compute_liquidity_regime_signals
+
+        n_m = 90
+        rng_m = np.random.default_rng(7)
+        m_bal = np.full(n_m, 1.5e12, dtype=np.float64)
+        m_buy = m_bal * (0.08 + rng_m.normal(0.0, 0.002, size=n_m))
+        m_buy[70] = m_bal[70] * 0.04  # 1-day dip -> must be filtered out when confirm_days=2
+        m_buy[78:80] = m_bal[78:80] * 0.04  # 2-day freeze -> triggers on day 79 only
+        _, fr_open = compute_liquidity_regime_signals(
+            n_m, mode="margin_open", margin_balance=m_bal, margin_buy=m_buy, z_window=60, min_periods=20, frozen_confirm_days=2
+        )
+        _, fr_lag1 = compute_liquidity_regime_signals(
+            n_m, mode="margin_lag1", margin_balance=m_bal, margin_buy=m_buy, z_window=60, min_periods=20, frozen_confirm_days=2
+        )
+        self.assertFalse(bool(fr_open[70]))
+        self.assertFalse(bool(fr_open[78]))
+        self.assertTrue(bool(fr_open[79]))
+        np.testing.assert_array_equal(fr_lag1[1:], fr_open[:-1])
 
         # 2. Production build_bear_regime_mask must reject 1-day MA20 dead-cat bounce and exit on day 2
         n = 15
@@ -2010,7 +2034,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertEqual(len(sells_b), 20)
         self.assertEqual([o["symbol"] for o in buys_b], ["511260.SH"])
 
-        # 4. Feishu daily signal card and after-close ledger card must display 22 rows without truncating at 20
+        # 4. Feishu daily signal card must support FROZEN_LIQ_SHIELD orange header and 22+ rows
         spec_fs = importlib.util.spec_from_file_location(
             "feishu_notifier_top20", root / "scripts" / "equities" / "feishu_notifier.py"
         )
@@ -2025,9 +2049,10 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             {"symbol": "518880.SH", "asset_class": "macro_etf", "target_weight": 0.20, "est_shares": 2000},
         ]
         card = fs.build_daily_signal_card(
-            {"signal_date": "2026-12-05", "regime": "FROZEN_LIQ_HALF", "equity_weight_sum": 0.5, "shield_weight_sum": 0.5},
+            {"signal_date": "2026-12-05", "regime": "FROZEN_LIQ_SHIELD", "equity_weight_sum": 0.0, "shield_weight_sum": 1.0},
             pd.DataFrame(rows_22),
         )
+        self.assertEqual(card["card"]["header"]["template"], "orange")
         card_txt = json.dumps(card, ensure_ascii=False)
         self.assertIn("511260.SH", card_txt)
         self.assertIn("518880.SH", card_txt)

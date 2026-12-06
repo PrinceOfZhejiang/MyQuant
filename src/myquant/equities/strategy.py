@@ -499,10 +499,15 @@ def run_smallcap_ml_backtest(
         capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
         capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
         frozen_z=cfg.liquidity_frozen_z,
+        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
     )
     is_april = np.asarray(all_dates.month == 4, dtype=bool)
     effective_bear = in_bear & (~bear_fast_exit)
-    active_eq = (~effective_bear) & ((~is_april) | (cfg.april_scale > 0.0))
+    active_eq = (
+        (~effective_bear)
+        & ((~is_april) | (cfg.april_scale > 0.0))
+        & ((~frozen_liq) | (cfg.liquidity_frozen_scale > 0.0))
+    )
     w_final = apply_regime_state_machine(
         w_topk,
         in_bear,

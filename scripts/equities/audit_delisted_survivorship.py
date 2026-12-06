@@ -1080,6 +1080,7 @@ def main() -> None:
             capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
             capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
             frozen_z=cfg.liquidity_frozen_z,
+            frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
         )
         sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
         sh_ret_eval = sh_ret_all[eval_mask]

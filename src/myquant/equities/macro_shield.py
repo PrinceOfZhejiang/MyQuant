@@ -228,6 +228,7 @@ def compute_liquidity_regime_signals(
     capitulation_margin_chg20: float = -0.05,
     capitulation_rebound_z: float = 0.5,
     frozen_z: float = -1.0,
+    frozen_confirm_days: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute strictly causal `(bear_fast_exit, frozen_liquidity)` A-share liquidity signals.
 
@@ -287,7 +288,15 @@ def compute_liquidity_regime_signals(
         & (z_arr > capitulation_rebound_z)
     )
     bear_fast_exit = ignite | cap_rebound
-    frozen_liquidity = np.isfinite(z_arr) & (z_arr < frozen_z)
+    frozen_raw = np.isfinite(z_arr) & (z_arr < frozen_z)
+    if frozen_confirm_days > 1:
+        frozen_liquidity = np.zeros(n_days, dtype=bool)
+        streak = 0
+        for t in range(n_days):
+            streak = (streak + 1) if frozen_raw[t] else 0
+            frozen_liquidity[t] = streak >= frozen_confirm_days
+    else:
+        frozen_liquidity = frozen_raw
     return bear_fast_exit, frozen_liquidity
 
 

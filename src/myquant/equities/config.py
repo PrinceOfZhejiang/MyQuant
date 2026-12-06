@@ -90,7 +90,8 @@ class SmallCapMLConfig:
     liquidity_capitulation_margin_chg20: float = -0.05
     liquidity_capitulation_rebound_z: float = 0.5
     liquidity_frozen_z: float = -1.0
-    liquidity_frozen_scale: float = 0.5
+    liquidity_frozen_scale: float = 0.0
+    liquidity_frozen_confirm_days: int = 2
 
     # Pure-domestic macro ETF defensive shield
     shield_pool: ShieldPool = "domestic_plus_energy"
@@ -155,6 +156,8 @@ class SmallCapMLConfig:
             raise ValueError("liquidity_z_window must be >= 20")
         if not (0.0 <= self.liquidity_frozen_scale <= 1.0):
             raise ValueError("liquidity_frozen_scale must lie in [0, 1]")
+        if self.liquidity_frozen_confirm_days < 1:
+            raise ValueError("liquidity_frozen_confirm_days must be >= 1")
         if self.shield_pool not in ("domestic_core", "domestic_plus_energy", "bond_gold_trend"):
             raise ValueError(f"Unsupported shield_pool: {self.shield_pool}")
         if self.shield_exec not in ("market_open", "tr_nav"):
