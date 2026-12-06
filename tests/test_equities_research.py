@@ -130,7 +130,7 @@ class TestStrategyResearchComponents(unittest.TestCase):
     def test_registries_and_cli_parsing(self) -> None:
         self.assertEqual(len(DEFAULT_MODEL_EXPERIMENTS), 1)
         self.assertEqual(DEFAULT_MODEL_EXPERIMENTS[0].name, "stronger_regularization")
-        self.assertEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 10)
+        self.assertEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 11)
         self.assertTrue(all(spec.n_seeds_override == 2 for spec in DEFAULT_MODEL_EXPERIMENTS))
         self.assertIn("baseline_prod_85f", MODEL_EXPERIMENT_MAP)
         self.assertIn("stronger_regularization", MODEL_EXPERIMENT_MAP)
@@ -140,8 +140,8 @@ class TestStrategyResearchComponents(unittest.TestCase):
         self.assertIn("strict_exit_top20_hold10d__energy_wk1", ABLATION_EXPERIMENT_MAP)
         self.assertIn("strict_exit_top20_hold10d__energy_wk1__slip20bps", ABLATION_EXPERIMENT_MAP)
         self.assertIn("no_frozen_half", ABLATION_EXPERIMENT_MAP)
-        self.assertIn("no_frozen_half__inv_vol", ABLATION_EXPERIMENT_MAP)
-        self.assertIn("no_frozen_half__slip20bps", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("frozen_full_shield", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("frozen_full_shield__smooth3_hold15d__inv_vol", ABLATION_EXPERIMENT_MAP)
         self.assertIn("confirm_2d_plus_gradual_3d", ABLATION_EXPERIMENT_MAP)
 
         args = research_cli.parse_args(
@@ -355,9 +355,9 @@ class TestStrategyResearchComponents(unittest.TestCase):
             )
             self.assertTrue(report["meta"]["focused_signoff"])
             self.assertEqual(len(report["model_comparison"]), 1)
-            self.assertEqual(len(report["ablation_comparison"]), 10)
-            # 10 variants + 1 equity_only reference row
-            self.assertEqual(len(report["ablation_yearly_table"]), 11)
+            self.assertEqual(len(report["ablation_comparison"]), 11)
+            # 11 variants + 1 equity_only reference row
+            self.assertEqual(len(report["ablation_yearly_table"]), 12)
             self.assertEqual(len(report["frozen_liquidity_audit"]), 4)
             self.assertIsNotNone(report["equity_leg_summary"])
             self.assertIsNone(report["feature_audit"])
@@ -374,13 +374,13 @@ class TestStrategyResearchComponents(unittest.TestCase):
             self.assertIn("is_mdd_pct", first_row)
             md_txt = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
             self.assertIn("[AI_HANDOFF_BEGIN]", md_txt)
-            self.assertIn("FROZEN_LIQ_HALF Causal Evidence Audit", md_txt)
             self.assertIn("Full-Period, In-Sample (IS), Blind OOS", md_txt)
             self.assertIn("Calendar-Year Returns Comparison", md_txt)
-            self.assertIn("no_frozen_half__inv_vol__slip20bps", md_txt)
+            self.assertIn("frozen_full_shield__smooth3_hold15d__inv_vol__slip20bps", md_txt)
             self.assertIn("__equity_only", md_txt)
             # Confirm redundant already-printed sections are omitted in focused sign-off mode
             self.assertNotIn("Standalone Macro ETF Shield Comparison", md_txt)
+            self.assertNotIn("FROZEN_LIQ_HALF Causal Evidence Audit", md_txt)
 
     def test_refit_boundaries_zero_tail_slice_parity_drift(self) -> None:
         dates = pd.date_range("2018-01-02", periods=1100, freq="B", tz="UTC")

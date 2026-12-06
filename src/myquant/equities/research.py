@@ -327,10 +327,189 @@ FINALS_BENCHMARK_ABLATION = AblationExperimentSpec(
     shield_week_phase=0,
 )
 
-# Focused structural research round: FROZEN_LIQ_HALF audit, drift-buffer friction,
-# causal inverse-vol equity weighting, and smoother holding period (all reusing 1 model train).
+# Focused structural follow-up round: full frozen-liquidity shield (0% equity), 3d smoothing +
+# 15d min-hold, causal inverse-vol Top-20 weighting, 12d/15d/18d plateau check, and 20 bps stress.
 DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     FINALS_BENCHMARK_ABLATION,
+    AblationExperimentSpec(
+        name="frozen_full_shield",
+        description="Cut equity exposure to 0% (100% macro ETF shield) on frozen liquidity days.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="frozen_full_shield_confirm2d",
+        description="Require 2 consecutive frozen-liquidity days before cutting equity exposure to 0%.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        frozen_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="smooth3_hold15d",
+        description="Keep FROZEN_LIQ_HALF (50%) + 3d score smoothing + 15d min-hold matching 10d-20d horizons.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=15,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="smooth3_hold15d__inv_vol",
+        description="Keep FROZEN_LIQ_HALF (50%) + 3d smoothing + 15d min-hold + causal inverse-vol Top-20.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=15,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="frozen_full_shield__inv_vol",
+        description="Full frozen-liquidity ETF shield (0% equity) + causal inverse-vol Top-20 (10d min-hold).",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="frozen_full_shield__smooth3_hold15d__inv_vol",
+        description="Combine full frozen shield (0%) + 3d smoothing + 15d min-hold + inverse-vol Top-20.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=15,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="frozen_full_shield__smooth3_hold12d__inv_vol",
+        description="Neighborhood plateau check: min_hold_days=12 (vs 15) with full frozen shield + inv_vol.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=12,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="frozen_full_shield__smooth3_hold18d__inv_vol",
+        description="Neighborhood plateau check: min_hold_days=18 (vs 15) with full frozen shield + inv_vol.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=18,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="smooth3_hold15d__inv_vol__slip20bps",
+        description="20 bps one-way equity slippage stress test on smooth3_hold15d__inv_vol.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=15,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+        slippage_bps=20.0,
+        is_stress_test=True,
+    ),
+    AblationExperimentSpec(
+        name="frozen_full_shield__smooth3_hold15d__inv_vol__slip20bps",
+        description="20 bps slippage stress test on frozen_full_shield__smooth3_hold15d__inv_vol.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=15,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+        slippage_bps=20.0,
+        is_stress_test=True,
+    ),
+)
+
+EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="no_frozen_half",
         description="Disable FROZEN_LIQ_HALF (frozen_scale=1.0); keep bear shield, fast exit, and April shield.",
@@ -486,9 +665,6 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         slippage_bps=20.0,
         is_stress_test=True,
     ),
-)
-
-EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="strict_exit_top20_hold10d__energy_wk1__slip20bps",
         description="Current production baseline under 20 bps one-way equity slippage stress test.",
@@ -2304,13 +2480,8 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             lines.append("")
 
     frozen_audit = report.get("frozen_liquidity_audit")
-    if frozen_audit:
-        heading_fr = (
-            "## 1. FROZEN_LIQ_HALF Causal Evidence Audit (Next-Day Small-Cap vs Macro ETF)"
-            if is_focused_signoff
-            else "## 3b. FROZEN_LIQ_HALF Causal Evidence Audit"
-        )
-        lines.append(heading_fr)
+    if frozen_audit and not is_focused_signoff:
+        lines.append("## 3b. FROZEN_LIQ_HALF Causal Evidence Audit")
         lines.append(
             _df_to_markdown_table(
                 frozen_audit,
@@ -2332,7 +2503,7 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
     abls = report.get("ablation_comparison")
     if abls:
         heading = (
-            "## 2. Full-Period, In-Sample (IS), Blind OOS & Recent-1Y Ablation Scorecard"
+            "## 1. Full-Period, In-Sample (IS), Blind OOS & Recent-1Y Ablation Scorecard"
             if is_focused_signoff
             else "## 4. Macro ETF Shield, Bear Exit & Execution Ablations (Full / IS / OOS / Recent-1Y)"
         )
@@ -2368,7 +2539,7 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
     yearly_table = report.get("ablation_yearly_table")
     if yearly_table:
         heading_yr = (
-            "## 3. Calendar-Year Returns Comparison (IS: <= 2022 | Blind OOS: >= 2023)"
+            "## 2. Calendar-Year Returns Comparison (IS: <= 2022 | Blind OOS: >= 2023)"
             if is_focused_signoff
             else "## 4b. Calendar-Year Returns Breakdown (%)"
         )
