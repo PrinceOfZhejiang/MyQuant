@@ -2057,6 +2057,115 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertIn("511260.SH", card_txt)
         self.assertIn("518880.SH", card_txt)
 
+    def test_paper_trading_restart_resets_state_and_ledgers(self) -> None:
+        import importlib.util
+        import json
+        import tempfile
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+
+        def _load_mod(name: str, rel_path: str):
+            spec = importlib.util.spec_from_file_location(name, root / rel_path)
+            mod = importlib.util.module_from_spec(spec)
+            assert spec is not None and spec.loader is not None
+            spec.loader.exec_module(mod)
+            return mod
+
+        gm = _load_mod("gmtrade_executor_restart_test", "scripts/equities/gmtrade_executor.py")
+        sig = _load_mod("generate_daily_signals_restart_test", "scripts/equities/generate_daily_signals.py")
+        ldg = _load_mod("gmtrade_daily_ledger_restart_test", "scripts/equities/gmtrade_daily_ledger.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state_csv = tmp / "current_account_state.csv"
+            hd_json = tmp / "gmtrade_hold_days.json"
+            hd_json.write_text(
+                json.dumps({"last_date": "2026-12-04", "hold_days": {"000001.SZ": 7, "600000.SH": 3}}),
+                encoding="utf-8",
+            )
+
+            # 1. write_fresh_cash_account_state resets hold_days and exports Day-1 CASH-only CSV
+            tracker = gm.write_fresh_cash_account_state(
+                state_csv,
+                hd_json,
+                nav=1_000_000.0,
+                as_of_date="2026-12-07",
+            )
+            self.assertEqual(tracker, {"last_date": "", "hold_days": {}})
+            self.assertEqual(json.loads(hd_json.read_text(encoding="utf-8")), {"last_date": "", "hold_days": {}})
+
+            parsed = sig.load_account_state_csv(state_csv)
+            self.assertTrue(parsed["is_cash_only"])
+            self.assertEqual(parsed["hold_days"], {})
+            self.assertEqual(parsed["held_symbols"], set())
+            self.assertAlmostEqual(parsed["portfolio_value"], 1_000_000.0, places=2)
+
+            # 2. reset_paper_trading_ledgers wipes prior multi-day CSVs & hold_days so Day 1 restarts cleanly
+            ldir = tmp / "ledgers"
+            ldir.mkdir()
+            pos_old = {
+                "511260.SH": {
+                    "volume": 3600.0,
+                    "sellable": 3600.0,
+                    "price": 136.5,
+                    "vwap": 136.0,
+                    "market_value": 491_400.0,
+                    "fpnl": 1800.0,
+                }
+            }
+            ldg.update_daily_ledgers(
+                ldir,
+                "2026-12-03",
+                {"nav": 1_010_000.0, "available": 518_600.0, "fpnl": 1800.0, "cum_commission": 50.0},
+                pos_old,
+                [],
+                initial_capital=1_000_000.0,
+            )
+            ldg.update_daily_ledgers(
+                ldir,
+                "2026-12-04",
+                {"nav": 1_020_000.0, "available": 528_600.0, "fpnl": 2000.0, "cum_commission": 60.0},
+                pos_old,
+                [],
+                initial_capital=1_000_000.0,
+            )
+            hd_json.write_text(json.dumps({"last_date": "2026-12-04", "hold_days": {"511260.SH": 5}}), encoding="utf-8")
+
+            removed = ldg.reset_paper_trading_ledgers(ldir, hd_json)
+            self.assertEqual(
+                set(removed),
+                {"gmtrade_daily_equity.csv", "gmtrade_daily_positions.csv", "gmtrade_daily_trades.csv"},
+            )
+            self.assertEqual(json.loads(hd_json.read_text(encoding="utf-8")), {"last_date": "", "hold_days": {}})
+
+            s_day1, eq_day1, _, _ = ldg.update_daily_ledgers(
+                ldir,
+                "2026-12-07",
+                {"nav": 1_001_500.0, "available": 510_100.0, "fpnl": 1500.0, "cum_commission": 25.0},
+                pos_old,
+                [],
+                hold_days_map={"511260.SH": 1},
+                initial_capital=1_000_000.0,
+            )
+            self.assertEqual(len(eq_day1), 1)
+            self.assertEqual(s_day1["total_days_recorded"], 1)
+            self.assertAlmostEqual(s_day1["daily_pnl"], 1500.0, places=2)
+            self.assertAlmostEqual(s_day1["cum_pnl"], 1500.0, places=2)
+
+        # 3. Verify both Kaggle paper-trading notebooks expose RESTART_PAPER_TRADING and valid JSON
+        for nb_name, expected_cells in (
+            ("kaggle_daily_full_pipeline.ipynb", 7),
+            ("kaggle_after_close_ledger.ipynb", 4),
+        ):
+            nb_path = root / "notebooks" / nb_name
+            nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(nb_data["cells"]), expected_cells)
+            raw_txt = nb_path.read_text(encoding="utf-8")
+            self.assertIn("RESTART_PAPER_TRADING", raw_txt)
+            self.assertIn("--restart", raw_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
+

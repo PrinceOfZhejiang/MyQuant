@@ -305,6 +305,26 @@ def _read_csv_safe(path: Path, columns: list[str]) -> pd.DataFrame:
         return pd.DataFrame(columns=columns)
 
 
+def reset_paper_trading_ledgers(
+    ledger_dir: Path,
+    hold_days_json: Path | None = None,
+) -> list[str]:
+    """Delete prior paper-trading CSV ledgers and reset hold_days JSON for a clean Day-1 restart."""
+    removed: list[str] = []
+    for fname in (EQUITY_LEDGER_FILENAME, POSITIONS_LEDGER_FILENAME, TRADES_LEDGER_FILENAME):
+        p = ledger_dir / fname
+        if p.exists():
+            p.unlink()
+            removed.append(fname)
+    if hold_days_json is not None:
+        hold_days_json.parent.mkdir(parents=True, exist_ok=True)
+        hold_days_json.write_text(
+            json.dumps({"last_date": "", "hold_days": {}}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return removed
+
+
 def update_daily_ledgers(
     ledger_dir: Path,
     as_of_date: str,
@@ -655,6 +675,7 @@ def run_after_close_ledger(
     feishu_webhook_secret: str = "",
     summary_out: Path | None = None,
     dry_run_feishu: bool = False,
+    restart: bool = False,
 ) -> dict[str, Any]:
     """Connect to gmtrade, record daily ledgers, and optionally push Chinese report card to Feishu."""
     now_dt = _now_bjt()
@@ -670,6 +691,14 @@ def run_after_close_ledger(
             flush=True,
         )
     rec_ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    if restart:
+        removed = reset_paper_trading_ledgers(ledger_dir, hold_days_json)
+        print(
+            f"[LEDGER RESTART] Cleared prior paper-trading ledgers (removed={removed}, hold_days reset); "
+            f"recording {date_str} as Day 1.",
+            flush=True,
+        )
 
     gmt = _connect_gmtrade(token, account_id, endpoint)
     cash_info, pos_map = _snapshot_gmtrade_account(gmt, account_id)
@@ -761,6 +790,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--feishu-webhook-url", default=os.environ.get("FEISHU_WEBHOOK_URL", ""))
     p.add_argument("--feishu-webhook-secret", default=os.environ.get("FEISHU_WEBHOOK_SECRET", ""))
     p.add_argument("--summary-out", type=Path, default=None, help="Optional output path for JSON summary.")
+    p.add_argument(
+        "--restart",
+        action="store_true",
+        help="Clear all prior paper-trading CSV ledgers and hold_days JSON, recording today as Day 1.",
+    )
     return p.parse_args()
 
 
@@ -779,6 +813,7 @@ def main() -> None:
         feishu_webhook_secret=args.feishu_webhook_secret,
         summary_out=args.summary_out,
         dry_run_feishu=args.dry_run_feishu,
+        restart=args.restart,
     )
 
 
