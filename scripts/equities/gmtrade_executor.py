@@ -494,37 +494,6 @@ def _submit_gmtrade_order(gmt: Any, order: dict[str, Any], account_id: str) -> d
     return out
 
 
-def write_fresh_cash_account_state(
-    state_csv_out: Path,
-    hold_days_path: Path,
-    *,
-    nav: float = 1_000_000.0,
-    as_of_date: str | None = None,
-) -> dict[str, Any]:
-    """Reset persistent hold_days to empty and export a clean Day-1 CASH-only account state CSV."""
-    as_of = as_of_date or datetime.now(BJT).strftime("%Y-%m-%d")
-    eff_nav = float(nav) if (math.isfinite(nav) and nav > 0.0) else 1_000_000.0
-    empty_tracker = {"last_date": "", "hold_days": {}}
-    hold_days_path.parent.mkdir(parents=True, exist_ok=True)
-    hold_days_path.write_text(json.dumps(empty_tracker, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    rows = [
-        {
-            "as_of_date": as_of,
-            "portfolio_value": round(eff_nav, 2),
-            "available_cash": round(eff_nav, 2),
-            "symbol": "CASH",
-            "amount": 0,
-            "market_value": round(eff_nav, 2),
-            "current_weight": 1.0,
-            "hold_days": 0,
-        }
-    ]
-    state_csv_out.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(state_csv_out, index=False)
-    return empty_tracker
-
-
 def export_account_state(
     token: str,
     account_id: str,
@@ -532,29 +501,19 @@ def export_account_state(
     endpoint: str,
     state_csv_out: Path,
     hold_days_path: Path,
-    restart: bool = False,
 ) -> dict[str, Any]:
     """Pull real account state from `gmtrade` and write `current_account_state.csv`."""
     gmt = _connect_gmtrade(token, account_id, endpoint)
     cash_info, pos_map = _snapshot_gmtrade_account(gmt, account_id)
 
     as_of = datetime.now(BJT).strftime("%Y-%m-%d")
-    nav = cash_info["nav"]
-    avail = cash_info["available"]
-    if restart:
-        write_fresh_cash_account_state(state_csv_out, hold_days_path, nav=nav, as_of_date=as_of)
-        print(
-            f"[GMTRADE RESTART] Reset hold_days and exported empty-holdings Day-1 CASH state -> {state_csv_out} "
-            f"(live NAV={nav:,.2f}, prior open positions in gmtrade={len(pos_map)} will be rebalanced out).",
-            flush=True,
-        )
-        return {"cash": cash_info, "positions": {}, "hold_days": {}}
-
     prev_tracker = json.loads(hold_days_path.read_text(encoding="utf-8")) if hold_days_path.exists() else {}
     tracker = update_hold_days_tracker(prev_tracker, list(pos_map.keys()), as_of)
     hold_days_path.parent.mkdir(parents=True, exist_ok=True)
     hold_days_path.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    nav = cash_info["nav"]
+    avail = cash_info["available"]
     rows: list[dict[str, Any]] = []
     for sym in sorted(pos_map.keys()):
         p = pos_map[sym]
@@ -744,11 +703,6 @@ def parse_args() -> argparse.Namespace:
         default=Path("outputs/equities/gmtrade_hold_days.json"),
         help="Persistent JSON file tracking trading days held per symbol.",
     )
-    p.add_argument(
-        "--restart",
-        action="store_true",
-        help="Reset hold_days to empty and export a clean Day-1 CASH-only account state CSV.",
-    )
     p.add_argument("--execute-csv", type=Path, default=None, help="Execute rebalance from latest_target_weights.csv.")
     p.add_argument("--order-type", choices=("limit", "market"), default="limit")
     p.add_argument("--drift-buffer", type=float, default=0.020)
@@ -776,7 +730,6 @@ def main() -> None:
             endpoint=args.endpoint,
             state_csv_out=args.export_state,
             hold_days_path=args.hold_days_json,
-            restart=args.restart,
         )
         return
 
