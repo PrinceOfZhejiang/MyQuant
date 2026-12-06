@@ -319,8 +319,8 @@ class TestAlternativeStrategiesLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            # Default Kaggle Run-All path: suite="full" with no model/ablation overrides -> Multi-Strategy Lab
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            # Round-1 14-strategy exploration path: suite="strategies"
+            report = run_strategy_research(cfg, suite="strategies", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["multi_strategy_lab"])
             alt = report["alternative_strategies"]
             self.assertEqual(alt["meta"]["n_strategies"], 14)

@@ -74,9 +74,10 @@ from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_MAP,
     run_alternative_strategies_lab,
 )
+from myquant.equities.trinity_research import run_trinity_research_lab
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
-ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "full"]
+ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "trinity", "full"]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
 RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
@@ -2791,6 +2792,95 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             lines.append(_df_to_markdown_table(compact_rows, ["id", *codes_c]))
             lines.append("")
 
+    trinity = report.get("trinity_lab")
+    if trinity:
+        tm = trinity.get("meta", {})
+        lines.append("## 1. Mid-Large Cap 65-Feature ML Architecture Showdown (Top-50% / Top-35%, 0% Small-Cap Overlap)")
+        lines.append(
+            f"- is_selected_model: `{tm.get('is_selected_midlarge_model')}` | "
+            f"is_selected_ablation: `{tm.get('is_selected_midlarge_ablation')}` | "
+            f"is_selected_allweather: `{tm.get('is_selected_allweather')}`"
+        )
+        ml_cols = [
+            "variant",
+            "full_cagr_pct",
+            "full_sharpe",
+            "full_mdd_pct",
+            "is_sharpe",
+            "oos_cagr_pct",
+            "oos_sharpe",
+            "oos_mdd_pct",
+            "rec1y_ret_pct",
+            "ann_turnover",
+            "slip20_oos_sharpe",
+            "corr_champ_oos",
+            "april_ann_pct",
+        ]
+        lines.append(_df_to_markdown_table(trinity.get("midlarge_model_showdown", []), ml_cols))
+        lines.append("")
+
+        lines.append("## 2. Mid-Large Cap Dedicated Bear Shield & Weighting Ablations (IS-Selected Winner)")
+        lines.append(_df_to_markdown_table(trinity.get("midlarge_portfolio_ablations", []), ml_cols))
+        lines.append("")
+
+        lines.append("## 3. Domestic All-Weather Spot-ETF Engine Variants (5 bps Normal + 20 bps Stress)")
+        lines.append(
+            _df_to_markdown_table(
+                trinity.get("allweather_variants", []),
+                [
+                    "variant",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "full_calmar",
+                    "is_sharpe",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "ann_turnover",
+                    "slip20_oos_sharpe",
+                    "corr_sc_oos",
+                    "corr_ml_oos",
+                ],
+            )
+        )
+        lines.append("")
+
+        lines.append("## 4. Trinity Multi-Engine Live Allocation Matrix (Small-Cap + Mid-Large ML + All-Weather)")
+        lines.append(
+            _df_to_markdown_table(
+                trinity.get("trinity_allocations", []),
+                [
+                    "variant",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "full_calmar",
+                    "is_sharpe",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "oos_calmar",
+                    "rec1y_ret_pct",
+                    "slip20_oos_sharpe",
+                ],
+            )
+        )
+        lines.append("")
+
+        yr_tr = trinity.get("trinity_yearly_returns", [])
+        if yr_tr:
+            lines.append("## 5. Trinity Portfolio Calendar-Year Returns (IS: <= 2022 | Blind OOS: >= 2023)")
+            lines.append(_df_to_markdown_table(yr_tr))
+            lines.append("")
+
+        p_corr = trinity.get("pillar_oos_correlation", [])
+        if p_corr:
+            lines.append("## 6. Three-Pillar Blind OOS Daily Return Correlation Matrix")
+            lines.append(_df_to_markdown_table(p_corr))
+            lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -2819,7 +2909,7 @@ def run_strategy_research(
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
-    if suite not in ("diagnostics", "models", "ablations", "strategies", "full"):
+    if suite not in ("diagnostics", "models", "ablations", "strategies", "trinity", "full"):
         raise ValueError(f"Unsupported research suite: {suite}")
 
     cfg = cfg or SmallCapMLConfig(
@@ -2830,9 +2920,83 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_alt_lab = (suite == "strategies") or (
-        suite == "full" and model_names is None and ablation_names is None
+    run_trinity = (suite == "trinity") or (
+        suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_trinity:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-2 Trinity Multi-Engine Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        trinity_res = run_trinity_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_trinity: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "trinity_lab": True,
+                "primary_model": "smallcap_ml_champion",
+                "primary_model_n_seeds": 2 if len(all_dates_raw) >= 400 else int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "trinity_lab": trinity_res,
+        }
+        pd.DataFrame(trinity_res["midlarge_model_showdown"]).to_csv(
+            out_dir / "trinity_midlarge_models.csv", index=False
+        )
+        pd.DataFrame(trinity_res["midlarge_portfolio_ablations"]).to_csv(
+            out_dir / "trinity_midlarge_ablations.csv", index=False
+        )
+        pd.DataFrame(trinity_res["allweather_variants"]).to_csv(
+            out_dir / "trinity_allweather_variants.csv", index=False
+        )
+        pd.DataFrame(trinity_res["trinity_allocations"]).to_csv(
+            out_dir / "trinity_allocations.csv", index=False
+        )
+        pd.DataFrame(trinity_res["trinity_yearly_returns"]).to_csv(
+            out_dir / "trinity_yearly_returns.csv", index=False
+        )
+        pd.DataFrame(trinity_res["pillar_oos_correlation"]).to_csv(
+            out_dir / "trinity_pillar_correlation.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_trinity, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_trinity)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Trinity Multi-Engine Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_trinity
+
+    run_alt_lab = (suite == "strategies") or (strategy_names is not None)
     if run_alt_lab:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
