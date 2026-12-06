@@ -1785,6 +1785,28 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             ):
                 self.assertIn(csv_name, txt)
 
+        # Verify standalone paper-trading reset notebook is valid JSON, compiles cleanly, and guards market archives
+        nb_reset_path = root / "notebooks" / "kaggle_reset_paper_trading.ipynb"
+        nb_reset = json.loads(nb_reset_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(nb_reset["cells"]), 3)
+        reset_code_cells = [c for c in nb_reset["cells"] if c.get("cell_type") == "code"]
+        self.assertEqual(len(reset_code_cells), 2)
+        for idx_c, cell in enumerate(reset_code_cells):
+            compile("".join(cell["source"]), f"kaggle_reset_paper_trading_cell_{idx_c + 1}.py", "exec")
+        reset_txt = nb_reset_path.read_text(encoding="utf-8")
+        for expected_tok in (
+            "CONFIRM_RESET = False",
+            "research_panel_2018_2026.npz",
+            "hetero_pit_factors_2018_2026.npz",
+            "hetero_pit_extra_2018_2026.npz",
+            "511260.SH.parquet",
+            "gmtrade_hold_days.json",
+            "gmtrade_daily_equity.csv",
+            "gmtrade_daily_positions.csv",
+            "gmtrade_daily_trades.csv",
+        ):
+            self.assertIn(expected_tok, reset_txt)
+
         with tempfile.TemporaryDirectory() as td:
             ldir = Path(td)
             pos_d1 = {
