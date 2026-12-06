@@ -562,7 +562,7 @@ def build_chinese_after_close_card(
 
     if today_positions is not None and not today_positions.empty:
         pos_lines = [f"**当前持仓 ({len(today_positions)} 只)**："]
-        for _, r in today_positions.head(20).iterrows():
+        for _, r in today_positions.head(25).iterrows():
             sym = str(r.get("symbol", "")).strip()
             nm = str(r.get("name", "")).strip()
             label = f"{sym} **{nm}**" if nm else f"**{sym}**"
@@ -605,7 +605,7 @@ def build_chinese_after_close_card(
         n_buy_syms = sum(1 for x in agg_rows if x["side"] == "BUY")
         n_sell_syms = sum(1 for x in agg_rows if x["side"] == "SELL")
         tr_lines = [f"**今日买卖成交 (买入 {n_buy_syms} 只 / 卖出 {n_sell_syms} 只)**："]
-        for item in agg_rows[:20]:
+        for item in agg_rows[:25]:
             side_cn = "买入" if item["side"] == "BUY" else "卖出"
             sym = item["symbol"]
             nm = item["name"]
@@ -615,8 +615,8 @@ def build_chinese_after_close_card(
             avg_px = (amt / vol) if vol > 0 else 0.0
             px_str = f"，均价 {avg_px:.3f} 元" if avg_px > 0.0 else ""
             tr_lines.append(f"- {side_cn} {lbl}：{vol:,} 股{px_str} ({_fmt_wan(amt)})")
-        if len(agg_rows) > 20:
-            tr_lines.append(f"- 其余 {len(agg_rows) - 20} 只标的明细已完整存入台账")
+        if len(agg_rows) > 25:
+            tr_lines.append(f"- 其余 {len(agg_rows) - 25} 只标的明细已完整存入台账")
         elements.append({"tag": "markdown", "content": "\n".join(tr_lines)})
     else:
         elements.append({"tag": "markdown", "content": "**今日买卖成交**：今日无买卖成交"})

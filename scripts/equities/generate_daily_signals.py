@@ -1,12 +1,11 @@
 """Fast live daily signal generator for the full 85-feature 3-tree A-share small-cap ML strategy.
 
-Uses the exact production feature pipeline, 3-tree Probit ensemble, liquidity regime state
-machine, and pure-domestic Inverse-Vol macro ETF shield, restricted to the recent ~3-year tail
-(`predict_start_idx = T - 65`) so a full live run finishes in ~30-60s (<1.5 GB RAM) with 0%
-compromise vs the validated 43.42% full-period / 42.38% Blind OOS strategy.
+Uses the exact production feature pipeline, regularized 3-tree Probit ensemble, liquidity &
+2-day bear-exit state machine, Top-20 / 10d buffered portfolio, and weekly pure-domestic
+Inverse-Vol macro ETF shield on the recent ~3-year tail (`tail_days = 760`) so a full live
+run finishes in ~30-60s (<1.5 GB RAM) with exact parity vs the full-history backtest.
 
-Outputs `latest_target_weights.csv` ready to upload directly to Tonghuashun SuperMind's
-Research root for `supermind_signal_receiver.py`.
+Outputs `latest_target_weights.csv` for automated `gmtrade` execution or SuperMind upload.
 """
 
 from __future__ import annotations
@@ -135,9 +134,9 @@ def select_single_step_from_holdings(
     sw_l1: np.ndarray,
     current_hold_days: dict[str, int],
     *,
-    top_k: int = 15,
-    sell_buffer_k: int = 35,
-    max_ind_weight: float = 0.20,
+    top_k: int = 20,
+    sell_buffer_k: int = 120,
+    max_ind_weight: float = 0.25,
     min_hold_days: int = 10,
 ) -> np.ndarray:
     """Single-step buffered Top-K allocator seeded from real account holdings and hold_days.
@@ -358,6 +357,9 @@ def generate_live_signals(
         univ.mv_rank,
         univ.limit_down,
         min_dwell=cfg.bear_min_dwell,
+        exit_ma20_mult=cfg.bear_exit_ma20_mult,
+        exit_breadth_min=cfg.bear_exit_breadth_min,
+        exit_confirm_days=cfg.bear_exit_confirm_days,
     )
     bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
         n_t,

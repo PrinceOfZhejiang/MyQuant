@@ -1927,6 +1927,110 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 5, 16, 0, tzinfo=bjt)), ("2026-12-04", False))
         self.assertEqual(mod.resolve_ledger_date_bjt(_dt(2026, 12, 7, 8, 30, tzinfo=bjt)), ("2026-12-04", False))
 
+    def test_upgraded_production_defaults_and_top20_live_safeguards(self) -> None:
+        import importlib.util
+        import json
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+
+        # 1. Verify upgraded SmallCapMLConfig champion defaults and validation
+        cfg = SmallCapMLConfig()
+        self.assertEqual(cfg.top_k, 20)
+        self.assertEqual(cfg.sell_buffer_k, 120)
+        self.assertEqual(cfg.min_hold_days, 10)
+        self.assertAlmostEqual(cfg.max_ind_weight, 0.25)
+        self.assertEqual(cfg.bear_exit_confirm_days, 2)
+        self.assertAlmostEqual(cfg.bear_exit_ma20_mult, 1.010)
+        self.assertAlmostEqual(cfg.bear_exit_breadth_min, 0.50)
+        self.assertEqual(cfg.shield_pool, "domestic_plus_energy")
+        self.assertEqual(cfg.shield_rebal_weeks, 1)
+        self.assertEqual((cfg.lgbm_max_depth, cfg.lgbm_num_leaves, cfg.lgbm_min_data_in_leaf, cfg.lgbm_n_rounds), (3, 8, 300, 90))
+        self.assertAlmostEqual(cfg.lgbm_lambda_l2, 250.0)
+        self.assertEqual((cfg.et_max_depth, cfg.et_num_leaves, cfg.et_min_data_in_leaf, cfg.et_n_rounds), (3, 10, 350, 110))
+        self.assertAlmostEqual(cfg.et_lambda_l2, 300.0)
+        with self.assertRaises(ValueError):
+            SmallCapMLConfig(bear_exit_confirm_days=0)
+        with self.assertRaises(ValueError):
+            SmallCapMLConfig(shield_rebal_weeks=0)
+
+        # 2. Production build_bear_regime_mask must reject 1-day MA20 dead-cat bounce and exit on day 2
+        n = 15
+        sc_ma60 = np.full(n, 1.0)
+        mkt_ma60 = np.full(n, 1.0)
+        sc_ma20 = np.full(n, 0.92)
+        sc_nav = np.full(n, 0.88)
+        mkt_nav = np.full(n, 0.90)
+        breadth = np.full(n, 0.30)
+        ret5 = np.full(n, -0.02)
+        ld_rat = np.zeros(n)
+        sc_nav[7] = 0.94
+        breadth[7] = 0.55
+        sc_nav[11:13] = 0.94
+        breadth[11:13] = 0.55
+
+        bear = build_bear_regime_mask(sc_nav, sc_ma20, sc_ma60, mkt_nav, mkt_ma60, breadth, ret5, ld_rat)
+        self.assertTrue(bool(bear[3]))
+        self.assertTrue(bool(bear[7]))
+        self.assertTrue(bool(bear[11]))
+        self.assertFalse(bool(bear[12]))
+
+        # 3. gmtrade_executor must open fresh 2.5% Top-20 half-size positions AND trim 5.0% -> 2.5%
+        spec_gm = importlib.util.spec_from_file_location(
+            "gmtrade_executor_top20", root / "scripts" / "equities" / "gmtrade_executor.py"
+        )
+        gm = importlib.util.module_from_spec(spec_gm)
+        assert spec_gm is not None and spec_gm.loader is not None
+        spec_gm.loader.exec_module(gm)
+
+        syms_20 = [f"0000{i:02d}.SZ" for i in range(1, 21)]
+        target_half = {s: 0.025 for s in syms_20}
+        target_half["511260.SH"] = 0.50
+        quotes_20 = {
+            s: {"name": f"标的{i}", "last": 10.0, "prev_close": 10.0, "bid1": 9.99, "ask1": 10.0, "high_limit": 11.0, "low_limit": 9.0}
+            for i, s in enumerate(syms_20)
+        }
+        quotes_20["511260.SH"] = {"name": "十年国债ETF", "last": 100.0, "prev_close": 100.0, "bid1": 99.99, "ask1": 100.0, "high_limit": 110.0, "low_limit": 90.0}
+
+        # Case A: Cash -> 20 half-size stocks (2.5% each) + 50% ETF
+        sells_a, buys_a, _ = gm.plan_rebalance_orders(
+            target_half, {}, nav=1_000_000.0, available_cash=1_000_000.0, live_quotes=quotes_20
+        )
+        self.assertEqual(len(sells_a), 0)
+        self.assertEqual(len(buys_a), 21)
+
+        # Case B: Full 20 stocks (5.0% each) -> Half 20 stocks (2.5% each) + 50% ETF
+        curr_full = {
+            s: {"volume": 5000, "sellable": 5000, "price": 10.0, "market_value": 50_000.0} for s in syms_20
+        }
+        sells_b, buys_b, _ = gm.plan_rebalance_orders(
+            target_half, curr_full, nav=1_000_000.0, available_cash=0.0, live_quotes=quotes_20
+        )
+        self.assertEqual(len(sells_b), 20)
+        self.assertEqual([o["symbol"] for o in buys_b], ["511260.SH"])
+
+        # 4. Feishu daily signal card and after-close ledger card must display 22 rows without truncating at 20
+        spec_fs = importlib.util.spec_from_file_location(
+            "feishu_notifier_top20", root / "scripts" / "equities" / "feishu_notifier.py"
+        )
+        fs = importlib.util.module_from_spec(spec_fs)
+        assert spec_fs is not None and spec_fs.loader is not None
+        spec_fs.loader.exec_module(fs)
+
+        rows_22 = [
+            {"symbol": s, "asset_class": "equity", "target_weight": 0.025, "est_shares": 2500} for s in syms_20
+        ] + [
+            {"symbol": "511260.SH", "asset_class": "macro_etf", "target_weight": 0.30, "est_shares": 3000},
+            {"symbol": "518880.SH", "asset_class": "macro_etf", "target_weight": 0.20, "est_shares": 2000},
+        ]
+        card = fs.build_daily_signal_card(
+            {"signal_date": "2026-12-05", "regime": "FROZEN_LIQ_HALF", "equity_weight_sum": 0.5, "shield_weight_sum": 0.5},
+            pd.DataFrame(rows_22),
+        )
+        card_txt = json.dumps(card, ensure_ascii=False)
+        self.assertIn("511260.SH", card_txt)
+        self.assertIn("518880.SH", card_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

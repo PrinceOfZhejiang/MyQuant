@@ -376,7 +376,18 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
 EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="prod_binary_switch",
-        description="Old live baseline: binary 0/100 switch, top_k=15, min_hold=5d, energy wk2 phase 0.",
+        description="Old live baseline: 1d MA20 bear exit, top_k=15, min_hold=5d, energy wk2 phase 0.",
+        top_k=15,
+        sell_buffer_k=100,
+        min_hold_days=5,
+        max_ind_weight=0.30,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.005,
+        strict_exit_breadth_min=0.42,
+        strict_exit_confirm_days=1,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=2,
+        shield_week_phase=0,
     ),
     AblationExperimentSpec(
         name="strict_exit_top20_hold10d__energy_wk2_p0",
@@ -620,45 +631,21 @@ def build_strict_bear_regime_mask(
     exit_breadth_min: float = 0.50,
     exit_confirm_days: int = 2,
 ) -> np.ndarray:
-    """Bear-defense state machine with tighter MA20 exit confirmation to reduce dead-cat whipsaws."""
-    n = len(sc_ew_nav)
-    out = np.zeros(n, dtype=bool)
-    in_bear = False
-    dwell = 0
-    ma20_exit_streak = 0
-
-    for t in range(n):
-        if not (np.isfinite(sc_ew_ma60[t]) and np.isfinite(mkt_ew_ma60[t]) and np.isfinite(sc_ew_ma20[t])):
-            out[t] = False
-            continue
-        dwell += 1
-        struct_enter = (
-            (sc_ew_nav[t] < sc_ew_ma60[t])
-            and (mkt_ew_nav[t] < mkt_ew_ma60[t])
-            and (sc_ew_nav[t] < sc_ew_ma20[t])
-        )
-        fast_sc_crash = (
-            np.isfinite(sc_ew_ret5[t])
-            and (sc_ew_ret5[t] < -0.055)
-            and (sc_ew_nav[t] < 0.97 * sc_ew_ma20[t])
-            and (ld_ratio[t] >= 0.012)
-        )
-        ma20_reclaim_ok = (sc_ew_nav[t] > exit_ma20_mult * sc_ew_ma20[t]) and (breadth_ma20[t] >= exit_breadth_min)
-        ma20_exit_streak = (ma20_exit_streak + 1) if ma20_reclaim_ok else 0
-        ma60_reclaim_ok = (sc_ew_nav[t] > 1.005 * sc_ew_ma60[t]) and (sc_ew_nav[t] > sc_ew_ma20[t])
-        clear_exit = (ma20_exit_streak >= exit_confirm_days) or ma60_reclaim_ok
-
-        if not in_bear:
-            if (struct_enter and dwell >= min_dwell) or fast_sc_crash:
-                in_bear = True
-                dwell = 0
-                ma20_exit_streak = 0
-        else:
-            if clear_exit and dwell >= min_dwell:
-                in_bear = False
-                dwell = 0
-        out[t] = in_bear
-    return out
+    """Thin alias delegating to production `build_bear_regime_mask` with configurable exit confirmation."""
+    return build_bear_regime_mask(
+        sc_ew_nav,
+        sc_ew_ma20,
+        sc_ew_ma60,
+        mkt_ew_nav,
+        mkt_ew_ma60,
+        breadth_ma20,
+        sc_ew_ret5,
+        ld_ratio,
+        min_dwell=min_dwell,
+        exit_ma20_mult=exit_ma20_mult,
+        exit_breadth_min=exit_breadth_min,
+        exit_confirm_days=exit_confirm_days,
+    )
 
 
 def fit_weighted_ridge(
@@ -975,6 +962,9 @@ def build_research_context(
         sc_ew_ret5,
         ld_rat,
         min_dwell=cfg.bear_min_dwell,
+        exit_ma20_mult=cfg.bear_exit_ma20_mult,
+        exit_breadth_min=cfg.bear_exit_breadth_min,
+        exit_confirm_days=cfg.bear_exit_confirm_days,
     )
     bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
         len(all_dates),

@@ -7,7 +7,7 @@ without requiring any desktop terminal:
    persistent `hold_days`, and write `current_account_state.csv` for `generate_daily_signals.py`.
 3. `--execute-csv <latest_target_weights.csv>`: Plan and execute sell-before-buy rebalance
    orders using live Tencent quotes, exact tick-size rounding (0.01 stock / 0.001 ETF),
-   100-share lot sizing, limit-up/limit-down protection, and 2.5% drift buffer.
+   100-share lot sizing, limit-up/limit-down protection, and 2.0% drift buffer.
 
 Note: PyPI `gmtrade 3.0.6` ships wheels for Python 3.6-3.10. Run on Python 3.13 hosts via:
   uv run --python 3.10 --with gmtrade --with pandas --with requests \
@@ -211,7 +211,7 @@ def plan_rebalance_orders(
     available_cash: float,
     live_quotes: dict[str, dict[str, Any]],
     *,
-    drift_buffer: float = 0.025,
+    drift_buffer: float = 0.020,
     cash_reserve_pct: float = 0.005,
     collar_pct: float = 0.008,
     fee_buffer: float = 0.0015,
@@ -310,7 +310,7 @@ def plan_rebalance_orders(
         if mv <= 0.0 and base_px > 0.0:
             mv = vol * base_px
         w_now = mv / nav
-        if (w_tgt - w_now) <= drift_buffer:
+        if w_now > 1e-6 and (w_tgt - w_now) <= drift_buffer:
             continue
         if not is_etf_symbol(sym):
             live_name = str(q_info.get("name", "") or "")
@@ -561,7 +561,7 @@ def execute_target_weights(
     *,
     endpoint: str,
     order_type: str = "limit",
-    drift_buffer: float = 0.025,
+    drift_buffer: float = 0.020,
     collar_pct: float = 0.008,
     sell_settle_sec: int = 8,
     wait_until: str = "",
@@ -705,7 +705,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--execute-csv", type=Path, default=None, help="Execute rebalance from latest_target_weights.csv.")
     p.add_argument("--order-type", choices=("limit", "market"), default="limit")
-    p.add_argument("--drift-buffer", type=float, default=0.025)
+    p.add_argument("--drift-buffer", type=float, default=0.020)
     p.add_argument("--collar-pct", type=float, default=0.008)
     p.add_argument("--sell-settle-sec", type=int, default=8)
     p.add_argument("--wait-until", default="", help="Optional HH:MM BJT to wait before submitting (e.g. 09:20 or 09:30).")

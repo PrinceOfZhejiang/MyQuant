@@ -47,7 +47,7 @@ class SmallCapMLConfig:
     # Feature specification: "extended" (85 real-world features) or "core" (64 baseline features)
     feature_set: FeatureSet = "extended"
 
-    # Walk-forward 3-model ensemble weights:
+    # Walk-forward 3-model ensemble weights & regularized shallow tree hyperparameters:
     # (lgbm_regression, extratrees_regression, extratrees_asymmetric_classifier)
     model_weights: tuple[float, float, float] = (0.35, 0.35, 0.30)
     horizons: tuple[int, int, int] = (5, 10, 20)
@@ -59,16 +59,29 @@ class SmallCapMLConfig:
     n_seeds: int = 2
     num_threads: int = 4
     score_smooth_days: int = 2
+    lgbm_max_depth: int = 3
+    lgbm_num_leaves: int = 8
+    lgbm_min_data_in_leaf: int = 300
+    lgbm_lambda_l2: float = 250.0
+    lgbm_n_rounds: int = 90
+    et_max_depth: int = 3
+    et_num_leaves: int = 10
+    et_min_data_in_leaf: int = 350
+    et_lambda_l2: float = 300.0
+    et_n_rounds: int = 110
 
     # Daily buffered top-K portfolio construction
-    top_k: int = 15
-    sell_buffer_k: int = 100
-    min_hold_days: int = 5
-    max_ind_weight: float = 0.30
+    top_k: int = 20
+    sell_buffer_k: int = 120
+    min_hold_days: int = 10
+    max_ind_weight: float = 0.25
     check_every: int = 1
 
     # Market bear-regime filter, April earnings shield, and causal liquidity state machine
     bear_min_dwell: int = 3
+    bear_exit_ma20_mult: float = 1.010
+    bear_exit_breadth_min: float = 0.50
+    bear_exit_confirm_days: int = 2
     april_scale: float = 0.0
     liquidity_regime_mode: LiquidityRegimeMode = "margin_open"
     liquidity_z_window: int = 120
@@ -85,7 +98,7 @@ class SmallCapMLConfig:
     shield_weighting: ShieldWeighting = "inv_vol"
     shield_top_k: int = 2
     shield_hold_buf: int = 3
-    shield_rebal_weeks: int = 2
+    shield_rebal_weeks: int = 1
     shield_ma_window: int = 60
     shield_entry_prem_cap: float = 0.015
     shield_hold_prem_cap: float = 0.030
@@ -114,14 +127,28 @@ class SmallCapMLConfig:
             raise ValueError("model_weights must be a 3-tuple summing to 1.0")
         if len(self.horizons) != len(self.horizon_weights) or abs(sum(self.horizon_weights) - 1.0) > 1e-6:
             raise ValueError("horizon_weights must match horizons and sum to 1.0")
+        if self.lgbm_max_depth < 1 or self.lgbm_num_leaves < 2 or self.lgbm_min_data_in_leaf < 1:
+            raise ValueError("lgbm tree shape parameters must be valid positive integers")
+        if self.lgbm_lambda_l2 < 0.0 or self.lgbm_n_rounds < 1:
+            raise ValueError("lgbm_lambda_l2 must be >= 0 and lgbm_n_rounds >= 1")
+        if self.et_max_depth < 1 or self.et_num_leaves < 2 or self.et_min_data_in_leaf < 1:
+            raise ValueError("et tree shape parameters must be valid positive integers")
+        if self.et_lambda_l2 < 0.0 or self.et_n_rounds < 1:
+            raise ValueError("et_lambda_l2 must be >= 0 and et_n_rounds >= 1")
         if self.top_k < 1 or self.sell_buffer_k < self.top_k:
             raise ValueError("sell_buffer_k must be >= top_k >= 1")
+        if self.min_hold_days < 0:
+            raise ValueError("min_hold_days must be non-negative")
         if not (0.0 < self.max_ind_weight <= 1.0):
             raise ValueError("max_ind_weight must lie in (0, 1]")
         if self.refit_months < 1 or self.train_window < 160:
             raise ValueError("refit_months must be >= 1 and train_window >= 160")
         if self.n_seeds < 1 or self.num_threads < 1:
             raise ValueError("n_seeds and num_threads must be >= 1")
+        if self.bear_min_dwell < 1 or self.bear_exit_confirm_days < 1:
+            raise ValueError("bear_min_dwell and bear_exit_confirm_days must be >= 1")
+        if self.bear_exit_ma20_mult <= 0.0 or not (0.0 <= self.bear_exit_breadth_min <= 1.0):
+            raise ValueError("bear_exit_ma20_mult must be > 0 and bear_exit_breadth_min in [0, 1]")
         if self.liquidity_regime_mode not in ("margin_open", "margin_lag1", "market_amount", "off"):
             raise ValueError(f"Unsupported liquidity_regime_mode: {self.liquidity_regime_mode}")
         if self.liquidity_z_window < 20:
@@ -134,6 +161,8 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported shield_exec: {self.shield_exec}")
         if self.shield_weighting not in ("ew", "inv_vol"):
             raise ValueError(f"Unsupported shield_weighting: {self.shield_weighting}")
+        if self.shield_rebal_weeks < 1:
+            raise ValueError("shield_rebal_weeks must be >= 1")
 
     @property
     def effective_shield_cost_bps(self) -> float:

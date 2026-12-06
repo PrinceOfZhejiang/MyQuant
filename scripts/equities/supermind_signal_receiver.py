@@ -11,7 +11,7 @@ Closed-Loop Workflow (Zero Performance Compromise — 100% Full 85-Feature 3-Tre
    - `before_trading` (09:00) pre-loads target weights if already uploaded.
    - `open_auction` (09:26) reloads `latest_target_weights.csv` (catching uploads up to 09:24)
      and executes exits/trims first so cash settles immediately.
-   - `handle_bar` (09:30) executes buys/adds using settled cash with a 2.5% drift buffer.
+   - `handle_bar` (09:30) executes buys/adds using settled cash with a 2.0% drift buffer.
 """
 
 try:
@@ -24,7 +24,7 @@ import pandas as pd
 
 SIGNAL_CSV_PATH = "latest_target_weights.csv"
 ACCOUNT_STATE_CSV_PATH = "current_account_state.csv"
-REBALANCE_DRIFT_BUFFER = 0.025
+REBALANCE_DRIFT_BUFFER = 0.020
 
 
 def _log_info(msg):
@@ -292,7 +292,7 @@ def handle_bar(context, bar_dict):
     skipped = []
     for sym, w_tgt in sorted(context.target_weights.items()):
         w_now = curr_w.get(sym, 0.0)
-        if (w_tgt - w_now) > REBALANCE_DRIFT_BUFFER:
+        if (w_now <= 1e-6 and w_tgt > 1e-4) or (w_tgt - w_now) > REBALANCE_DRIFT_BUFFER:
             if _is_tradable_bar(bar_dict, sym, side="buy"):
                 order_target_percent(sym, w_tgt)  # noqa: F821
                 bought.append("%s(%.1f%%->%.1f%%)" % (sym, w_now * 100.0, w_tgt * 100.0))

@@ -8,9 +8,9 @@
 D:\MyQuant
 ├── src/myquant/
 │   ├── core/          # 通用核心：向量化回测引擎、MarketPanel、绩效指标、因子评估、通用数据加载
-│   └── equities/      # 中国 A 股策略包：因果股票池、64 维特征、多模型滚动训练、日频缓冲持仓与宏观 ETF 护盾
+│   └── equities/      # 中国 A 股策略包：因果股票池、85 维特征、多模型滚动训练、日频缓冲持仓与宏观 ETF 护盾
 ├── scripts/
-│   └── equities/      # A 股数据抓取与小盘机器学习策略命令行回测入口
+│   └── equities/      # A 股数据抓取、每日信号生成、gmtrade 模拟盘执行与回测入口
 ├── tests/             # 自动化单元测试 (共享引擎 + A 股因果防泄露与策略组件)
 ├── data/
 │   ├── raw/           # 原始行情/估值/指数/宏观 ETF 数据 (本地忽略，不入 Git)
@@ -20,18 +20,18 @@ D:\MyQuant
 
 ## 当前主力 A 股策略：因果小盘机器学习多模型策略
 
-- **100% 因果洁净池 (零未来函数)**：彻底移除静态 `is_st` 快照，改用过去 60 日主板 ±5% 涨跌幅监测 + 财务公告次日生效 (+1 交易日) 的 PIT 财务风险剔除 + 业绩预告地雷剔除；流动性下限为 20 日均成交额 >= 2000 万、收盘价 >= 2.5 元、剔除北交所与上市未满 1 年次新，取流通市值后 40%。
-- **64 维因果特征 + 双中性化残差目标**：涵盖 33 维基础量价与趋势特征、19 维 PIT 财报/业绩预告/股东筹码特征、8 维量价微观结构特征与 4 维财报/筹码加速特征；预测目标为剔除 60 日滚动市场 Beta 与申万一级行业均值的次日开盘到开盘 (open-to-open) 超额收益。
-- **三模型滚动集成 (每 2 个月重训，严格隔离期)**：
-  1. `lgbm_regression` (浅层正则化梯度提升树回归)
-  2. `extratrees_regression` (随机分裂阈值 ExtraTrees 回归)
-  3. `extratrees_asymmetric_classifier` (非对称双头二分类：Top-15% 夏普赢家 vs Bottom-20% 暴雷股)
+- **100% 因果洁净池 (零未来函数)**：彻底移除历史静态 `is_st` 快照，改用过去 60 日主板 ±5% 涨跌幅监测 + 财务公告次日生效 (+1 交易日) 的 PIT 财务风险剔除 + 业绩预告地雷剔除；流动性下限为 20 日均成交额 >= 2000 万、收盘价 >= 2.5 元、剔除北交所与上市未满 1 年次新，取流通市值后 40%。
+- **85 维扩展因果特征 + 双中性化残差目标**：涵盖基础量价与趋势、PIT 财报/业绩预告/股东筹码、量价微观结构、财报/筹码加速以及行业内相对排序特征；预测目标为剔除 60 日滚动市场 Beta 与申万一级行业均值的次日开盘到开盘 (open-to-open) 超额收益。
+- **强正则浅树三模型滚动集成 (每 2 个月绝对月历对齐重训，480 日窗口 / 240 日半衰期)**：
+  1. `lgbm_regression` (浅层强正则 GBDT：`max_depth=3`, `num_leaves=8`, `min_data_in_leaf=300`, `lambda_l2=250`, `n_rounds=90`)
+  2. `extratrees_regression` (强正则随机分裂 ExtraTrees：`max_depth=3`, `num_leaves=10`, `min_data_in_leaf=350`, `lambda_l2=300`, `n_rounds=110`)
+  3. `extratrees_asymmetric_classifier` (同规格强正则非对称双头二分类：Top-15% 夏普赢家 vs Bottom-20% 暴雷股)
   - 采用 Probit 正态分位融合 (权重 35% / 35% / 30%)，保留顶部高置信度选股区分度。
-- **日频缓冲持仓 (`build_buffered_topk_weights`)**：等权持有 15 只股票，单行业权重上限 30%，最短持有 5 个交易日，跌出前 100 名才触发换出。
-- **风控与空窗期纯国内宏观 ETF 护盾**：大盘/小盘双均线 + 小盘急跌熔断状态机与 4 月财报季强制空仓，空仓现金自动切入纯国内宏观 ETF 护盾，支持以下池子配置：
-  - `domestic_core` (默认，5 只核心资产)：十年国债 `511260`、三十年国债 `511090`、黄金 `518880`、豆粕 `159985`、有色 `159980` + 货币基金 `511880` 兜底。
-  - `domestic_plus_energy` (6 只资产)：在 `domestic_core` 基础上增加能源化工 `159981`。
-  - `bond_gold_trend` (2 只基础对比)：十年国债 `511260` + 黄金 `518880` 趋势切换。
+- **低换手日频缓冲持仓 (`build_buffered_topk_weights`)**：等权持有 20 只股票，单行业权重上限 25%，最短持有 10 个交易日，跌出前 120 名才触发换出。
+- **风控与空窗期纯国内宏观 ETF 护盾 (每周五调仓 + 逆波动率加权)**：大盘/小盘双均线 + 小盘急跌熔断状态机 (熊市退出需连续 2 个交易日满足小盘 > 1.01 × MA20 且市场宽度 >= 50%，或站上 MA60)、因果融资流动性快退/半仓状态机与 4 月财报季强制空仓，空仓现金自动切入纯国内宏观 ETF 护盾：
+  - `domestic_plus_energy` (默认，6 只资产)：十年国债 `511260`、三十年国债 `511090`、黄金 `518880`、豆粕 `159985`、有色 `159980`、能源化工 `159981` + 货币基金 `511880` 兜底，每周调仓消除双周奇偶周相位偏差。
+  - `domestic_core` (5 只核心资产)：不含能源化工 `159981`。
+  - `bond_gold_trend` (2 只防御对比)：十年国债 `511260` + 黄金 `518880` 趋势切换。
 
 ## 常用命令 (严格使用 `uv`)
 
@@ -39,11 +39,11 @@ D:\MyQuant
 # 运行全部单元测试
 uv run python -m unittest discover -s tests -v
 
-# 运行 A 股小盘机器学习策略完整历史回测 (2018-2026，默认 domestic_core 护盾 + market_open 真实开盘价 5 bps)
+# 运行 A 股小盘机器学习策略完整历史回测 (2018-2026，默认 domestic_plus_energy 每周护盾 + market_open 真实开盘价)
 uv run python scripts/equities/run_smallcap_ml_backtest.py
 
-# 切换为包含能源化工 ETF 的护盾池，或自定义初始资金
-uv run python scripts/equities/run_smallcap_ml_backtest.py --shield domestic_plus_energy --exec market_open --capital 1000000
+# 切换为不含能源化工的护盾池，或自定义初始资金
+uv run python scripts/equities/run_smallcap_ml_backtest.py --shield domestic_core --exec market_open --capital 1000000
 
 # 快速验证指定近期区间 (自动跳过早期无关滚动窗口)
 uv run python scripts/equities/run_smallcap_ml_backtest.py --start 2025-01-01 --n-seeds 1 --no-save

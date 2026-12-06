@@ -123,12 +123,16 @@ def build_bear_regime_mask(
     ld_ratio: np.ndarray,
     *,
     min_dwell: int = 3,
+    exit_ma20_mult: float = 1.010,
+    exit_breadth_min: float = 0.50,
+    exit_confirm_days: int = 2,
 ) -> np.ndarray:
-    """Bear-defense state machine with hysteresis dwell and fast small-cap crash fuse."""
+    """Bear-defense state machine with hysteresis dwell, crash fuse, and MA20 exit confirmation."""
     n = len(sc_ew_nav)
     out = np.zeros(n, dtype=bool)
     in_bear = False
     dwell = 0
+    ma20_exit_streak = 0
 
     for t in range(n):
         if not (np.isfinite(sc_ew_ma60[t]) and np.isfinite(mkt_ew_ma60[t]) and np.isfinite(sc_ew_ma20[t])):
@@ -146,14 +150,16 @@ def build_bear_regime_mask(
             and (sc_ew_nav[t] < 0.97 * sc_ew_ma20[t])
             and (ld_ratio[t] >= 0.012)
         )
-        clear_exit = (
-            ((sc_ew_nav[t] > 1.005 * sc_ew_ma20[t]) and (breadth_ma20[t] >= 0.42))
-            or ((sc_ew_nav[t] > 1.005 * sc_ew_ma60[t]) and (sc_ew_nav[t] > sc_ew_ma20[t]))
-        )
+        ma20_reclaim_ok = (sc_ew_nav[t] > exit_ma20_mult * sc_ew_ma20[t]) and (breadth_ma20[t] >= exit_breadth_min)
+        ma20_exit_streak = (ma20_exit_streak + 1) if ma20_reclaim_ok else 0
+        ma60_reclaim_ok = (sc_ew_nav[t] > 1.005 * sc_ew_ma60[t]) and (sc_ew_nav[t] > sc_ew_ma20[t])
+        clear_exit = (ma20_exit_streak >= exit_confirm_days) or ma60_reclaim_ok
+
         if not in_bear:
             if (struct_enter and dwell >= min_dwell) or fast_sc_crash:
                 in_bear = True
                 dwell = 0
+                ma20_exit_streak = 0
         else:
             if clear_exit and dwell >= min_dwell:
                 in_bear = False
@@ -171,6 +177,9 @@ def compute_bear_regime(
     limit_down: np.ndarray,
     *,
     min_dwell: int = 3,
+    exit_ma20_mult: float = 1.010,
+    exit_breadth_min: float = 0.50,
+    exit_confirm_days: int = 2,
 ) -> np.ndarray:
     """Compute strictly causal defensive bear-regime boolean mask from market internals."""
     ret_a = np.where(traded, ret, np.nan)
@@ -198,6 +207,9 @@ def compute_bear_regime(
         sc_ew_ret5,
         ld_rat,
         min_dwell=min_dwell,
+        exit_ma20_mult=exit_ma20_mult,
+        exit_breadth_min=exit_breadth_min,
+        exit_confirm_days=exit_confirm_days,
     )
 
 
@@ -311,7 +323,7 @@ def build_macro_etf_shield_weights(
     core_bond_w: float = 0.0,
     weighting: str = "ew",
     ma_w: int = 60,
-    rebal_weeks: int = 2,
+    rebal_weeks: int = 1,
     week_phase: int = 0,
     entry_prem_cap: float = 0.015,
     hold_prem_cap: float = 0.030,

@@ -118,10 +118,10 @@ def build_buffered_topk_weights(
     univ_mask: np.ndarray,
     sw_l1: np.ndarray,
     *,
-    top_k: int = 15,
-    sell_buffer_k: int = 100,
-    max_ind_weight: float = 0.30,
-    min_hold_days: int = 5,
+    top_k: int = 20,
+    sell_buffer_k: int = 120,
+    max_ind_weight: float = 0.25,
+    min_hold_days: int = 10,
     check_every: int = 1,
 ) -> np.ndarray:
     """Causal daily buffered equal-weight top-K allocator with min-hold and industry cap."""
@@ -482,6 +482,9 @@ def run_smallcap_ml_backtest(
         univ.mv_rank,
         univ.limit_down,
         min_dwell=cfg.bear_min_dwell,
+        exit_ma20_mult=cfg.bear_exit_ma20_mult,
+        exit_breadth_min=cfg.bear_exit_breadth_min,
+        exit_confirm_days=cfg.bear_exit_confirm_days,
     )
     bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
         len(all_dates),

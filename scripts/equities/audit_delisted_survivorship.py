@@ -954,8 +954,9 @@ def main() -> None:
         p_lgbm = run_walkforward_gbdt(
             X, sc40, sc40, bind_tgts, vol20.astype(np.float64), dates,
             refit_months=cfg.refit_months, train_window=cfg.train_window, half_life=cfg.half_life,
-            max_depth=3, num_leaves=12, min_data_in_leaf=200, feature_fraction=0.45,
-            lambda_l2=120.0, n_rounds=105, n_seeds=cfg.n_seeds, extra_trees=False,
+            max_depth=cfg.lgbm_max_depth, num_leaves=cfg.lgbm_num_leaves,
+            min_data_in_leaf=cfg.lgbm_min_data_in_leaf, feature_fraction=0.45,
+            lambda_l2=cfg.lgbm_lambda_l2, n_rounds=cfg.lgbm_n_rounds, n_seeds=cfg.n_seeds, extra_trees=False,
             num_threads=cfg.num_threads, predict_start_idx=0, tag="lgbm_regression", verbose=True,
         )
         sc_lgbm = combine_gbdt_horizons(p_lgbm, sc40, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights)
@@ -968,8 +969,9 @@ def main() -> None:
         p_et = run_walkforward_gbdt(
             X, sc40, sc40, bind_tgts, vol20.astype(np.float64), dates,
             refit_months=cfg.refit_months, train_window=cfg.train_window, half_life=cfg.half_life,
-            max_depth=4, num_leaves=16, min_data_in_leaf=250, feature_fraction=0.35,
-            lambda_l2=150.0, n_rounds=130, n_seeds=cfg.n_seeds, extra_trees=True,
+            max_depth=cfg.et_max_depth, num_leaves=cfg.et_num_leaves,
+            min_data_in_leaf=cfg.et_min_data_in_leaf, feature_fraction=0.35,
+            lambda_l2=cfg.et_lambda_l2, n_rounds=cfg.et_n_rounds, n_seeds=cfg.n_seeds, extra_trees=True,
             num_threads=cfg.num_threads, predict_start_idx=0, tag="extratrees_regression", verbose=True,
         )
         sc_et = combine_gbdt_horizons(p_et, sc40, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights)
@@ -983,8 +985,9 @@ def main() -> None:
         p_sub = run_walkforward_asym_binary_gbdt(
             X, sc40, sc40, {h_one: bind_tgts[h_one]}, vol20.astype(np.float64), dates,
             refit_months=cfg.refit_months, train_window=cfg.train_window, half_life=cfg.half_life,
-            extra_trees=True, max_depth=4, num_leaves=16, min_data_in_leaf=250,
-            feature_fraction=0.35, lambda_l2=150.0, n_rounds=130, n_seeds=cfg.n_seeds,
+            extra_trees=True, max_depth=cfg.et_max_depth, num_leaves=cfg.et_num_leaves,
+            min_data_in_leaf=cfg.et_min_data_in_leaf, feature_fraction=0.35,
+            lambda_l2=cfg.et_lambda_l2, n_rounds=cfg.et_n_rounds, n_seeds=cfg.n_seeds,
             num_threads=cfg.num_threads, predict_start_idx=0, tag=f"asym_cls_h{h_one}", verbose=True,
         )
         np.savez(work_dir / f"p_cls_h{h_one}.npz", **p_sub)
@@ -1007,8 +1010,9 @@ def main() -> None:
             p_h20 = run_walkforward_asym_binary_gbdt(
                 X, sc40, sc40, {20: bind_tgts[20]}, vol20.astype(np.float64), dates,
                 refit_months=cfg.refit_months, train_window=cfg.train_window, half_life=cfg.half_life,
-                extra_trees=True, max_depth=4, num_leaves=16, min_data_in_leaf=250,
-                feature_fraction=0.35, lambda_l2=150.0, n_rounds=130, n_seeds=cfg.n_seeds,
+                extra_trees=True, max_depth=cfg.et_max_depth, num_leaves=cfg.et_num_leaves,
+                min_data_in_leaf=cfg.et_min_data_in_leaf, feature_fraction=0.35,
+                lambda_l2=cfg.et_lambda_l2, n_rounds=cfg.et_n_rounds, n_seeds=cfg.n_seeds,
                 num_threads=cfg.num_threads, predict_start_idx=0, tag="asym_cls_h20", verbose=True,
             )
             p_cls.update(p_h20)
@@ -1059,6 +1063,9 @@ def main() -> None:
             mv_rank,
             univ_limits[1],
             min_dwell=cfg.bear_min_dwell,
+            exit_ma20_mult=cfg.bear_exit_ma20_mult,
+            exit_breadth_min=cfg.bear_exit_breadth_min,
+            exit_confirm_days=cfg.bear_exit_confirm_days,
         )
         bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
             len(all_dates),
