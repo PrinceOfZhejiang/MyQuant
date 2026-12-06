@@ -274,6 +274,32 @@ class TestDataArchiveSync(unittest.TestCase):
         self.assertFalse(redirected.has_header("Authorization"))
         self.assertTrue(redirected.has_header("Accept"))
 
+    def test_rebalance_buffer_allows_fresh_entries_and_half_trims(self) -> None:
+        from myquant.core.engine import _apply_execution_constraints
+
+        cfg = SimConfig(
+            initial_capital=1_000_000.0,
+            max_leverage=1.0,
+            allow_short=False,
+            rebalance_buffer=0.020,
+            lot_size=100,
+            max_adv_pct=None,
+            enforce_price_limits=False,
+            lock_suspended=False,
+        )
+        px = np.array([10.0, 10.0, 10.0], dtype=np.float64)
+        traded = np.ones(3, dtype=bool)
+        limits = np.zeros(3, dtype=bool)
+        amt = np.full(3, 1e9, dtype=np.float64)
+
+        # Asset 0: fresh entry 0% -> 1.5% (< 2.0% buffer) MUST still buy 1500 shares!
+        # Asset 1: existing 5.0% -> 4.0% (drift 1.0% < 2.0% buffer) MUST hold 5000 shares!
+        # Asset 2: existing 5.0% -> 2.5% (trim 2.5% >= 2.0% buffer) MUST trim to 2500 shares!
+        prev_u = np.array([0.0, 5000.0, 5000.0], dtype=np.float64)
+        raw_tgt = np.array([1500.0, 4000.0, 2500.0], dtype=np.float64)
+        out_u = _apply_execution_constraints(prev_u, raw_tgt, px, 1_000_000.0, traded, limits, limits, amt, cfg)
+        np.testing.assert_allclose(out_u, np.array([1500.0, 5000.0, 2500.0]), atol=1e-9)
+
 
 if __name__ == "__main__":
     unittest.main()

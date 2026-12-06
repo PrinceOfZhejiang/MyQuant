@@ -108,7 +108,7 @@ def build_daily_signal_card(
 
     if target_df is not None and not target_df.empty:
         rows_txt: list[str] = ["**Target Portfolio**:"]
-        for _, r in target_df.head(25).iterrows():
+        for _, r in target_df.head(50).iterrows():
             sym = str(r.get("symbol", ""))
             cls = str(r.get("asset_class", ""))
             w = float(r.get("target_weight", 0.0)) * 100.0

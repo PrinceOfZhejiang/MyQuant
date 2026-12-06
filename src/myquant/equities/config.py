@@ -109,7 +109,7 @@ class SmallCapMLConfig:
     commission_bps: float = 2.5
     slippage_bps: float = 8.0
     stamp_duty_bps: float = 5.0
-    rebalance_buffer: float = 0.025
+    rebalance_buffer: float = 0.020
     lot_size: int = 100
     max_adv_pct: float = 0.05
     trading_days_per_year: int = 242

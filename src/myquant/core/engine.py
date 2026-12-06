@@ -174,7 +174,7 @@ def _apply_execution_constraints(
     if config.rebalance_buffer > 0.0 and capital_ref > 0.0:
         curr_exp = (prev_units * exec_px) / capital_ref
         tgt_exp = (target * exec_px) / capital_ref
-        keep = (target != 0.0) & (np.abs(tgt_exp - curr_exp) < config.rebalance_buffer)
+        keep = (prev_units != 0.0) & (target != 0.0) & (np.abs(tgt_exp - curr_exp) < config.rebalance_buffer)
         target = np.where(keep, prev_units, target)
 
     if config.lot_size > 1:

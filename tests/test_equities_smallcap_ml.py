@@ -1945,6 +1945,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertAlmostEqual(cfg.bear_exit_breadth_min, 0.50)
         self.assertEqual(cfg.shield_pool, "domestic_plus_energy")
         self.assertEqual(cfg.shield_rebal_weeks, 1)
+        self.assertAlmostEqual(cfg.rebalance_buffer, 0.020)
         self.assertEqual((cfg.lgbm_max_depth, cfg.lgbm_num_leaves, cfg.lgbm_min_data_in_leaf, cfg.lgbm_n_rounds), (3, 8, 300, 90))
         self.assertAlmostEqual(cfg.lgbm_lambda_l2, 250.0)
         self.assertEqual((cfg.et_max_depth, cfg.et_num_leaves, cfg.et_min_data_in_leaf, cfg.et_n_rounds), (3, 10, 350, 110))
