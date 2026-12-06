@@ -346,10 +346,10 @@ class TestStrategyResearchComponents(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            # Test default Kaggle Run-All path (focused_signoff=True, trains only stronger_regularization)
+            # Test focused small-cap ablation sign-off path (suite="ablations")
             report = run_strategy_research(
                 cfg,
-                suite="full",
+                suite="ablations",
                 output_dir=out_dir,
                 verbose=False,
             )

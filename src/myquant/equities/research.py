@@ -69,9 +69,14 @@ from myquant.equities.strategy import (
     compute_yearly_returns,
     count_weekly_orders,
 )
+from myquant.equities.alternative_strategies import (
+    ALTERNATIVE_STRATEGY_CATALOG,
+    ALTERNATIVE_STRATEGY_MAP,
+    run_alternative_strategies_lab,
+)
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
-ResearchSuite = Literal["diagnostics", "models", "ablations", "full"]
+ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "full"]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
 RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
@@ -102,8 +107,12 @@ RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
         "val_peg",
         "margin_balance",
         "margin_buy",
+        "bench_000300_SH",
+        "bench_000905_SH",
         "bench_000852_SH",
         "bench_932000_CSI",
+        "bench_000001_SH",
+        "bench_399006_SZ",
         "is_st",
     }
 )
@@ -2681,6 +2690,107 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         )
         lines.append("")
 
+    alt = report.get("alternative_strategies")
+    if alt:
+        am = alt.get("meta", {})
+        lines.append("## 1. Orthogonal Multi-Strategy Standalone Scorecard (8 bps Realistic + 20 bps OOS Stress)")
+        lines.append(
+            f"- evaluated_alternatives: `{am.get('n_strategies')}` | "
+            f"champion_april_ann: `{am.get('champ_april_ann_pct')}%` | "
+            f"champion_shield_days: `{am.get('champ_off_days_pct')}%` (ret=`{am.get('champ_off_ann_pct')}%`)"
+        )
+        lines.append(
+            _df_to_markdown_table(
+                alt.get("standalone_scorecard", []),
+                [
+                    "strategy",
+                    "family",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "full_calmar",
+                    "is_sharpe",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "ann_turnover",
+                    "slip20_oos_sharpe",
+                ],
+            )
+        )
+        lines.append("")
+
+        comp = alt.get("complementarity_table", [])
+        if comp:
+            lines.append("## 2. Complementarity, Gap-Filling & Portfolio Blend Audit vs Small-Cap Champion")
+            lines.append(
+                _df_to_markdown_table(
+                    comp,
+                    [
+                        "strategy",
+                        "corr_full",
+                        "corr_oos",
+                        "corr_champ_dd",
+                        "april_ann_pct",
+                        "champ_off_ann_pct",
+                        "b50_oos_sh",
+                        "b50_oos_mdd_pct",
+                        "vp_oos_sh",
+                        "vp_oos_mdd_pct",
+                        "vp_oos_calmar",
+                        "delta_full_sh",
+                        "delta_oos_sh",
+                    ],
+                )
+            )
+            lines.append("")
+
+        ms = alt.get("multi_sleeve_portfolios", [])
+        if ms:
+            lines.append("## 3. Canonical Multi-Sleeve Portfolios (3-to-5 Orthogonal Pillars, Zero OOS Peeking)")
+            lines.append(
+                _df_to_markdown_table(
+                    ms,
+                    [
+                        "strategy",
+                        "full_cagr_pct",
+                        "full_sharpe",
+                        "full_mdd_pct",
+                        "full_calmar",
+                        "is_sharpe",
+                        "oos_cagr_pct",
+                        "oos_sharpe",
+                        "oos_mdd_pct",
+                        "rec1y_ret_pct",
+                    ],
+                )
+            )
+            lines.append("")
+
+        yr_alt = alt.get("yearly_returns", [])
+        if yr_alt:
+            lines.append("## 4. Calendar-Year Returns Comparison (IS: <= 2022 | Blind OOS: >= 2023)")
+            lines.append(_df_to_markdown_table(yr_alt))
+            lines.append("")
+
+        corr_mat = alt.get("oos_correlation_matrix", [])
+        if corr_mat:
+            lines.append("## 5. Pairwise OOS Daily Return Correlation Matrix")
+            names_c = [str(r["strategy"]) for r in corr_mat]
+            codes_c = [f"S{i}" for i in range(len(names_c))]
+            legend = " | ".join(f"`{c}`={nm}" for c, nm in zip(codes_c, names_c))
+            lines.append(f"- Legend: {legend}")
+            compact_rows: list[dict[str, Any]] = []
+            for code_i, row_c in zip(codes_c, corr_mat):
+                cr_out: dict[str, Any] = {"id": code_i}
+                for code_j, nm_j in zip(codes_c, names_c):
+                    v = row_c.get(nm_j)
+                    cr_out[code_j] = f"{v:.2f}" if isinstance(v, (int, float)) else ""
+                compact_rows.append(cr_out)
+            lines.append(_df_to_markdown_table(compact_rows, ["id", *codes_c]))
+            lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -2704,11 +2814,12 @@ def run_strategy_research(
     suite: ResearchSuite = "full",
     model_names: list[str] | None = None,
     ablation_names: list[str] | None = None,
+    strategy_names: list[str] | None = None,
     output_dir: Path | str = DEFAULT_EQUITY_OUTPUT_DIR / "research",
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
-    if suite not in ("diagnostics", "models", "ablations", "full"):
+    if suite not in ("diagnostics", "models", "ablations", "strategies", "full"):
         raise ValueError(f"Unsupported research suite: {suite}")
 
     cfg = cfg or SmallCapMLConfig(
@@ -2718,6 +2829,78 @@ def run_strategy_research(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
+
+    run_alt_lab = (suite == "strategies") or (
+        suite == "full" and model_names is None and ablation_names is None
+    )
+    if run_alt_lab:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Multi-Strategy Exploration Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        alt_res = run_alternative_strategies_lab(
+            cfg,
+            strategy_names=strategy_names,
+            verbose=verbose,
+        )
+        elapsed_total = round(time.time() - t_start, 1)
+        report_alt: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "multi_strategy_lab": True,
+                "primary_model": "smallcap_ml_champion",
+                "primary_model_n_seeds": 2 if len(all_dates_raw) >= 400 else int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "alternative_strategies": alt_res,
+        }
+        pd.DataFrame(alt_res["standalone_scorecard"]).to_csv(out_dir / "alt_standalone_scorecard.csv", index=False)
+        pd.DataFrame(alt_res["complementarity_table"]).to_csv(out_dir / "alt_complementarity_audit.csv", index=False)
+        if alt_res["multi_sleeve_portfolios"]:
+            pd.DataFrame(alt_res["multi_sleeve_portfolios"]).to_csv(
+                out_dir / "alt_multi_sleeve_portfolios.csv", index=False
+            )
+        pd.DataFrame(alt_res["yearly_returns"]).to_csv(out_dir / "alt_yearly_returns.csv", index=False)
+        pd.DataFrame(alt_res["oos_correlation_matrix"]).to_csv(
+            out_dir / "alt_oos_correlation_matrix.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_alt, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_alt)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Multi-Strategy Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_alt
 
     if suite == "ablations":
         selected_models = ["stronger_regularization"]
@@ -2729,8 +2912,8 @@ def run_strategy_research(
     else:
         selected_models = [spec.name for spec in DEFAULT_MODEL_EXPERIMENTS]
 
-    # Single-model default full run acts as fast sign-off mode (skips already-verified redundant audits)
-    focused_signoff = (suite == "full") and (model_names is None) and (len(selected_models) == 1)
+    # Single-model default ablation run acts as fast sign-off mode (skips already-verified redundant audits)
+    focused_signoff = (suite in ("ablations", "full")) and (model_names is None) and (len(selected_models) == 1)
 
     need_features = suite in ("models", "ablations", "full")
     ctx = build_research_context(cfg, build_features=need_features, verbose=verbose)

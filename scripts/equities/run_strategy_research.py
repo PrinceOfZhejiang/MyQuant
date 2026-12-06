@@ -17,6 +17,7 @@ from myquant.equities.config import (
     DEFAULT_MACRO_ETF_DIR,
     SmallCapMLConfig,
 )
+from myquant.equities.alternative_strategies import ALTERNATIVE_STRATEGY_CATALOG
 from myquant.equities.research import (
     DEFAULT_ABLATION_EXPERIMENTS,
     DEFAULT_MODEL_EXPERIMENTS,
@@ -37,9 +38,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suite",
-        choices=("diagnostics", "models", "ablations", "full"),
+        choices=("diagnostics", "models", "ablations", "strategies", "full"),
         default="full",
-        help="Research suite to execute (default: full).",
+        help="Research suite to execute (default: full -> Multi-Strategy Exploration Lab).",
     )
     parser.add_argument(
         "--models",
@@ -52,9 +53,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional comma-separated ablation experiment names (overrides default ablation list).",
     )
     parser.add_argument(
+        "--strategies",
+        default="",
+        help="Optional comma-separated orthogonal strategy names for the multi-strategy lab.",
+    )
+    parser.add_argument(
         "--list-experiments",
         action="store_true",
-        help="Print all registered model and ablation experiments and exit.",
+        help="Print all registered alternative strategies, models, and ablations and exit.",
     )
     parser.add_argument(
         "--panel-path",
@@ -99,7 +105,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
     if args.list_experiments:
-        print("=== Registered Model Experiments ===")
+        print("=== Registered Orthogonal Alternative Strategies ===")
+        for meta in ALTERNATIVE_STRATEGY_CATALOG:
+            print(f"  - {meta.name:36s} [{meta.family}]: {meta.description}")
+        print("\n=== Registered Model Experiments ===")
         for spec in DEFAULT_MODEL_EXPERIMENTS:
             print(f"  - {spec.name:30s}: {spec.description}")
         print("\n=== Registered Regime & Execution Ablations ===")
@@ -124,6 +133,7 @@ def main(argv: list[str] | None = None) -> None:
         suite=args.suite,
         model_names=_split_csv_arg(args.models),
         ablation_names=_split_csv_arg(args.ablations),
+        strategy_names=_split_csv_arg(args.strategies),
         output_dir=args.output_dir,
         verbose=True,
     )
