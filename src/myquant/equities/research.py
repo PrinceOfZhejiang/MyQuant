@@ -168,6 +168,10 @@ class AblationExperimentSpec:
     strict_exit_ma20_mult: float = 1.010
     strict_exit_breadth_min: float = 0.50
     strict_exit_confirm_days: int = 2
+    frozen_scale: float | None = None
+    frozen_confirm_days: int = 1
+    rebalance_buffer: float | None = None
+    equity_weighting: Literal["ew", "inv_vol"] = "ew"
     shield_pool: ShieldPool | None = None
     shield_rebal_weeks: int | None = None
     shield_week_phase: int = 0
@@ -323,12 +327,171 @@ FINALS_BENCHMARK_ABLATION = AblationExperimentSpec(
     shield_week_phase=0,
 )
 
-# Focused 4-row sign-off comparison (prints exact Full / IS / OOS / Recent-1Y + 2018-2026 yearly table)
+# Focused structural research round: FROZEN_LIQ_HALF audit, drift-buffer friction,
+# causal inverse-vol equity weighting, and smoother holding period (all reusing 1 model train).
 DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     FINALS_BENCHMARK_ABLATION,
     AblationExperimentSpec(
+        name="no_frozen_half",
+        description="Disable FROZEN_LIQ_HALF (frozen_scale=1.0); keep bear shield, fast exit, and April shield.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="frozen_half_confirm2d",
+        description="Require 2 consecutive days of frozen liquidity before cutting equity exposure to 50%.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=0.50,
+        frozen_confirm_days=2,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="no_frozen_half__buf30",
+        description="Disable FROZEN_LIQ_HALF + widen existing-holding drift buffer to 3.0% (fresh entries exempt).",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        rebalance_buffer=0.030,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="top20_inv_vol",
+        description="Causal inverse-volatility weighting (20d vol clipped 20%-60% ann.) on Top-20 equity leg.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="no_frozen_half__inv_vol",
+        description="Disable FROZEN_LIQ_HALF + causal inverse-volatility weighting on Top-20 equity leg.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="no_frozen_half__smooth3_hold15d",
+        description="Disable FROZEN_LIQ_HALF + 3d score smoothing + 15d min-hold aligned to 10d-20d horizons.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=15,
+        max_ind_weight=0.25,
+        score_smooth_days=3,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="no_frozen_half__inv_vol__buf30",
+        description="Combine no_frozen_half + inverse-vol Top-20 + 3.0% existing-holding drift buffer.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        rebalance_buffer=0.030,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+    ),
+    AblationExperimentSpec(
+        name="no_frozen_half__slip20bps",
+        description="20 bps one-way equity slippage stress test on no_frozen_half.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+        slippage_bps=20.0,
+        is_stress_test=True,
+    ),
+    AblationExperimentSpec(
+        name="no_frozen_half__inv_vol__slip20bps",
+        description="20 bps one-way equity slippage stress test on no_frozen_half__inv_vol.",
+        top_k=20,
+        sell_buffer_k=120,
+        min_hold_days=10,
+        max_ind_weight=0.25,
+        strict_bear_exit=True,
+        strict_exit_ma20_mult=1.010,
+        strict_exit_breadth_min=0.50,
+        strict_exit_confirm_days=2,
+        frozen_scale=1.0,
+        equity_weighting="inv_vol",
+        shield_pool="domestic_plus_energy",
+        shield_rebal_weeks=1,
+        shield_week_phase=0,
+        slippage_bps=20.0,
+        is_stress_test=True,
+    ),
+)
+
+EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
+    AblationExperimentSpec(
         name="strict_exit_top20_hold10d__energy_wk1__slip20bps",
-        description="Champion execution under 20 bps one-way equity slippage stress test.",
+        description="Current production baseline under 20 bps one-way equity slippage stress test.",
         top_k=20,
         sell_buffer_k=120,
         min_hold_days=10,
@@ -371,9 +534,6 @@ DEFAULT_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
         strict_exit_confirm_days=2,
         shield_pool="bond_gold_trend",
     ),
-)
-
-EXTRA_ABLATION_EXPERIMENTS: tuple[AblationExperimentSpec, ...] = (
     AblationExperimentSpec(
         name="prod_binary_switch",
         description="Old live baseline: 1d MA20 bear exit, top_k=15, min_hold=5d, energy wk2 phase 0.",
@@ -648,6 +808,28 @@ def build_strict_bear_regime_mask(
     )
 
 
+def apply_equity_inv_vol_weighting(
+    w_ew: np.ndarray,
+    vol_20: np.ndarray,
+    *,
+    vol_floor_ann: float = 0.20,
+    vol_cap_ann: float = 0.60,
+    ann_days: int = 242,
+) -> np.ndarray:
+    """Reweight active equal-weight equity holdings by clipped inverse 20d volatility (strictly causal)."""
+    w = np.asarray(w_ew, dtype=np.float64)
+    active = w > 0.0
+    if not np.any(active):
+        return w.copy()
+    ann_vol = np.asarray(vol_20, dtype=np.float64) * np.sqrt(float(ann_days))
+    ann_vol_safe = np.where(np.isfinite(ann_vol) & (ann_vol > 0.0), ann_vol, 0.35)
+    clipped_vol = np.clip(ann_vol_safe, float(vol_floor_ann), float(vol_cap_ann))
+    raw = np.where(active, 1.0 / clipped_vol, 0.0)
+    row_sum = np.sum(raw, axis=1, keepdims=True)
+    orig_sum = np.sum(w, axis=1, keepdims=True)
+    return np.where(row_sum > 1e-12, (raw / np.where(row_sum > 1e-12, row_sum, 1.0)) * orig_sum, w)
+
+
 def fit_weighted_ridge(
     X: np.ndarray,
     y: np.ndarray,
@@ -852,6 +1034,77 @@ def audit_macro_etf_shields(ctx: ResearchContext) -> list[dict[str, Any]]:
                 "rec1y_ret_pct": m_1y.get("Total%"),
                 "latest_yr_pct": round(y_latest, 2) if np.isfinite(y_latest) else None,
                 "ann_turnover": round(float(ann_to), 2),
+            }
+        )
+    return rows
+
+
+def audit_frozen_liquidity_regime(ctx: ResearchContext) -> list[dict[str, Any]]:
+    """Quantify FROZEN_LIQ_HALF frequency, spell durations, and next-day small-cap vs ETF returns."""
+    n = int(np.sum(ctx.eval_mask))
+    if n < 2:
+        return []
+
+    sc_nav = ctx.sc_ew_nav[ctx.eval_mask]
+    sc_next1d = np.full(n, np.nan, dtype=np.float64)
+    sc_next1d[:-1] = sc_nav[1:] / np.where(sc_nav[:-1] > 0.0, sc_nav[:-1], np.nan) - 1.0
+
+    etf_next1d = np.full(n, np.nan, dtype=np.float64)
+    etf_next1d[:-1] = ctx.sh_ret_eval[1:]
+
+    eff_bear = (ctx.in_bear & (~ctx.bear_fast_exit))[ctx.eval_mask]
+    is_apr = ctx.is_april[ctx.eval_mask]
+    frozen_raw = ctx.frozen_liq[ctx.eval_mask]
+    frozen_act = (~is_apr) & (~eff_bear) & frozen_raw
+    normal_act = (~is_apr) & (~eff_bear) & (~frozen_raw)
+
+    windows = [
+        ("Full", np.ones(n, dtype=bool)),
+        ("IS (<=2022)", ctx.is_slice),
+        ("Blind OOS (>2022)", ctx.oos_slice),
+        ("Recent 1Y", ctx.recent_1y_slice),
+    ]
+    rows: list[dict[str, Any]] = []
+    for label, sl in windows:
+        n_win = int(np.sum(sl))
+        if n_win == 0:
+            continue
+        fa = frozen_act[sl]
+        na = normal_act[sl]
+        sc_w = sc_next1d[sl]
+        etf_w = etf_next1d[sl]
+
+        f_days = int(np.sum(fa))
+        # Spell counts & median duration of contiguous FROZEN_LIQ_HALF runs
+        padded = np.concatenate([[False], fa, [False]])
+        starts = np.flatnonzero((~padded[:-1]) & padded[1:])
+        ends = np.flatnonzero(padded[:-1] & (~padded[1:]))
+        durs = ends - starts
+        n_spells = int(len(durs))
+        med_dur = round(float(np.median(durs)), 1) if n_spells > 0 else 0.0
+
+        sc_f = sc_w[fa & np.isfinite(sc_w)]
+        etf_f = etf_w[fa & np.isfinite(etf_w)]
+        sc_n = sc_w[na & np.isfinite(sc_w)]
+        sc_f_bps = round(float(np.mean(sc_f) * 1e4), 2) if len(sc_f) > 0 else None
+        etf_f_bps = round(float(np.mean(etf_f) * 1e4), 2) if len(etf_f) > 0 else None
+        sc_n_bps = round(float(np.mean(sc_n) * 1e4), 2) if len(sc_n) > 0 else None
+        spread_bps = (
+            round(float(sc_f_bps - etf_f_bps), 2)
+            if (sc_f_bps is not None and etf_f_bps is not None)
+            else None
+        )
+        rows.append(
+            {
+                "window": label,
+                "frozen_days": f_days,
+                "frozen_share_pct": round(f_days / float(n_win) * 100.0, 2),
+                "frozen_spells": n_spells,
+                "median_spell_days": med_dur,
+                "frozen_sc_next1d_bps": sc_f_bps,
+                "frozen_etf_next1d_bps": etf_f_bps,
+                "frozen_sc_minus_etf_bps": spread_bps,
+                "normal_sc_next1d_bps": sc_n_bps,
             }
         )
     return rows
@@ -1458,6 +1711,8 @@ def evaluate_score_strategy(
     max_ind_weight = ab.max_ind_weight if ab.max_ind_weight is not None else cfg.max_ind_weight
     smooth_days = ab.score_smooth_days if ab.score_smooth_days is not None else cfg.score_smooth_days
     slippage_bps = ab.slippage_bps if ab.slippage_bps is not None else cfg.slippage_bps
+    rebalance_buffer = ab.rebalance_buffer if ab.rebalance_buffer is not None else cfg.rebalance_buffer
+    frozen_scale = ab.frozen_scale if ab.frozen_scale is not None else cfg.liquidity_frozen_scale
 
     sc_s = rolling_mean(score_mat, smooth_days, min_p=1) if smooth_days > 1 else score_mat
     w_topk = build_buffered_topk_weights(
@@ -1470,6 +1725,12 @@ def evaluate_score_strategy(
         min_hold_days=min_hold_days,
         check_every=cfg.check_every,
     )
+    if ab.equity_weighting == "inv_vol":
+        w_topk = apply_equity_inv_vol_weighting(
+            w_topk,
+            ctx.univ.vol_20,
+            ann_days=cfg.trading_days_per_year,
+        )
 
     if ab.strict_bear_exit:
         bear_mask_eff = build_strict_bear_regime_mask(
@@ -1494,14 +1755,19 @@ def evaluate_score_strategy(
         if ab.use_fast_exit
         else np.zeros_like(ctx.bear_fast_exit, dtype=bool)
     )
+    frozen_mask = (
+        confirm_consecutive_true(ctx.frozen_liq, ab.frozen_confirm_days)
+        if ab.frozen_confirm_days > 1
+        else ctx.frozen_liq
+    )
     w_scaled = apply_regime_state_machine(
         w_topk,
         bear_mask_eff,
         april_mask=ctx.is_april,
         april_scale=cfg.april_scale,
         bear_fast_exit=fe_mask,
-        frozen_liquidity=ctx.frozen_liq,
-        frozen_scale=cfg.liquidity_frozen_scale,
+        frozen_liquidity=frozen_mask,
+        frozen_scale=frozen_scale,
     )
 
     if ab.half_below_ma60:
@@ -1535,7 +1801,7 @@ def evaluate_score_strategy(
         allow_short=False,
         execution_price="next_open",
         rebalance_freq="daily",
-        rebalance_buffer=cfg.rebalance_buffer,
+        rebalance_buffer=rebalance_buffer,
         lock_suspended=True,
         enforce_price_limits=True,
         lot_size=cfg.lot_size,
@@ -2037,10 +2303,36 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             )
             lines.append("")
 
+    frozen_audit = report.get("frozen_liquidity_audit")
+    if frozen_audit:
+        heading_fr = (
+            "## 1. FROZEN_LIQ_HALF Causal Evidence Audit (Next-Day Small-Cap vs Macro ETF)"
+            if is_focused_signoff
+            else "## 3b. FROZEN_LIQ_HALF Causal Evidence Audit"
+        )
+        lines.append(heading_fr)
+        lines.append(
+            _df_to_markdown_table(
+                frozen_audit,
+                [
+                    "window",
+                    "frozen_days",
+                    "frozen_share_pct",
+                    "frozen_spells",
+                    "median_spell_days",
+                    "frozen_sc_next1d_bps",
+                    "frozen_etf_next1d_bps",
+                    "frozen_sc_minus_etf_bps",
+                    "normal_sc_next1d_bps",
+                ],
+            )
+        )
+        lines.append("")
+
     abls = report.get("ablation_comparison")
     if abls:
         heading = (
-            "## 1. Full-Period, In-Sample (IS), Blind OOS & Recent-1Y Complete Verification"
+            "## 2. Full-Period, In-Sample (IS), Blind OOS & Recent-1Y Ablation Scorecard"
             if is_focused_signoff
             else "## 4. Macro ETF Shield, Bear Exit & Execution Ablations (Full / IS / OOS / Recent-1Y)"
         )
@@ -2076,7 +2368,7 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
     yearly_table = report.get("ablation_yearly_table")
     if yearly_table:
         heading_yr = (
-            "## 2. Calendar-Year Returns Comparison (IS: <= 2022 | Blind OOS: >= 2023)"
+            "## 3. Calendar-Year Returns Comparison (IS: <= 2022 | Blind OOS: >= 2023)"
             if is_focused_signoff
             else "## 4b. Calendar-Year Returns Breakdown (%)"
         )
@@ -2174,6 +2466,7 @@ def run_strategy_research(
     paper_ledgers = {} if focused_signoff else inspect_paper_ledgers(cfg.equity_data_dir)
     regime_audit = None if focused_signoff else audit_regime_and_switches(ctx)
     shield_audit = [] if focused_signoff else audit_macro_etf_shields(ctx)
+    frozen_liquidity_audit = audit_frozen_liquidity_regime(ctx)
     feature_audit = audit_features_and_health(ctx) if (need_features and not focused_signoff) else None
 
     model_scores: dict[str, np.ndarray] = {}
@@ -2343,6 +2636,7 @@ def run_strategy_research(
         "paper_ledgers": paper_ledgers,
         "regime_audit": reg_json,
         "shield_audit": shield_audit,
+        "frozen_liquidity_audit": frozen_liquidity_audit,
         "feature_audit": feat_json,
         "model_comparison": model_comp_rows,
         "baseline_detail": baseline_detail,

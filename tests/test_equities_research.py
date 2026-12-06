@@ -18,6 +18,7 @@ from myquant.equities.research import (
     DEFAULT_ABLATION_EXPERIMENTS,
     DEFAULT_MODEL_EXPERIMENTS,
     MODEL_EXPERIMENT_MAP,
+    apply_equity_inv_vol_weighting,
     apply_gradual_reentry_scale,
     apply_selective_gradual_reentry_scale,
     build_strict_bear_regime_mask,
@@ -129,7 +130,7 @@ class TestStrategyResearchComponents(unittest.TestCase):
     def test_registries_and_cli_parsing(self) -> None:
         self.assertEqual(len(DEFAULT_MODEL_EXPERIMENTS), 1)
         self.assertEqual(DEFAULT_MODEL_EXPERIMENTS[0].name, "stronger_regularization")
-        self.assertEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 4)
+        self.assertEqual(len(DEFAULT_ABLATION_EXPERIMENTS), 10)
         self.assertTrue(all(spec.n_seeds_override == 2 for spec in DEFAULT_MODEL_EXPERIMENTS))
         self.assertIn("baseline_prod_85f", MODEL_EXPERIMENT_MAP)
         self.assertIn("stronger_regularization", MODEL_EXPERIMENT_MAP)
@@ -138,6 +139,9 @@ class TestStrategyResearchComponents(unittest.TestCase):
         self.assertIn("prod_binary_switch", ABLATION_EXPERIMENT_MAP)
         self.assertIn("strict_exit_top20_hold10d__energy_wk1", ABLATION_EXPERIMENT_MAP)
         self.assertIn("strict_exit_top20_hold10d__energy_wk1__slip20bps", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("no_frozen_half", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("no_frozen_half__inv_vol", ABLATION_EXPERIMENT_MAP)
+        self.assertIn("no_frozen_half__slip20bps", ABLATION_EXPERIMENT_MAP)
         self.assertIn("confirm_2d_plus_gradual_3d", ABLATION_EXPERIMENT_MAP)
 
         args = research_cli.parse_args(
@@ -351,9 +355,10 @@ class TestStrategyResearchComponents(unittest.TestCase):
             )
             self.assertTrue(report["meta"]["focused_signoff"])
             self.assertEqual(len(report["model_comparison"]), 1)
-            self.assertEqual(len(report["ablation_comparison"]), 4)
-            # 4 variants + 1 equity_only reference row
-            self.assertEqual(len(report["ablation_yearly_table"]), 5)
+            self.assertEqual(len(report["ablation_comparison"]), 10)
+            # 10 variants + 1 equity_only reference row
+            self.assertEqual(len(report["ablation_yearly_table"]), 11)
+            self.assertEqual(len(report["frozen_liquidity_audit"]), 4)
             self.assertIsNotNone(report["equity_leg_summary"])
             self.assertIsNone(report["feature_audit"])
             self.assertTrue((out_dir / "ai_handoff_report.md").exists())
@@ -369,9 +374,10 @@ class TestStrategyResearchComponents(unittest.TestCase):
             self.assertIn("is_mdd_pct", first_row)
             md_txt = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
             self.assertIn("[AI_HANDOFF_BEGIN]", md_txt)
+            self.assertIn("FROZEN_LIQ_HALF Causal Evidence Audit", md_txt)
             self.assertIn("Full-Period, In-Sample (IS), Blind OOS", md_txt)
             self.assertIn("Calendar-Year Returns Comparison", md_txt)
-            self.assertIn("strict_exit_top20_hold10d__energy_wk1__slip20bps", md_txt)
+            self.assertIn("no_frozen_half__inv_vol__slip20bps", md_txt)
             self.assertIn("__equity_only", md_txt)
             # Confirm redundant already-printed sections are omitted in focused sign-off mode
             self.assertNotIn("Standalone Macro ETF Shield Comparison", md_txt)
@@ -463,6 +469,24 @@ class TestStrategyResearchComponents(unittest.TestCase):
         self.assertTrue(bool(mask[7]))
         self.assertTrue(bool(mask[11]))
         self.assertFalse(bool(mask[12]))
+
+    def test_apply_equity_inv_vol_weighting_clips_and_preserves_sum(self) -> None:
+        w_ew = np.array([[0.25, 0.25, 0.25, 0.25, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+        # Daily vols -> ann vols ~ [0.10 (floored to 0.20), 0.30, 0.90 (capped to 0.60), NaN (fallback 0.35), 0.20]
+        ann_factor = np.sqrt(242.0)
+        vol20 = np.array(
+            [
+                [0.10 / ann_factor, 0.30 / ann_factor, 0.90 / ann_factor, np.nan, 0.20 / ann_factor],
+                [0.20 / ann_factor, 0.20 / ann_factor, 0.20 / ann_factor, 0.20 / ann_factor, 0.20 / ann_factor],
+            ],
+            dtype=np.float64,
+        )
+        out = apply_equity_inv_vol_weighting(w_ew, vol20, vol_floor_ann=0.20, vol_cap_ann=0.60, ann_days=242)
+        self.assertAlmostEqual(float(out[0].sum()), 1.0, places=9)
+        self.assertEqual(float(out[0, 4]), 0.0)
+        self.assertAlmostEqual(float(out[0, 0] / out[0, 2]), 3.0, places=6)  # 0.60 / 0.20
+        self.assertGreater(float(out[0, 1]), float(out[0, 3]))  # 0.30 < 0.35 fallback
+        self.assertAlmostEqual(float(out[1].sum()), 0.0, places=9)
 
 
 if __name__ == "__main__":
