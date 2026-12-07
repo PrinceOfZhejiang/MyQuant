@@ -74,10 +74,11 @@ from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_MAP,
     run_alternative_strategies_lab,
 )
+from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
-ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "trinity", "full"]
+ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "trinity", "relay", "full"]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
 RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
@@ -2881,6 +2882,67 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             lines.append(_df_to_markdown_table(p_corr))
             lines.append("")
 
+    relay = report.get("relay_lab")
+    if relay:
+        rm = relay.get("meta", {})
+        lines.append("## 1. Small-Cap Off-Day Forensic Audit (Annualized Return % by Exact Regime Bucket)")
+        lines.append(
+            f"- sc_active_days: `{rm.get('sc_active_days_pct')}%` | "
+            f"sc_off_days: `{rm.get('sc_off_days_pct')}%` | "
+            f"variants_tested: `{rm.get('n_variants')}`"
+        )
+        lines.append(_df_to_markdown_table(relay.get("off_day_forensic_audit", [])))
+        lines.append("")
+
+        lines.append("## 2. Full-Throttle Dynamic Relay & Shield Upgrade Scorecard (Unified 8 bps + 20 bps Execution)")
+        lines.append(
+            _df_to_markdown_table(
+                relay.get("relay_scorecard", []),
+                [
+                    "variant",
+                    "group",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "full_calmar",
+                    "is_cagr_pct",
+                    "is_sharpe",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "slip20_full_cagr",
+                    "slip20_oos_sh",
+                ],
+            )
+        )
+        lines.append("")
+
+        lines.append("## 3. Switching Friction, Exposure Share & Off-Day Realized Return Audit")
+        lines.append(
+            _df_to_markdown_table(
+                relay.get("relay_friction_audit", []),
+                [
+                    "variant",
+                    "sc_days_pct",
+                    "ml_relay_days_pct",
+                    "shield_days_pct",
+                    "state_switches",
+                    "ann_turnover",
+                    "orders_wk",
+                    "off_day_ann_pct",
+                    "slip20_cagr_drag",
+                ],
+            )
+        )
+        lines.append("")
+
+        yr_rl = relay.get("relay_yearly_returns", [])
+        if yr_rl:
+            lines.append("## 4. Calendar-Year Returns Comparison (IS: <= 2022 | Blind OOS: >= 2023)")
+            lines.append(_df_to_markdown_table(yr_rl))
+            lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -2909,7 +2971,7 @@ def run_strategy_research(
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
-    if suite not in ("diagnostics", "models", "ablations", "strategies", "trinity", "full"):
+    if suite not in ("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "full"):
         raise ValueError(f"Unsupported research suite: {suite}")
 
     cfg = cfg or SmallCapMLConfig(
@@ -2920,9 +2982,69 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_trinity = (suite == "trinity") or (
+    run_relay = (suite == "relay") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_relay:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-3 Full-Throttle Dynamic Relay Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        relay_res = run_relay_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_relay: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "relay_lab": True,
+                "primary_model": "smallcap_ml_champion",
+                "primary_model_n_seeds": 2 if len(all_dates_raw) >= 400 else int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "relay_lab": relay_res,
+        }
+        pd.DataFrame(relay_res["off_day_forensic_audit"]).to_csv(out_dir / "relay_off_day_audit.csv", index=False)
+        pd.DataFrame(relay_res["relay_scorecard"]).to_csv(out_dir / "relay_scorecard.csv", index=False)
+        pd.DataFrame(relay_res["relay_friction_audit"]).to_csv(out_dir / "relay_friction_audit.csv", index=False)
+        pd.DataFrame(relay_res["relay_yearly_returns"]).to_csv(out_dir / "relay_yearly_returns.csv", index=False)
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_relay, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_relay)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Relay Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_relay
+
+    run_trinity = suite == "trinity"
     if run_trinity:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

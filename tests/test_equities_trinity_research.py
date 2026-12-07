@@ -143,8 +143,8 @@ class TestTrinityResearchLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            # Default Kaggle Run-All path: suite="full" -> Round-2 Trinity Lab
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            # Round-2 Trinity Lab path: suite="trinity"
+            report = run_strategy_research(cfg, suite="trinity", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["trinity_lab"])
             tr = report["trinity_lab"]
             self.assertEqual(len(tr["midlarge_model_showdown"]), 5)
