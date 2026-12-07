@@ -682,3 +682,93 @@ def export_latest_rebalance_signals(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(out_p, index=False)
     return df
+
+
+def canonical_to_goldminer_symbol(symbol: str) -> str:
+    """Convert canonical symbol (`600519.SH`, `000001.SZ`) to GoldMiner format (`SHSE.600519`)."""
+    s = str(symbol).strip().upper()
+    if s.startswith(("SHSE.", "SZSE.")):
+        return s
+    if "." not in s:
+        return ""
+    code, mkt = s.split(".", 1)
+    prefix = {"SH": "SHSE", "SZ": "SZSE"}.get(mkt)
+    return f"{prefix}.{code}" if prefix else ""
+
+
+def export_daily_target_weights(
+    dates: pd.DatetimeIndex,
+    symbols: list[str],
+    equity_weights: np.ndarray,
+    shield_weights: pd.DataFrame | None = None,
+    output_path: Path | str | None = None,
+    *,
+    min_weight: float = 1e-4,
+) -> pd.DataFrame:
+    """Export causal daily combined target weights (`signal_date` -> next trading day `execute_date`).
+
+    Each row maps a post-close signal on `dates[t]` to execution at open of `dates[t + 1]`
+    (`signal_date < execute_date`), preventing lookahead bias in third-party event-driven engines
+    such as GoldMiner 3 (`gm.api`). Days with zero equity and zero shield exposure emit an explicit
+    `CASH` marker row so replay engines liquidate existing holdings cleanly.
+    """
+    columns = ["signal_date", "execute_date", "symbol", "gm_symbol", "asset_type", "target_weight"]
+    n_t = len(dates)
+    if n_t < 2:
+        df_empty = pd.DataFrame(columns=columns)
+        if output_path is not None:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            df_empty.to_csv(out_p, index=False)
+        return df_empty
+
+    w_eq_all = np.asarray(equity_weights, dtype=np.float64)
+    if w_eq_all.shape[0] != n_t or w_eq_all.shape[1] != len(symbols):
+        raise ValueError(
+            f"equity_weights shape {w_eq_all.shape} does not match ({n_t}, {len(symbols)})."
+        )
+
+    sh_aligned: np.ndarray | None = None
+    sh_syms: list[str] = []
+    sh_gm_syms: list[str] = []
+    if shield_weights is not None and not shield_weights.empty:
+        sh_df = shield_weights.reindex(dates).fillna(0.0)
+        sh_syms = [str(c) for c in sh_df.columns]
+        sh_gm_syms = [canonical_to_goldminer_symbol(c) for c in sh_syms]
+        sh_aligned = sh_df.to_numpy(dtype=np.float64)
+
+    eq_gm_syms = [canonical_to_goldminer_symbol(s) for s in symbols]
+    date_strs = [pd.Timestamp(d).strftime("%Y-%m-%d") for d in dates]
+
+    rows: list[tuple[str, str, str, str, str, float]] = []
+    for t in range(n_t - 1):
+        sig_d = date_strs[t]
+        exec_d = date_strs[t + 1]
+        eq_row = w_eq_all[t]
+        valid_eq = np.isfinite(eq_row) & (eq_row > min_weight)
+        eq_sum = float(np.sum(eq_row[valid_eq])) if np.any(valid_eq) else 0.0
+        idle_cash = max(0.0, 1.0 - eq_sum)
+
+        day_rows_start = len(rows)
+        for idx in np.flatnonzero(valid_eq):
+            gm_sym = eq_gm_syms[int(idx)]
+            if not gm_sym:
+                continue
+            rows.append((sig_d, exec_d, symbols[int(idx)], gm_sym, "equity", round(float(eq_row[int(idx)]), 6)))
+
+        if idle_cash > min_weight and sh_aligned is not None:
+            sh_row = sh_aligned[t]
+            for j, w_val in enumerate(sh_row):
+                eff_w = idle_cash * float(w_val)
+                if np.isfinite(eff_w) and eff_w > min_weight and sh_gm_syms[j]:
+                    rows.append((sig_d, exec_d, sh_syms[j], sh_gm_syms[j], "macro_etf", round(eff_w, 6)))
+
+        if len(rows) == day_rows_start:
+            rows.append((sig_d, exec_d, "CASH", "", "cash", 0.0))
+
+    df = pd.DataFrame(rows, columns=columns)
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(out_p, index=False)
+    return df

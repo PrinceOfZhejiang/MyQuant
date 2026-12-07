@@ -2289,6 +2289,92 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             )
             self.assertEqual(res_mon["hold_days"]["511260.SH"], 2)
 
+    def test_goldminer_daily_weight_export_and_replay_logic(self) -> None:
+        import importlib.util
+        import json
+        from pathlib import Path
+        import tempfile
+
+        from myquant.equities import canonical_to_goldminer_symbol, export_daily_target_weights
+
+        self.assertEqual(canonical_to_goldminer_symbol("600519.SH"), "SHSE.600519")
+        self.assertEqual(canonical_to_goldminer_symbol("000001.SZ"), "SZSE.000001")
+        self.assertEqual(canonical_to_goldminer_symbol("SHSE.511260"), "SHSE.511260")
+        self.assertEqual(canonical_to_goldminer_symbol("830799.BJ"), "")
+
+        dates = pd.DatetimeIndex(["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"], tz="UTC")
+        symbols = ["600519.SH", "000001.SZ"]
+        eq_w = np.array(
+            [
+                [0.50, 0.50],  # Day 0: 100% equity
+                [0.40, 0.00],  # Day 1: 40% equity + 60% shield
+                [0.00, 0.00],  # Day 2: 0% equity + 0% shield -> explicit CASH liquidation row
+                [0.50, 0.50],  # Day 3: last day omitted (no t+1 execute_date in history)
+            ],
+            dtype=np.float64,
+        )
+        sh_w = pd.DataFrame(
+            [
+                [0.50, 0.50],
+                [0.50, 0.50],
+                [0.00, 0.00],
+                [0.50, 0.50],
+            ],
+            index=dates,
+            columns=["511260.SH", "511090.SH"],
+        )
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "goldminer_replay_test",
+            root / "scripts" / "equities" / "goldminer_weight_replay_strategy.py",
+        )
+        replay = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(replay)
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "smallcap_ml_goldminer_weights.csv"
+            df = export_daily_target_weights(dates, symbols, eq_w, sh_w, output_path=csv_path)
+            self.assertTrue(csv_path.exists())
+            self.assertTrue((df["signal_date"] < df["execute_date"]).all())
+            self.assertEqual(sorted(df["signal_date"].unique().tolist()), ["2026-12-01", "2026-12-02", "2026-12-03"])
+            self.assertEqual(sorted(df["execute_date"].unique().tolist()), ["2026-12-02", "2026-12-03", "2026-12-04"])
+
+            # Day 1 combined weights must sum to 1.0 (0.40 equity + 0.30 + 0.30 ETFs)
+            d1 = df[df["signal_date"] == "2026-12-02"]
+            self.assertAlmostEqual(float(d1["target_weight"].sum()), 1.0, places=5)
+            self.assertEqual(set(d1["gm_symbol"]), {"SHSE.600519", "SHSE.511260", "SHSE.511090"})
+
+            # Replay loader must preserve empty dict on explicit CASH day
+            sched = replay.load_weight_schedule(csv_path)
+            self.assertEqual(sched["2026-12-03"], {})
+            self.assertAlmostEqual(sched["2026-12-02"]["SHSE.511260"], 0.30, places=5)
+
+            # Rebalance actions: sell exits & trims first, skip suspended and tiny drifts, reserve 0.5% cash
+            sells, buys = replay.compute_replay_rebalance_actions(
+                target_weights={"SHSE.600519": 0.50, "SHSE.511260": 0.50},
+                current_weights={"SZSE.000001": 0.40, "SHSE.600519": 0.49, "SHSE.600000": 0.10},
+                suspended_symbols={"SHSE.600000"},
+                drift_buffer=0.020,
+                cash_reserve_pct=0.005,
+            )
+            self.assertEqual(sells, [("SZSE.000001", 0.0)])
+            self.assertEqual(buys, [("SHSE.511260", 0.4975)])
+
+            # Full liquidation on CASH day sells all non-suspended holdings
+            sells_cash, buys_cash = replay.compute_replay_rebalance_actions(
+                target_weights=sched["2026-12-03"],
+                current_weights={"SHSE.600519": 0.50, "SHSE.511260": 0.50},
+            )
+            self.assertEqual(sells_cash, [("SHSE.511260", 0.0), ("SHSE.600519", 0.0)])
+            self.assertEqual(buys_cash, [])
+
+        # Validate notebook JSON integrity
+        nb_path = root / "notebooks" / "kaggle_goldminer_backtest_export.ipynb"
+        nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(nb_data.get("cells", [])), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
