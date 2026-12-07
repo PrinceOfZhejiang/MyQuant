@@ -2079,6 +2079,216 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertIn("511260.SH", card_txt)
         self.assertIn("518880.SH", card_txt)
 
+    def test_gmtrade_executor_market_hours_safety_lock(self) -> None:
+        import importlib.util
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import tempfile
+
+        spec = importlib.util.spec_from_file_location(
+            "gmtrade_executor_hours_lock",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "gmtrade_executor.py",
+        )
+        gm = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(gm)
+
+        bjt = timezone(timedelta(hours=8))
+        # 2026-12-07 is Monday; 2026-12-12 is Saturday
+        allowed_times = [
+            datetime(2026, 12, 7, 9, 15, 0, tzinfo=bjt),
+            datetime(2026, 12, 7, 9, 30, 5, tzinfo=bjt),
+            datetime(2026, 12, 7, 11, 29, 59, tzinfo=bjt),
+            datetime(2026, 12, 7, 13, 0, 0, tzinfo=bjt),
+            datetime(2026, 12, 7, 14, 56, 59, tzinfo=bjt),
+        ]
+        blocked_times = [
+            datetime(2026, 12, 7, 8, 55, 0, tzinfo=bjt),
+            datetime(2026, 12, 7, 9, 14, 59, tzinfo=bjt),
+            datetime(2026, 12, 7, 11, 30, 0, tzinfo=bjt),
+            datetime(2026, 12, 7, 12, 30, 0, tzinfo=bjt),
+            datetime(2026, 12, 7, 14, 57, 0, tzinfo=bjt),
+            datetime(2026, 12, 7, 16, 1, 0, tzinfo=bjt),
+            datetime(2026, 12, 12, 9, 30, 0, tzinfo=bjt),  # Saturday
+            datetime(2026, 12, 13, 10, 0, 0, tzinfo=bjt),  # Sunday
+        ]
+        for dt in allowed_times:
+            ok, _ = gm.is_a_share_order_session(dt)
+            self.assertTrue(ok, f"Expected allowed at {dt}")
+        for dt in blocked_times:
+            ok, _ = gm.is_a_share_order_session(dt)
+            self.assertFalse(ok, f"Expected blocked at {dt}")
+
+        connect_calls: list[str] = []
+
+        def _fake_connect(token: str, account_id: str, endpoint: str) -> object:
+            connect_calls.append(endpoint)
+            raise RuntimeError("SENTINEL_REACHED_CONNECT")
+
+        gm._connect_gmtrade = _fake_connect
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "latest_target_weights.csv"
+            rep_path = Path(td) / "report.json"
+            pd.DataFrame([{"symbol": "511090.SH", "target_weight": 0.50}]).to_csv(csv_path, index=False)
+
+            # 1. Monday 16:01 BJT with wait_until="09:30" MUST block without connecting
+            rep = gm.execute_target_weights(
+                "tok",
+                "acc",
+                csv_path,
+                endpoint="api.myquant.cn:9000",
+                wait_until="09:30",
+                dry_run=False,
+                now_bjt=datetime(2026, 12, 7, 16, 1, 0, tzinfo=bjt),
+                report_out=rep_path,
+            )
+            self.assertTrue(rep.get("blocked_by_market_hours"))
+            self.assertEqual(rep["sell_orders"], [])
+            self.assertEqual(rep["buy_orders"], [])
+            self.assertEqual(connect_calls, [])
+            self.assertTrue(rep_path.exists())
+
+            # 2. Saturday 09:20 BJT even with wait_until="09:30" MUST block immediately
+            rep_wknd = gm.execute_target_weights(
+                "tok",
+                "acc",
+                csv_path,
+                endpoint="api.myquant.cn:9000",
+                wait_until="09:30",
+                dry_run=False,
+                now_bjt=datetime(2026, 12, 12, 9, 20, 0, tzinfo=bjt),
+            )
+            self.assertTrue(rep_wknd.get("blocked_by_market_hours"))
+            self.assertEqual(connect_calls, [])
+
+            # 3. Monday 08:55 BJT without wait_until MUST block immediately
+            rep_pre = gm.execute_target_weights(
+                "tok",
+                "acc",
+                csv_path,
+                endpoint="api.myquant.cn:9000",
+                wait_until="",
+                dry_run=False,
+                now_bjt=datetime(2026, 12, 7, 8, 55, 0, tzinfo=bjt),
+            )
+            self.assertTrue(rep_pre.get("blocked_by_market_hours"))
+            self.assertEqual(connect_calls, [])
+
+            # 4. Monday 08:55 BJT WITH wait_until="09:30" passes safety lock (waits to 09:30:05)
+            with self.assertRaisesRegex(RuntimeError, "SENTINEL_REACHED_CONNECT"):
+                gm.execute_target_weights(
+                    "tok",
+                    "acc",
+                    csv_path,
+                    endpoint="api.myquant.cn:9000",
+                    wait_until="09:30",
+                    dry_run=False,
+                    now_bjt=datetime(2026, 12, 7, 8, 55, 0, tzinfo=bjt),
+                )
+            self.assertEqual(len(connect_calls), 1)
+
+            # 5. dry_run=True still works after hours for safe preview
+            with self.assertRaisesRegex(RuntimeError, "SENTINEL_REACHED_CONNECT"):
+                gm.execute_target_weights(
+                    "tok",
+                    "acc",
+                    csv_path,
+                    endpoint="api.myquant.cn:9000",
+                    dry_run=True,
+                    now_bjt=datetime(2026, 12, 7, 16, 1, 0, tzinfo=bjt),
+                )
+            self.assertEqual(len(connect_calls), 2)
+
+    def test_gmtrade_export_state_weekend_hold_days_and_empty_account(self) -> None:
+        import importlib.util
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import tempfile
+
+        spec = importlib.util.spec_from_file_location(
+            "gmtrade_executor_export_state",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "gmtrade_executor.py",
+        )
+        gm = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(gm)
+
+        bjt = timezone(timedelta(hours=8))
+        # 2026-12-11 is Friday, 12-12 Saturday, 12-13 Sunday, 12-14 Monday
+        self.assertEqual(gm.resolve_hold_days_date_bjt(datetime(2026, 12, 11, 16, 0, tzinfo=bjt)), "2026-12-11")
+        self.assertEqual(gm.resolve_hold_days_date_bjt(datetime(2026, 12, 12, 10, 0, tzinfo=bjt)), "2026-12-11")
+        self.assertEqual(gm.resolve_hold_days_date_bjt(datetime(2026, 12, 13, 21, 0, tzinfo=bjt)), "2026-12-11")
+        self.assertEqual(gm.resolve_hold_days_date_bjt(datetime(2026, 12, 14, 8, 50, tzinfo=bjt)), "2026-12-14")
+
+        mock_state: dict[str, object] = {
+            "cash": {"nav": 1_000_000.0, "available": 1_000_000.0, "pnl": 0.0},
+            "positions": {},
+        }
+        gm._connect_gmtrade = lambda token, account_id, endpoint: object()
+        gm._snapshot_gmtrade_account = lambda gmt, account_id: (mock_state["cash"], mock_state["positions"])
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_out = Path(td) / "current_account_state.csv"
+            hd_path = Path(td) / "gmtrade_hold_days.json"
+
+            # 1. Empty account with no prior tracker: must NOT create gmtrade_hold_days.json
+            gm.export_account_state(
+                "tok",
+                "acc",
+                endpoint="api.myquant.cn:9000",
+                state_csv_out=csv_out,
+                hold_days_path=hd_path,
+                now_bjt=datetime(2026, 12, 11, 16, 0, tzinfo=bjt),
+            )
+            self.assertTrue(csv_out.exists())
+            self.assertFalse(hd_path.exists())
+
+            # 2. Hold position on Friday -> hold_days=1; Sat & Sun runs must NOT increment it
+            mock_state["positions"] = {
+                "511260.SH": {"volume": 3600.0, "sellable": 3600.0, "price": 137.0, "market_value": 493_200.0},
+            }
+            res_fri = gm.export_account_state(
+                "tok",
+                "acc",
+                endpoint="api.myquant.cn:9000",
+                state_csv_out=csv_out,
+                hold_days_path=hd_path,
+                now_bjt=datetime(2026, 12, 11, 16, 0, tzinfo=bjt),
+            )
+            self.assertEqual(res_fri["hold_days"]["511260.SH"], 1)
+            self.assertTrue(hd_path.exists())
+
+            res_sat = gm.export_account_state(
+                "tok",
+                "acc",
+                endpoint="api.myquant.cn:9000",
+                state_csv_out=csv_out,
+                hold_days_path=hd_path,
+                now_bjt=datetime(2026, 12, 12, 11, 0, tzinfo=bjt),
+            )
+            res_sun = gm.export_account_state(
+                "tok",
+                "acc",
+                endpoint="api.myquant.cn:9000",
+                state_csv_out=csv_out,
+                hold_days_path=hd_path,
+                now_bjt=datetime(2026, 12, 13, 20, 0, tzinfo=bjt),
+            )
+            self.assertEqual(res_sat["hold_days"]["511260.SH"], 1)
+            self.assertEqual(res_sun["hold_days"]["511260.SH"], 1)
+
+            # 3. Next weekday morning (Monday 08:50 BJT) increments hold_days cleanly to 2
+            res_mon = gm.export_account_state(
+                "tok",
+                "acc",
+                endpoint="api.myquant.cn:9000",
+                state_csv_out=csv_out,
+                hold_days_path=hd_path,
+                now_bjt=datetime(2026, 12, 14, 8, 50, tzinfo=bjt),
+            )
+            self.assertEqual(res_mon["hold_days"]["511260.SH"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

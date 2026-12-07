@@ -450,13 +450,46 @@ def _snapshot_gmtrade_account(gmt: Any, account_id: str) -> tuple[dict[str, floa
     return cash_info, pos_map
 
 
+def is_a_share_order_session(now: datetime | None = None) -> tuple[bool, str]:
+    """Return `(allowed, reason)` for live A-share order submission in Beijing Time.
+
+    Allowed windows (Mon-Fri BJT):
+      - Morning call auction & continuous session: 09:15:00 - 11:29:59
+      - Afternoon continuous session (before 14:57 closing auction): 13:00:00 - 14:56:59
+    """
+    if now is None:
+        dt = datetime.now(BJT)
+    else:
+        dt = now.astimezone(BJT) if now.tzinfo else now.replace(tzinfo=BJT)
+    if dt.weekday() >= 5:
+        return False, f"Weekend ({dt.strftime('%Y-%m-%d %A %H:%M:%S')} BJT)"
+    hhmm = (dt.hour, dt.minute)
+    if (9, 15) <= hhmm < (11, 30) or (13, 0) <= hhmm < (14, 57):
+        return True, f"In A-share order session ({dt.strftime('%Y-%m-%d %H:%M:%S')} BJT)"
+    return (
+        False,
+        f"Outside A-share order hours ({dt.strftime('%Y-%m-%d %H:%M:%S')} BJT; "
+        "allowed Mon-Fri 09:15-11:30, 13:00-14:57)",
+    )
+
+
+def _resolve_wait_target_bjt(hhmm: str, now: datetime) -> datetime | None:
+    """Resolve `HH:MM` into today's `HH:MM:05` BJT datetime."""
+    if not hhmm or not hhmm.strip():
+        return None
+    hh, mm = [int(x) for x in hhmm.strip().split(":", 1)]
+    dt = now.astimezone(BJT) if now.tzinfo else now.replace(tzinfo=BJT)
+    return dt.replace(hour=hh, minute=mm, second=5, microsecond=0)
+
+
 def _wait_until_bjt(hhmm: str) -> None:
     """Sleep cleanly until `HH:MM:05` Beijing Time on today's date if currently earlier."""
     if not hhmm:
         return
-    hh, mm = [int(x) for x in hhmm.strip().split(":", 1)]
     now = datetime.now(BJT)
-    target = now.replace(hour=hh, minute=mm, second=5, microsecond=0)
+    target = _resolve_wait_target_bjt(hhmm, now)
+    if target is None:
+        return
     wait_s = (target - now).total_seconds()
     if wait_s > 0:
         print(f"[WAIT] Waiting {int(wait_s)}s until {target.strftime('%H:%M:%S')} BJT to submit orders...", flush=True)
@@ -494,6 +527,18 @@ def _submit_gmtrade_order(gmt: Any, order: dict[str, Any], account_id: str) -> d
     return out
 
 
+def resolve_hold_days_date_bjt(now: datetime | None = None) -> str:
+    """Resolve effective weekday YYYY-MM-DD in BJT (rolls Sat/Sun back to Friday)."""
+    if now is None:
+        dt = datetime.now(BJT)
+    else:
+        dt = now.astimezone(BJT) if now.tzinfo else now.replace(tzinfo=BJT)
+    d = dt.date()
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
 def export_account_state(
     token: str,
     account_id: str,
@@ -501,16 +546,19 @@ def export_account_state(
     endpoint: str,
     state_csv_out: Path,
     hold_days_path: Path,
+    now_bjt: datetime | None = None,
 ) -> dict[str, Any]:
     """Pull real account state from `gmtrade` and write `current_account_state.csv`."""
     gmt = _connect_gmtrade(token, account_id, endpoint)
     cash_info, pos_map = _snapshot_gmtrade_account(gmt, account_id)
 
-    as_of = datetime.now(BJT).strftime("%Y-%m-%d")
-    prev_tracker = json.loads(hold_days_path.read_text(encoding="utf-8")) if hold_days_path.exists() else {}
+    as_of = resolve_hold_days_date_bjt(now_bjt)
+    had_tracker = hold_days_path.exists()
+    prev_tracker = json.loads(hold_days_path.read_text(encoding="utf-8")) if had_tracker else {}
     tracker = update_hold_days_tracker(prev_tracker, list(pos_map.keys()), as_of)
-    hold_days_path.parent.mkdir(parents=True, exist_ok=True)
-    hold_days_path.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
+    if pos_map or had_tracker:
+        hold_days_path.parent.mkdir(parents=True, exist_ok=True)
+        hold_days_path.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
 
     nav = cash_info["nav"]
     avail = cash_info["available"]
@@ -566,6 +614,8 @@ def execute_target_weights(
     sell_settle_sec: int = 8,
     wait_until: str = "",
     dry_run: bool = False,
+    allow_after_hours: bool = False,
+    now_bjt: datetime | None = None,
     report_out: Path | None = None,
 ) -> dict[str, Any]:
     """Rebalance the `gmtrade` cloud sim account to match `latest_target_weights.csv`."""
@@ -578,8 +628,49 @@ def execute_target_weights(
         if pd.notna(w) and float(w) > 1e-4
     }
 
-    if wait_until and (not dry_run):
-        _wait_until_bjt(wait_until)
+    def _blocked_report(reason: str, ts_dt: datetime) -> dict[str, Any]:
+        print("=" * 90, flush=True)
+        print(f"[SAFETY LOCK] Live order submission blocked: {reason}", flush=True)
+        print("[SAFETY LOCK] Zero orders submitted (use --dry-run to preview or --allow-after-hours to override).", flush=True)
+        print("=" * 90, flush=True)
+        rep = {
+            "timestamp_bjt": ts_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "dry_run": False,
+            "blocked_by_market_hours": True,
+            "block_reason": reason,
+            "order_type": order_type,
+            "account_before": {},
+            "account_after": {},
+            "sell_orders": [],
+            "buy_orders": [],
+            "skipped": [f"SAFETY LOCK: {reason}"],
+            "errors": [],
+        }
+        if report_out is not None:
+            report_out.parent.mkdir(parents=True, exist_ok=True)
+            report_out.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"Saved execution report -> {report_out}", flush=True)
+        return rep
+
+    if not dry_run:
+        cur_bjt = (
+            (now_bjt.astimezone(BJT) if now_bjt.tzinfo else now_bjt.replace(tzinfo=BJT))
+            if now_bjt is not None
+            else datetime.now(BJT)
+        )
+        if not allow_after_hours:
+            target_dt = _resolve_wait_target_bjt(wait_until, cur_bjt) if wait_until else None
+            check_dt = target_dt if (target_dt is not None and target_dt > cur_bjt) else cur_bjt
+            allowed, reason = is_a_share_order_session(check_dt)
+            if not allowed:
+                return _blocked_report(reason, cur_bjt)
+        if wait_until and now_bjt is None:
+            _wait_until_bjt(wait_until)
+        if not allow_after_hours:
+            post_dt = check_dt if now_bjt is not None else datetime.now(BJT)
+            allowed_now, reason_now = is_a_share_order_session(post_dt)
+            if not allowed_now:
+                return _blocked_report(reason_now, post_dt)
 
     gmt = _connect_gmtrade(token, account_id, endpoint)
     cash_before, pos_before = _snapshot_gmtrade_account(gmt, account_id)
@@ -710,6 +801,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sell-settle-sec", type=int, default=8)
     p.add_argument("--wait-until", default="", help="Optional HH:MM BJT to wait before submitting (e.g. 09:20 or 09:30).")
     p.add_argument("--dry-run", action="store_true", help="Plan orders without submitting them to gmtrade.")
+    p.add_argument(
+        "--allow-after-hours",
+        action="store_true",
+        help="Override the A-share trading-hours safety lock (Mon-Fri 09:15-11:30, 13:00-14:57 BJT).",
+    )
     p.add_argument("--report-out", type=Path, default=Path("outputs/equities/gmtrade_execution_report.json"))
     return p.parse_args()
 
@@ -745,6 +841,7 @@ def main() -> None:
             sell_settle_sec=args.sell_settle_sec,
             wait_until=args.wait_until,
             dry_run=args.dry_run,
+            allow_after_hours=args.allow_after_hours,
             report_out=args.report_out,
         )
         return
