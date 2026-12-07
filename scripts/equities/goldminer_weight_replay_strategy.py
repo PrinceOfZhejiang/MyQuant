@@ -9,14 +9,12 @@ How to use in GoldMiner 3 desktop client:
      isolated virtual environment (`D:\\goldminer-venv\\Scripts\\python.exe main.py`).
 
 Execution alignment (strict zero-lookahead 1-to-1 parity with MyQuant `next_open`):
-  - Signals are computed strictly after close of `signal_date` (T) and scheduled for execution at
-    `09:30:00` on `execute_date` (T+1).
-  - Orders execute as `OrderType_Limit` at T+1's exact unadjusted open price (`open`) using
-    `ADJUST_NONE` (enabling real corporate actions & dividends). Executing on T+1 ensures GoldMiner
-    validates prices against T+1's real daily limit-up/limit-down band (avoiding GoldMiner's
-    cross-day limit-band rejection quirk under `backtest_match_mode=0`).
-  - Sells execute strictly before buys, and buys are dynamically sized from post-sell available
-    cash in 100-share lots so cash-shortfall rejections are eliminated.
+  - Signals are computed strictly after close of `signal_date` (T) and executed on `execute_date`
+    (T+1) using T+1's exact unadjusted open price (`open`) with `ADJUST_NONE` (real dividends/splits).
+  - GoldMiner updates `context.account()` cash and positions between scheduled events (not inside
+    the same event callback). Therefore sells execute at `09:30:00` and buys execute 1 minute later
+    at `09:31:00` on the SAME day using the SAME T+1 open price, ensuring 100% of sell proceeds are
+    settled into `available` cash with zero 1-day cash drag and zero bogus rejections.
 """
 
 from __future__ import annotations
@@ -66,7 +64,7 @@ WEIGHTS_CSV_PATH = os.environ.get(
     "MYQUANT_GOLDMINER_WEIGHTS_CSV",
     r"D:\MyQuant\outputs\equities\goldminer_backtest\smallcap_ml_goldminer_weights.csv",
 )
-DATE_COLUMN = "execute_date"         # Execute T's post-close signal at T+1 09:30 exact open price
+DATE_COLUMN = "execute_date"         # Execute T's post-close signal on T+1 at exact open price
 DRIFT_BUFFER = 0.020                 # Skip tiny trims/adds within +/- 2.0% weight drift
 CASH_RESERVE_PCT = 0.003             # Small cash reserve for rounding & fee safety
 BACKTEST_START_TIME = "2018-01-02 09:00:00"
@@ -328,22 +326,26 @@ def _snapshot_positions(acct: Any) -> tuple[dict[str, int], dict[str, float], fl
 
 
 def init(context: Any) -> None:
-    """GoldMiner initialization hook: load target weight schedule and register 09:30 open rebalance."""
+    """GoldMiner initialization hook: register 09:30 sell phase and 09:31 buy phase."""
     context.weight_schedule = load_weight_schedule(WEIGHTS_CSV_PATH, date_column=DATE_COLUMN)
     context.total_exec_days = len(context.weight_schedule)
     context.exec_day_counter = 0
+    context._day_cache = None
     dates = sorted(context.weight_schedule.keys())
     print(
         f"[MYQUANT REPLAY] Loaded {len(dates)} execution days "
         f"({dates[0] if dates else 'N/A'} -> {dates[-1] if dates else 'N/A'}) from {WEIGHTS_CSV_PATH}",
         flush=True,
     )
-    schedule(schedule_func=rebalance_at_open, date_rule="1d", time_rule="09:30:00")
+    # Split sells (09:30) and buys (09:31) across two events so GoldMiner updates account cash in between
+    schedule(schedule_func=rebalance_sells_at_open, date_rule="1d", time_rule="09:30:00")
+    schedule(schedule_func=rebalance_buys_at_open, date_rule="1d", time_rule="09:31:00")
 
 
-def rebalance_at_open(context: Any) -> None:
-    """Execute T's post-close target weights at T+1 09:30 exact unadjusted open price."""
+def rebalance_sells_at_open(context: Any) -> None:
+    """Phase 1 (09:30:00): fetch T+1 open prices & submit all sells/trims."""
     today = context.now.strftime("%Y-%m-%d")
+    context._day_cache = None
     if today not in context.weight_schedule:
         return
 
@@ -368,6 +370,13 @@ def rebalance_at_open(context: Any) -> None:
     open_prices, suspended, upper_limits, lower_limits = _fetch_open_prices_and_limits(
         all_syms, context.now, today
     )
+    context._day_cache = {
+        "date": today,
+        "target_w": target_w,
+        "open_prices": open_prices,
+        "suspended": suspended,
+        "upper_limits": upper_limits,
+    }
 
     avail_before = float(getattr(acct.cash, "available", 0.0) or 0.0)
     open_mv = sum(
@@ -376,7 +385,6 @@ def rebalance_at_open(context: Any) -> None:
     )
     eff_nav = (avail_before + open_mv) if (avail_before + open_mv) > 0.0 else nav_acct
 
-    # 1. Submit sells & trims FIRST at T+1 exact open price
     sells = plan_replay_sells(
         target_w,
         volumes,
@@ -396,9 +404,19 @@ def rebalance_at_open(context: Any) -> None:
             price=px,
         )
 
-    # 2. Refresh post-sell positions & available cash, then size buys cleanly with zero NoEnoughCash
+
+def rebalance_buys_at_open(context: Any) -> None:
+    """Phase 2 (09:31:00): read settled post-sell cash & submit all buys at the exact T+1 open price."""
+    cache = getattr(context, "_day_cache", None)
+    today = context.now.strftime("%Y-%m-%d")
+    if not cache or cache.get("date") != today:
+        return
+    context._day_cache = None
+
+    acct = context.account()
     volumes_after, approx_w_after, nav_after = _snapshot_positions(acct)
     avail_after = float(getattr(acct.cash, "available", 0.0) or 0.0)
+    open_prices = cache["open_prices"]
     open_mv_after = sum(
         (vol * float(open_prices[sym])) if float(open_prices.get(sym, 0.0) or 0.0) > 0.0 else (float(approx_w_after.get(sym, 0.0)) * nav_after)
         for sym, vol in volumes_after.items()
@@ -406,13 +424,13 @@ def rebalance_at_open(context: Any) -> None:
     eff_nav_after = (avail_after + open_mv_after) if (avail_after + open_mv_after) > 0.0 else nav_after
 
     buys = plan_replay_buys(
-        target_w,
+        cache["target_w"],
         volumes_after,
         open_prices,
         eff_nav_after,
         avail_after,
-        suspended_symbols=suspended,
-        upper_limits=upper_limits,
+        suspended_symbols=cache["suspended"],
+        upper_limits=cache["upper_limits"],
         drift_buffer=DRIFT_BUFFER,
         cash_reserve_pct=CASH_RESERVE_PCT,
     )
