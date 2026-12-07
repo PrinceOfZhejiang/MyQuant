@@ -2346,29 +2346,55 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             self.assertAlmostEqual(float(d1["target_weight"].sum()), 1.0, places=5)
             self.assertEqual(set(d1["gm_symbol"]), {"SHSE.600519", "SHSE.511260", "SHSE.511090"})
 
-            # Replay loader must preserve empty dict on explicit CASH day
+            # Replay loader (default DATE_COLUMN="execute_date") preserves empty dict on CASH day
             sched = replay.load_weight_schedule(csv_path)
-            self.assertEqual(sched["2026-12-03"], {})
-            self.assertAlmostEqual(sched["2026-12-02"]["SHSE.511260"], 0.30, places=5)
+            self.assertEqual(sched["2026-12-04"], {})
+            self.assertAlmostEqual(sched["2026-12-03"]["SHSE.511260"], 0.30, places=5)
 
-            # Rebalance actions: sell exits & trims first, skip suspended and tiny drifts, reserve 0.5% cash
-            sells, buys = replay.compute_replay_rebalance_actions(
+            # Sells: exit SZSE.000001, skip suspended SHSE.600000 and limit-down SHSE.600001
+            sells = replay.plan_replay_sells(
                 target_weights={"SHSE.600519": 0.50, "SHSE.511260": 0.50},
-                current_weights={"SZSE.000001": 0.40, "SHSE.600519": 0.49, "SHSE.600000": 0.10},
+                current_volumes={"SZSE.000001": 4000, "SHSE.600519": 4900, "SHSE.600000": 1000, "SHSE.600001": 1000},
+                open_prices={"SZSE.000001": 10.0, "SHSE.600519": 10.0, "SHSE.600000": 10.0, "SHSE.600001": 9.0},
+                nav=100_000.0,
                 suspended_symbols={"SHSE.600000"},
+                lower_limits={"SHSE.600001": 9.0},
                 drift_buffer=0.020,
-                cash_reserve_pct=0.005,
             )
-            self.assertEqual(sells, [("SZSE.000001", 0.0)])
-            self.assertEqual(buys, [("SHSE.511260", 0.4975)])
+            self.assertEqual(sells, [("SZSE.000001", 4000, 10.0)])
+
+            # Buys: strictly bounded by available_cash in 100-share lots, skips limit-up SHSE.600002
+            buys = replay.plan_replay_buys(
+                target_weights={"SHSE.511260": 0.50, "SHSE.600002": 0.50},
+                current_volumes={},
+                open_prices={"SHSE.511260": 100.0, "SHSE.600002": 11.0},
+                nav=100_000.0,
+                available_cash=40_000.0,
+                upper_limits={"SHSE.600002": 11.0},
+                drift_buffer=0.020,
+                cash_reserve_pct=0.003,
+                cost_buffer=0.0018,
+            )
+            self.assertEqual(len(buys), 1)
+            self.assertEqual(buys[0][0], "SHSE.511260")
+            self.assertEqual(buys[0][1] % 100, 0)
+            self.assertLessEqual(buys[0][1] * buys[0][2], 40_000.0)
 
             # Full liquidation on CASH day sells all non-suspended holdings
-            sells_cash, buys_cash = replay.compute_replay_rebalance_actions(
-                target_weights=sched["2026-12-03"],
-                current_weights={"SHSE.600519": 0.50, "SHSE.511260": 0.50},
+            sells_cash = replay.plan_replay_sells(
+                target_weights=sched["2026-12-04"],
+                current_volumes={"SHSE.600519": 5000, "SHSE.511260": 500},
+                open_prices={"SHSE.600519": 10.0, "SHSE.511260": 100.0},
+                nav=100_000.0,
             )
-            self.assertEqual(sells_cash, [("SHSE.511260", 0.0), ("SHSE.600519", 0.0)])
-            self.assertEqual(buys_cash, [])
+            self.assertEqual(sells_cash, [("SHSE.511260", 500, 100.0), ("SHSE.600519", 5000, 10.0)])
+            self.assertFalse(
+                replay._needs_rebalance_check(
+                    {"SHSE.600519": 0.50, "SHSE.511260": 0.50},
+                    {"SHSE.600519": 0.505, "SHSE.511260": 0.495},
+                    drift_buffer=0.020,
+                )
+            )
 
         # Validate notebook JSON integrity
         nb_path = root / "notebooks" / "kaggle_goldminer_backtest_export.ipynb"

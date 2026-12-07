@@ -90,7 +90,7 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
             "n_execute_days": len(exec_dates),
             "n_weight_rows": int(len(weights_df)),
             "n_unique_gm_symbols": int(non_cash["gm_symbol"].nunique()) if not non_cash.empty else 0,
-            "recommended_backtest_start_time": f"{sig_dates[0]} 09:00:00" if sig_dates else None,
+            "recommended_backtest_start_time": f"{exec_dates[0]} 09:00:00" if exec_dates else None,
             "recommended_backtest_end_time": f"{exec_dates[-1]} 16:00:00" if exec_dates else None,
         },
         "myquant_reference_metrics": {
