@@ -2745,6 +2745,28 @@ class TestOfficialValuationAndTencentIndexUpgrade(unittest.TestCase):
             self.assertEqual(out_fb.index[-1], pd.Timestamp("2026-12-07", tz="UTC"))
             mock_sina_fb.assert_called_once()
 
+    def test_reconcile_recent_benchmarks_heals_nan_tail_without_overwriting_valid(self) -> None:
+        mod = self._load_updater_module()
+        dates = pd.date_range("2026-11-10", periods=15, freq="B", tz="UTC")
+        arr_csi2000 = np.linspace(2100.0, 2240.0, 15, dtype=np.float64)
+        arr_csi2000[-1] = np.nan   # delayed latest day
+        arr_csi2000[-8] = np.nan   # older missing day > 5d ago, inside 30d window
+        panel_dict = {"bench_932000_CSI": arr_csi2000}
+
+        bdf = pd.DataFrame(
+            {"close": np.linspace(9999.0, 9999.0, 15, dtype=np.float64)},
+            index=dates,
+        )
+        bdf.iloc[-1, 0] = 2255.5
+        bdf.iloc[-8, 0] = 2170.25
+
+        patched = mod.reconcile_recent_benchmarks(panel_dict, dates, {"932000.CSI": bdf}, lookback_days=30)
+        self.assertEqual(patched, {"bench_932000_CSI": 2})
+        self.assertAlmostEqual(float(panel_dict["bench_932000_CSI"][-1]), 2255.5, places=4)
+        self.assertAlmostEqual(float(panel_dict["bench_932000_CSI"][-8]), 2170.25, places=4)
+        # Valid historical value must NOT be overwritten
+        self.assertAlmostEqual(float(panel_dict["bench_932000_CSI"][0]), 2100.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

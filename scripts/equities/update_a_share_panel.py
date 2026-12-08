@@ -310,9 +310,11 @@ def _default_target_date_bjt() -> pd.Timestamp:
 def _discover_missing_trading_dates(
     last_panel_date: pd.Timestamp,
     target_end: pd.Timestamp,
+    *,
+    tail_calendar_days: int = 50,
 ) -> tuple[list[pd.Timestamp], dict[str, pd.DataFrame]]:
     """Query benchmark index history to discover exact completed A-share trading days after last_panel_date."""
-    start_dt = (last_panel_date - timedelta(days=5)).to_pydatetime()
+    start_dt = (last_panel_date - timedelta(days=max(10, int(tail_calendar_days)))).to_pydatetime()
     end_dt = (target_end + timedelta(days=1)).to_pydatetime()
     bench_dfs: dict[str, pd.DataFrame] = {}
 
@@ -338,6 +340,44 @@ def _discover_missing_trading_dates(
     idx = idx.normalize().unique().sort_values()
     missing = [d for d in idx if last_panel_date < d <= target_end]
     return missing, bench_dfs
+
+
+def reconcile_recent_benchmarks(
+    panel_dict: dict[str, np.ndarray],
+    dates: pd.DatetimeIndex,
+    bench_dfs: dict[str, pd.DataFrame],
+    *,
+    lookback_days: int = 30,
+) -> dict[str, int]:
+    """Self-heal missing/NaN benchmark index closes across the recent `lookback_days` sessions."""
+    patched: dict[str, int] = {}
+    if len(dates) == 0 or lookback_days <= 0:
+        return patched
+    lo = max(0, len(dates) - int(lookback_days))
+    for sym, bkey in BENCHMARK_KEY_MAP.items():
+        if bkey not in panel_dict:
+            continue
+        bdf = bench_dfs.get(sym)
+        if bdf is None or bdf.empty or "close" not in bdf.columns:
+            continue
+        bidx = pd.DatetimeIndex(bdf.index)
+        bidx = bidx.tz_localize("UTC") if bidx.tz is None else bidx.tz_convert("UTC")
+        s_close = pd.Series(pd.to_numeric(bdf["close"], errors="coerce").to_numpy(), index=bidx.normalize())
+        s_close = s_close[~s_close.index.duplicated(keep="last")]
+        cnt = 0
+        for idx_back in range(lo, len(dates)):
+            cur = float(panel_dict[bkey][idx_back])
+            if np.isfinite(cur) and cur > 0.0:
+                continue
+            d = dates[idx_back].tz_convert("UTC").normalize()
+            if d in s_close.index:
+                val = float(s_close.loc[d])
+                if np.isfinite(val) and val > 0.0:
+                    panel_dict[bkey][idx_back] = val
+                    cnt += 1
+        if cnt > 0:
+            patched[bkey] = cnt
+    return patched
 
 
 def update_macro_etf_parquets(
@@ -457,10 +497,10 @@ def update_macro_etf_parquets(
         else:
             continue
 
-        # Self-heal last 5 sessions whenever official fund NAV/return publishes after an early afternoon crawl
+        # Self-heal last 30 sessions whenever official fund NAV/return publishes after an early afternoon crawl
         healed_from_pos: int | None = None
         if not nav.empty and not merged.empty:
-            tail_start = max(0, len(merged) - 5)
+            tail_start = max(0, len(merged) - 30)
             for pos in range(tail_start, len(merged)):
                 d = merged.index[pos]
                 if d not in nav.index:
@@ -2087,7 +2127,7 @@ def update_all_data(
     missing_dates, bench_dfs = _discover_missing_trading_dates(last_date, target_dt)
     print(f"Detected {len(missing_dates)} missing trading day(s): {[str(d.date()) for d in missing_dates]}", flush=True)
 
-    margin_tail_start = dates[max(0, len(dates) - 10)]
+    margin_tail_start = dates[max(0, len(dates) - 30)]
     margin_df = _fetch_margin_series(
         margin_tail_start,
         missing_dates[-1] if missing_dates else last_date,
@@ -2105,9 +2145,9 @@ def update_all_data(
             margin_df["margin_balance"] = margin_df["margin_balance"] / 1e8
             margin_df["margin_buy"] = margin_df["margin_buy"] / 1e8
 
-    # Reconcile and self-heal the last 10 trading days of margin (fills NaNs and repairs any stale/corrupted values)
+    # Reconcile and self-heal the last 30 trading days of margin (fills NaNs and repairs any stale/corrupted values)
     patched_margin = False
-    for idx_back in range(max(0, len(dates) - 10), len(dates)):
+    for idx_back in range(max(0, len(dates) - 30), len(dates)):
         d = dates[idx_back]
         if d in margin_df.index:
             for col in ("margin_balance", "margin_buy", "avg_collateral_ratio"):
@@ -2122,6 +2162,11 @@ def update_all_data(
                     panel_dict[col][idx_back] = new_v
                     patched_margin = True
 
+    # Self-heal any delayed NaN benchmark closes (e.g. CSI 2000 after-hours lag) across the last 30 trading days
+    patched_bench = reconcile_recent_benchmarks(panel_dict, dates, bench_dfs, lookback_days=30)
+    if patched_bench:
+        print(f"  [BENCH-HEAL] Reconciled delayed benchmark closes on recent tail: {patched_bench}", flush=True)
+
     # Auto-detect and self-heal any recent close-ratio scaled or spot-only valuation rows via EastMoney official table
     healed_val_dates = heal_recent_valuation_tail(
         panel_dict,
@@ -2133,10 +2178,12 @@ def update_all_data(
     )
 
     if not missing_dates:
-        if patched_margin or healed_val_dates:
+        if patched_margin or patched_bench or healed_val_dates:
             _save_npz_atomic(panel_path, panel_dict, compressed=compressed)
             if patched_margin:
                 print("Patched/reconciled official margin values on recent tail.", flush=True)
+            if patched_bench:
+                print(f"Saved self-healed benchmark closes: {patched_bench}", flush=True)
             if healed_val_dates:
                 print(
                     f"Saved {len(healed_val_dates)} self-healed official valuation session(s): {healed_val_dates}",
@@ -2148,6 +2195,7 @@ def update_all_data(
             "missing_days_filled": 0,
             "margin_fresh": latest_margin_ok,
             "margin_patched": patched_margin,
+            "benchmarks_patched": patched_bench,
             "healed_valuation_dates": healed_val_dates,
             "official_valuation_dates": [],
             "etf_last_dates": etf_dates,
@@ -2158,7 +2206,8 @@ def update_all_data(
             status_out.write_text(json.dumps(status, indent=2, ensure_ascii=False), encoding="utf-8")
         print(
             f"Panel already up to date ({status['last_panel_date']}). "
-            f"Margin fresh={latest_margin_ok} | HealedVal={len(healed_val_dates)}.",
+            f"Margin fresh={latest_margin_ok} | BenchPatched={sum(patched_bench.values())} | "
+            f"HealedVal={len(healed_val_dates)}.",
             flush=True,
         )
         return status
@@ -2364,6 +2413,7 @@ def update_all_data(
         "margin_fresh": latest_margin_ok,
         "corporate_actions_adjusted": len(ca_log),
         "live_st_count": int(np.sum(out_panel["is_st"])) if "is_st" in out_panel else 0,
+        "benchmarks_patched": patched_bench,
         "healed_valuation_dates": healed_val_dates,
         "official_valuation_dates": official_val_dates,
         "data_quality": quality_report,
@@ -2377,7 +2427,7 @@ def update_all_data(
     print(
         f"Update complete in {status['elapsed_sec']}s | Latest date={status['last_panel_date']} | "
         f"+{k} days | OfficialVal={len(official_val_dates)}/{k} | HealedVal={len(healed_val_dates)} | "
-        f"Adj={len(ca_log)} | Quality=PASS | Margin fresh={latest_margin_ok}",
+        f"BenchPatched={sum(patched_bench.values())} | Adj={len(ca_log)} | Quality=PASS | Margin fresh={latest_margin_ok}",
         flush=True,
     )
     return status
