@@ -17,7 +17,6 @@ from myquant.equities.config import (
     DEFAULT_MACRO_ETF_DIR,
     SmallCapMLConfig,
 )
-from myquant.convertibles.research import CB_STRATEGY_CATALOG
 from myquant.equities.alternative_strategies import ALTERNATIVE_STRATEGY_CATALOG
 from myquant.equities.research import (
     DEFAULT_ABLATION_EXPERIMENTS,
@@ -39,9 +38,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suite",
-        choices=("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "cb", "full"),
+        choices=("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"),
         default="full",
-        help="Research suite to execute (default: full -> China A-Share Convertible Bond 10-Strategy Lab).",
+        help="Research suite to execute (default: full -> Round-6 Champion Sign-Off & Shield De-Bubbling Audit).",
     )
     parser.add_argument(
         "--models",
@@ -56,12 +55,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--strategies",
         default="",
-        help="Optional comma-separated strategy names for strategies or cb labs.",
+        help="Optional comma-separated orthogonal strategy names for the multi-strategy lab.",
     )
     parser.add_argument(
         "--list-experiments",
         action="store_true",
-        help="Print all registered convertible bond strategies, alternative strategies, models, and ablations and exit.",
+        help="Print all registered alternative strategies, models, and ablations and exit.",
     )
     parser.add_argument(
         "--panel-path",
@@ -77,12 +76,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--extra-path",
         type=Path,
         default=DEFAULT_EQUITY_DATA_DIR / "hetero_pit_extra_2018_2026.npz",
-    )
-    parser.add_argument(
-        "--cb-panel-path",
-        type=Path,
-        default=None,
-        help="Optional path to cb_research_panel_2018_2026.npz (auto-discovered or fetched if omitted).",
     )
     parser.add_argument(
         "--etf-dir",
@@ -112,10 +105,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
     if args.list_experiments:
-        print("=== Registered Convertible Bond Strategies ===")
-        for meta in CB_STRATEGY_CATALOG:
-            print(f"  - {meta.name:36s} [{meta.family}]: {meta.description}")
-        print("\n=== Registered Orthogonal Alternative Strategies ===")
+        print("=== Registered Orthogonal Alternative Strategies ===")
         for meta in ALTERNATIVE_STRATEGY_CATALOG:
             print(f"  - {meta.name:36s} [{meta.family}]: {meta.description}")
         print("\n=== Registered Model Experiments ===")
@@ -144,7 +134,6 @@ def main(argv: list[str] | None = None) -> None:
         model_names=_split_csv_arg(args.models),
         ablation_names=_split_csv_arg(args.ablations),
         strategy_names=_split_csv_arg(args.strategies),
-        cb_panel_path=args.cb_panel_path,
         output_dir=args.output_dir,
         verbose=True,
     )

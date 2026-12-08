@@ -82,7 +82,7 @@ from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_u
 from myquant.equities.upside_model_research import run_upside_model_research_lab
 
 ResearchSuite = Literal[
-    "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "cb", "full"
+    "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
@@ -3155,40 +3155,6 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(signoff.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
-    cb_lab = report.get("cb_research_lab")
-    if cb_lab:
-        cb_meta = cb_lab.get("meta", {})
-        lines.append("## 1. China A-Share Convertible Bond Standalone Scorecard (8 bps Realistic + 20 bps OOS Stress)")
-        lines.append(
-            f"- cb_universe: `{cb_meta.get('n_cb_total')}` CBs (`{cb_meta.get('cb_date_start')} .. {cb_meta.get('cb_date_end')}`) | "
-            f"median_eligible: `{cb_meta.get('median_eligible_cbs')}` | "
-            f"median_stock_guarded: `{cb_meta.get('median_stock_guarded_cbs')}` | "
-            f"matched_stocks: `{cb_meta.get('matched_underlying_stocks')}` | "
-            f"cb_panic_days: `{cb_meta.get('cb_panic_days_pct')}%`"
-        )
-        lines.append(_df_to_markdown_table(cb_lab.get("standalone_scorecard", [])))
-        lines.append("")
-
-        if cb_lab.get("complementarity_audit"):
-            lines.append("## 2. Complementarity & Portfolio Blend Audit vs Upgraded Small-Cap Champion")
-            lines.append(_df_to_markdown_table(cb_lab.get("complementarity_audit", [])))
-            lines.append("")
-
-        if cb_lab.get("relay_and_blend_audit"):
-            lines.append("## 3. Dynamic Relay on Small-Cap Off-Days (CB vs Macro ETF Shield vs Static Blends)")
-            lines.append(_df_to_markdown_table(cb_lab.get("relay_and_blend_audit", [])))
-            lines.append("")
-
-        if cb_lab.get("crisis_window_audit"):
-            lines.append("## 4. Historical Crisis & 2024 CB Credit-Panic Window Stress Audit (Cum Return% & Max Drawdown%)")
-            lines.append(_df_to_markdown_table(cb_lab.get("crisis_window_audit", [])))
-            lines.append("")
-
-        if cb_lab.get("yearly_returns"):
-            lines.append("## 5. Calendar-Year Returns Comparison (%)")
-            lines.append(_df_to_markdown_table(cb_lab.get("yearly_returns", [])))
-            lines.append("")
-
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3213,13 +3179,12 @@ def run_strategy_research(
     model_names: list[str] | None = None,
     ablation_names: list[str] | None = None,
     strategy_names: list[str] | None = None,
-    cb_panel_path: Path | str | None = None,
     output_dir: Path | str = DEFAULT_EQUITY_OUTPUT_DIR / "research",
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
     if suite not in (
-        "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "cb", "full"
+        "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
 
@@ -3231,68 +3196,9 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_cb = (suite == "cb") or (
+    run_signoff = (suite == "signoff") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
-    if run_cb:
-        from myquant.convertibles.research import run_cb_research_lab
-
-        if verbose:
-            print(
-                f"[Research] Running China A-Share Convertible Bond 10-Strategy Lab (suite={suite})",
-                flush=True,
-            )
-        cb_res = run_cb_research_lab(
-            cfg,
-            cb_panel_path=cb_panel_path,
-            output_dir=out_dir,
-            strategy_names=strategy_names,
-            verbose=verbose,
-        )
-        cb_meta = cb_res["meta"]
-        elapsed_total = round(time.time() - t_start, 1)
-        report_cb: dict[str, Any] = {
-            "meta": {
-                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "suite": suite,
-                "cb_research_lab": True,
-                "data_start": cb_meta["cb_date_start"],
-                "data_end": cb_meta["cb_date_end"],
-                "n_days": int(cb_meta["n_cb_days"]),
-                "n_symbols": int(cb_meta["n_cb_total"]),
-                "eval_start": cb_meta["eval_start"],
-                "eval_end": cb_meta["eval_end"],
-                "is_end": cfg.is_end,
-                "n_seeds": int(cfg.n_seeds),
-                "num_threads": int(cfg.num_threads),
-                "elapsed_sec": elapsed_total,
-                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
-            },
-            "cb_research_lab": cb_res,
-        }
-        pd.DataFrame(cb_res["standalone_scorecard"]).to_csv(out_dir / "cb_standalone_scorecard.csv", index=False)
-        if cb_res.get("complementarity_audit"):
-            pd.DataFrame(cb_res["complementarity_audit"]).to_csv(out_dir / "cb_complementarity_audit.csv", index=False)
-        if cb_res.get("relay_and_blend_audit"):
-            pd.DataFrame(cb_res["relay_and_blend_audit"]).to_csv(out_dir / "cb_relay_and_blend_audit.csv", index=False)
-        if cb_res.get("crisis_window_audit"):
-            pd.DataFrame(cb_res["crisis_window_audit"]).to_csv(out_dir / "cb_crisis_windows.csv", index=False)
-        if cb_res.get("yearly_returns"):
-            pd.DataFrame(cb_res["yearly_returns"]).to_csv(out_dir / "cb_yearly_returns.csv", index=False)
-
-        json_path = out_dir / "ai_handoff_report.json"
-        json_path.write_text(
-            json.dumps(report_cb, indent=2, ensure_ascii=False, default=_json_default),
-            encoding="utf-8",
-        )
-        md_text = render_ai_handoff_markdown(report_cb)
-        md_path = out_dir / "ai_handoff_report.md"
-        md_path.write_text(md_text, encoding="utf-8")
-        if verbose:
-            print(f"[Research] Convertible Bond Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
-        return report_cb
-
-    run_signoff = suite == "signoff"
     if run_signoff:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

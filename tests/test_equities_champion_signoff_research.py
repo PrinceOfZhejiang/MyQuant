@@ -67,7 +67,7 @@ class TestChampionSignOffResearchLab(unittest.TestCase):
         # Peak after day 0 is 1.05; trough after day 2 is 1.05 * 0.9 * 0.9 = 0.8505 -> mdd = -19.0%
         self.assertAlmostEqual(rows[0]["demo_mdd"], -19.0, places=2)
 
-    def test_end_to_end_signoff_suite_runs_signoff_lab_and_exports_handoff(self) -> None:
+    def test_end_to_end_default_full_suite_runs_signoff_lab_and_exports_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             eq_dir, etf_dir = _build_synthetic_archive(root, n_t=210, n_s=100, seed=123)
@@ -81,7 +81,7 @@ class TestChampionSignOffResearchLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            report = run_strategy_research(cfg, suite="signoff", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["champion_signoff_lab"])
             so = report["champion_signoff_lab"]
             self.assertEqual(len(so["champion_scorecard"]), 7)
