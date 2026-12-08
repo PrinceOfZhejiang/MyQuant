@@ -74,6 +74,7 @@ from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_MAP,
     run_alternative_strategies_lab,
 )
+from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
 from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
@@ -81,7 +82,7 @@ from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_u
 from myquant.equities.upside_model_research import run_upside_model_research_lab
 
 ResearchSuite = Literal[
-    "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "full"
+    "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
@@ -3114,6 +3115,46 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             lines.append(_df_to_markdown_table(yr_up))
             lines.append("")
 
+    signoff = report.get("champion_signoff_lab")
+    if signoff:
+        sm = signoff.get("meta", {})
+        lines.append("## 1. Champion Finalists Scorecard (With Macro Shield vs 0% Zero-Return Cash, 8 bps + 20 bps)")
+        lines.append(
+            f"- candidates: `{sm.get('n_candidates')}` | "
+            f"indep_seeds: `{sm.get('n_indep_seeds')}` | "
+            f"robustness_checks: `{sm.get('n_robustness_checks')}`"
+        )
+        lines.append(_df_to_markdown_table(signoff.get("champion_scorecard", [])))
+        lines.append("")
+
+        lines.append("## 2. Macro ETF Shield De-Bubbling Audit (Actual Shield vs Money Market vs 0% Cash vs -5%/yr Bear Shield vs Always-On)")
+        lines.append(_df_to_markdown_table(signoff.get("shield_dependency_audit", [])))
+        lines.append("")
+
+        lines.append("## 3. Annual Equity-vs-Shield Return Attribution for Champion (upside_et2_top20_2seed vs Benchmarks)")
+        lines.append(_df_to_markdown_table(signoff.get("annual_equity_vs_shield", [])))
+        lines.append("")
+
+        lines.append("## 4. Seed Variance & Parameter Neighborhood Plateau Audit (upside_et2_10_20_40)")
+        lines.append(_df_to_markdown_table(signoff.get("robustness_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Slippage (8/15/20/30 bps) & Capital Capacity (1M / 5M / 20M CNY) Stress Grid")
+        lines.append(_df_to_markdown_table(signoff.get("capacity_friction_audit", [])))
+        lines.append("")
+
+        lines.append("## 6. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% & Max Drawdown%)")
+        lines.append(_df_to_markdown_table(signoff.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 7. Calendar-Year Returns Comparison (With Macro Shield)")
+        lines.append(_df_to_markdown_table(signoff.get("yearly_returns_with_shield", [])))
+        lines.append("")
+
+        lines.append("## 8. Calendar-Year Returns Comparison (Pure Equity Leg Only, 0% Idle Cash)")
+        lines.append(_df_to_markdown_table(signoff.get("yearly_returns_zero_cash", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3143,7 +3184,7 @@ def run_strategy_research(
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
     if suite not in (
-        "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "full"
+        "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
 
@@ -3155,9 +3196,73 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_upside = (suite == "upside_model") or (
+    run_signoff = (suite == "signoff") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_signoff:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-6 Champion Sign-Off & Shield De-Bubbling Audit (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        so_res = run_champion_signoff_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_so: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "champion_signoff_lab": True,
+                "primary_model": "upside_et2_10_20_40",
+                "primary_model_n_seeds": 2 if len(all_dates_raw) >= 400 else int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "champion_signoff_lab": so_res,
+        }
+        pd.DataFrame(so_res["champion_scorecard"]).to_csv(out_dir / "signoff_champion_scorecard.csv", index=False)
+        pd.DataFrame(so_res["shield_dependency_audit"]).to_csv(out_dir / "signoff_shield_dependency.csv", index=False)
+        pd.DataFrame(so_res["annual_equity_vs_shield"]).to_csv(out_dir / "signoff_annual_attribution.csv", index=False)
+        pd.DataFrame(so_res["robustness_audit"]).to_csv(out_dir / "signoff_robustness_audit.csv", index=False)
+        pd.DataFrame(so_res["capacity_friction_audit"]).to_csv(out_dir / "signoff_capacity_friction.csv", index=False)
+        pd.DataFrame(so_res["crisis_window_audit"]).to_csv(out_dir / "signoff_crisis_windows.csv", index=False)
+        pd.DataFrame(so_res["yearly_returns_with_shield"]).to_csv(out_dir / "signoff_yearly_with_shield.csv", index=False)
+        pd.DataFrame(so_res["yearly_returns_zero_cash"]).to_csv(out_dir / "signoff_yearly_zero_cash.csv", index=False)
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_so, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_so)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Champion Sign-Off Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_so
+
+    run_upside = suite == "upside_model"
     if run_upside:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

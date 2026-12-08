@@ -128,7 +128,7 @@ class TestUpsideModelResearchLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="upside_model", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["upside_model_lab"])
             up = report["upside_model_lab"]
             self.assertEqual(len(up["model_ic_diagnostics"]), 10)
