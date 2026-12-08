@@ -78,8 +78,11 @@ from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
+from myquant.equities.upside_model_research import run_upside_model_research_lab
 
-ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "full"]
+ResearchSuite = Literal[
+    "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "full"
+]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
 RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
@@ -3031,6 +3034,86 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             lines.append(_df_to_markdown_table(yr_pe))
             lines.append("")
 
+    upside = report.get("upside_model_lab")
+    if upside:
+        um = upside.get("meta", {})
+        lines.append("## 1. Model Rank IC / IR & OOS Top-20 Right-Tail Winner Hit-Rate Audit")
+        lines.append(
+            f"- variants_tested: `{um.get('n_variants')}` | "
+            f"eff_seeds: `{um.get('eff_seeds')}` | "
+            f"is_selected_upside_model: `{um.get('is_selected_upside_model')}` | "
+            f"oos_corr_prod_vs_upside: `{um.get('oos_corr_prod_vs_upside')}`"
+        )
+        lines.append(
+            _df_to_markdown_table(
+                upside.get("model_ic_diagnostics", []),
+                [
+                    "model",
+                    "is_o10_ic_pct",
+                    "oos_o10_ic_pct",
+                    "oos_o10_ir",
+                    "is_o20_ic_pct",
+                    "oos_o20_ic_pct",
+                    "oos_o20_ir",
+                    "oos_top20_hit_top15_pct",
+                    "oos_top20_mean_20d_pct",
+                ],
+            )
+        )
+        lines.append("")
+
+        lines.append("## 2. Target-Lock Decomposition, Full-3 Upside & Dual-Engine Sleeve Scorecard (8 bps + 20 bps)")
+        lines.append(
+            _df_to_markdown_table(
+                upside.get("upside_scorecard", []),
+                [
+                    "variant",
+                    "group",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "full_calmar",
+                    "is_cagr_pct",
+                    "is_sharpe",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "slip20_full_cagr",
+                    "slip20_oos_sh",
+                    "ann_turnover",
+                ],
+            )
+        )
+        lines.append("")
+
+        lines.append("## 3. Realized Round-Trip Trade Payoff, Win Rate & Big-Winner Capture (>=20% / >=50%)")
+        lines.append(
+            _df_to_markdown_table(
+                upside.get("trade_profit_profiles", []),
+                [
+                    "variant",
+                    "closed_trades",
+                    "avg_hold_d",
+                    "win_trade_pct",
+                    "avg_win_pct",
+                    "avg_loss_pct",
+                    "payoff_ratio",
+                    "big_win_20pct_cnt",
+                    "big_win_50pct_cnt",
+                    "max_trade_pct",
+                    "ann_turnover",
+                ],
+            )
+        )
+        lines.append("")
+
+        yr_up = upside.get("key_yearly_returns", [])
+        if yr_up:
+            lines.append("## 4. Key Candidates Calendar-Year Returns (IS: <= 2022 | Blind OOS: >= 2023)")
+            lines.append(_df_to_markdown_table(yr_up))
+            lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3059,7 +3142,9 @@ def run_strategy_research(
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
-    if suite not in ("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "full"):
+    if suite not in (
+        "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "full"
+    ):
         raise ValueError(f"Unsupported research suite: {suite}")
 
     cfg = cfg or SmallCapMLConfig(
@@ -3070,9 +3155,69 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_profit_exit = (suite == "profit_exit") or (
+    run_upside = (suite == "upside_model") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_upside:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-5 Right-Tail Upside & Dual-Engine Sleeve Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        up_res = run_upside_model_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_up: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "upside_model_lab": True,
+                "primary_model": "smallcap_ml_champion",
+                "primary_model_n_seeds": 2 if len(all_dates_raw) >= 400 else int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "upside_model_lab": up_res,
+        }
+        pd.DataFrame(up_res["model_ic_diagnostics"]).to_csv(out_dir / "upside_model_ic_diagnostics.csv", index=False)
+        pd.DataFrame(up_res["upside_scorecard"]).to_csv(out_dir / "upside_scorecard.csv", index=False)
+        pd.DataFrame(up_res["trade_profit_profiles"]).to_csv(out_dir / "upside_trade_profiles.csv", index=False)
+        pd.DataFrame(up_res["key_yearly_returns"]).to_csv(out_dir / "upside_yearly_returns.csv", index=False)
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_up, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_up)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Upside Model Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_up
+
+    run_profit_exit = suite == "profit_exit"
     if run_profit_exit:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

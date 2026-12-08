@@ -313,7 +313,7 @@ class TestProfitExitResearchLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="profit_exit", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["profit_exit_lab"])
             pe = report["profit_exit_lab"]
             expected_n = len(CORE_ABLATION_SPECS) + len(MODEL_UPGRADE_SPECS) + 5
