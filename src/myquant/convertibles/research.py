@@ -1169,7 +1169,7 @@ def run_cb_research_lab(
         # Use 2 seeds on full history (or cfg.n_seeds if higher) so Kaggle stays fast and low-variance
         champ_seeds = max(int(cfg.n_seeds), 2) if n_t_eq >= 400 else int(cfg.n_seeds)
         cfg_champ = replace(cfg, n_seeds=champ_seeds)
-        sc_res = run_smallcap_ml_backtest(cfg_champ, verbose=verbose)
+        sc_res = run_smallcap_ml_backtest(cfg_champ, verbose=False)
         champ_daily = sc_res.daily
 
         common_dates = cb_eval_dates.intersection(champ_daily.index)

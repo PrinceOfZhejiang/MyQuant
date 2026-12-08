@@ -12,7 +12,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -32,6 +35,18 @@ DEFAULT_CB_CATALOG_FILENAME = "cb_catalog.csv"
 CB_LIST_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 CB_VALUE_HIST_URL = "https://datacenter-web.eastmoney.com/api/data/get"
 CB_VALUE_HIST_TOKEN = "894050c76af8597a853f5b408b759f5d"
+CB_TX_KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+
+_THREAD_LOCAL = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(DEFAULT_HTTP_HEADERS)
+        _THREAD_LOCAL.session = sess
+    return sess
 
 # SSE/SZSE adopted +/-20% daily price limits for convertible bonds on 2022-08-01
 # (after the first 5 trading days of listing).
@@ -103,9 +118,10 @@ def _request_json_with_retry(
 ) -> dict[str, Any]:
     """Perform HTTP GET returning parsed JSON with bounded retries."""
     last_exc: Exception | None = None
+    sess = _get_http_session()
     for attempt in range(max_retries):
         try:
-            resp = requests.get(url, params=params, headers=DEFAULT_HTTP_HEADERS, timeout=timeout)
+            resp = sess.get(url, params=params, timeout=timeout)
             resp.raise_for_status()
             payload = resp.json()
             if isinstance(payload, dict):
@@ -275,24 +291,67 @@ def fetch_cb_ohlcv_tencent(
     *,
     start_date: str = "2017-01-01",
     end_date: str | None = None,
+    listing_date: str | None = None,
+    delist_date: str | None = None,
     max_retries: int = 3,
+    timeout: float = 15.0,
 ) -> pd.DataFrame:
-    """Fetch daily historical OHLCV + amount + turnover for active or delisted CB via Tencent."""
-    start_ymd = pd.Timestamp(start_date).strftime("%Y%m%d")
-    end_ymd = pd.Timestamp(end_date).strftime("%Y%m%d") if end_date else datetime.now(timezone.utc).strftime("%Y%m%d")
+    """Fetch daily historical OHLCV + amount + turnover for active or delisted CB via Tencent.
 
-    df = pd.DataFrame()
-    for attempt in range(max_retries):
+    Queries Tencent's kline endpoint directly in 2-year chunks bounded tightly to the bond's
+    known active lifespan (`[max(start_date, listing_date), min(end_date, delist_date)]`),
+    producing zero per-bond tqdm console output and avoiding wasted out-of-range HTTP calls.
+    """
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    eff_start = pd.Timestamp(start_date)
+    if listing_date:
         try:
-            raw = ak.stock_zh_a_hist_tx(symbol=tx_symbol, start_date=start_ymd, end_date=end_ymd, adjust="")
-            if raw is not None and not raw.empty:
-                df = raw.copy()
-                break
+            eff_start = max(eff_start, pd.Timestamp(listing_date) - pd.Timedelta(days=5))
         except Exception:
-            if attempt + 1 < max_retries:
-                time.sleep(0.5 * (attempt + 1))
+            pass
+    eff_end = pd.Timestamp(end_date) if end_date else pd.Timestamp(datetime.now(timezone.utc).date())
+    if delist_date:
+        try:
+            eff_end = min(eff_end, pd.Timestamp(delist_date) + pd.Timedelta(days=5))
+        except Exception:
+            pass
 
-    if df.empty:
+    if eff_start > eff_end:
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume_raw", "amount", "turnover"])
+
+    sess = _get_http_session()
+    start_iso = eff_start.strftime("%Y-%m-%d")
+    end_iso = eff_end.strftime("%Y-%m-%d")
+    raw_rows: list[list[Any]] = []
+
+    for year in range(eff_start.year, eff_end.year + 1, 2):
+        params = {
+            "_var": f"kline_day{year}",
+            "param": f"{tx_symbol},day,{year}-01-01,{year + 1}-12-31,640,",
+            "r": "0.8205512681390605",
+        }
+        chunk_rows: list[list[Any]] = []
+        for attempt in range(max_retries):
+            try:
+                resp = sess.get(CB_TX_KLINE_URL, params=params, timeout=timeout)
+                resp.raise_for_status()
+                text = resp.text
+                eq_idx = text.find("={")
+                if eq_idx < 0:
+                    break
+                payload = json.loads(text[eq_idx + 1 :])
+                sym_data = (payload.get("data") or {}).get(tx_symbol) or {}
+                day_list = sym_data.get("day") or sym_data.get("qfqday") or sym_data.get("hfqday") or []
+                if isinstance(day_list, list):
+                    chunk_rows = day_list
+                break
+            except Exception:
+                if attempt + 1 < max_retries:
+                    time.sleep(0.4 * (attempt + 1))
+        if chunk_rows:
+            raw_rows.extend(chunk_rows)
+
+    if not raw_rows:
         # Secondary fallback: Sina daily CB endpoint (no turnover field, amount estimated from volume)
         try:
             sina = ak.bond_cb_daily_sina(symbol=tx_symbol)
@@ -303,31 +362,32 @@ def fetch_cb_ohlcv_tencent(
                 out["high"] = pd.to_numeric(sina["high"], errors="coerce")
                 out["low"] = pd.to_numeric(sina["low"], errors="coerce")
                 out["close"] = pd.to_numeric(sina["close"], errors="coerce")
-                # Sina CB volume is in bonds (or lots); estimate amount conservatively
                 vol = pd.to_numeric(sina["volume"], errors="coerce")
                 out["volume_raw"] = vol
                 out["amount"] = vol * out["close"]
                 out["turnover"] = np.nan
                 out = out.dropna(subset=["date", "close"]).drop_duplicates(subset=["date"], keep="last")
-                out = out[(out["date"] >= pd.Timestamp(start_date).strftime("%Y-%m-%d"))]
-                if end_date:
-                    out = out[out["date"] <= pd.Timestamp(end_date).strftime("%Y-%m-%d")]
+                out = out[(out["date"] >= start_iso) & (out["date"] <= end_iso)]
                 return out.sort_values("date").reset_index(drop=True)
         except Exception:
             pass
         return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume_raw", "amount", "turnover"])
 
+    # Tencent kline layout: [0:date, 1:open, 2:close, 3:high, 4:low, 5:vol, 6:misc, 7:turnover_pct, 8:amount_wan]
+    parsed = [r[:9] if len(r) >= 9 else (list(r) + [None] * (9 - len(r))) for r in raw_rows]
+    df = pd.DataFrame(parsed)
     out = pd.DataFrame()
-    out["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-    out["open"] = pd.to_numeric(df["open"], errors="coerce")
-    out["high"] = pd.to_numeric(df["high"], errors="coerce")
-    out["low"] = pd.to_numeric(df["low"], errors="coerce")
-    out["close"] = pd.to_numeric(df["close"], errors="coerce")
-    out["volume_raw"] = pd.to_numeric(df.get("volume"), errors="coerce")
-    # Tencent `amount` for CBs is exact RMB traded; `turnover` is daily turnover ratio (fraction)
-    out["amount"] = pd.to_numeric(df.get("amount"), errors="coerce")
-    out["turnover"] = pd.to_numeric(df.get("turnover"), errors="coerce")
+    out["date"] = pd.to_datetime(df[0], errors="coerce").dt.strftime("%Y-%m-%d")
+    out["open"] = pd.to_numeric(df[1], errors="coerce")
+    out["close"] = pd.to_numeric(df[2], errors="coerce")
+    out["high"] = pd.to_numeric(df[3], errors="coerce")
+    out["low"] = pd.to_numeric(df[4], errors="coerce")
+    out["volume_raw"] = pd.to_numeric(df[5], errors="coerce") * 100.0
+    # Tencent turnover is in percent -> fraction; amount is in 10k RMB -> exact RMB
+    out["turnover"] = pd.to_numeric(df[7], errors="coerce") / 100.0
+    out["amount"] = pd.to_numeric(df[8], errors="coerce") * 10000.0
     out = out.dropna(subset=["date", "close"]).drop_duplicates(subset=["date"], keep="last")
+    out = out[(out["date"] >= start_iso) & (out["date"] <= end_iso)]
     return out.sort_values("date").reset_index(drop=True)
 
 
@@ -498,7 +558,13 @@ def fetch_or_load_single_cb(
         except Exception:
             pass
 
-    ohlcv = fetch_cb_ohlcv_tencent(str(row["tx_symbol"]), start_date=start_date, end_date=end_date)
+    ohlcv = fetch_cb_ohlcv_tencent(
+        str(row["tx_symbol"]),
+        start_date=start_date,
+        end_date=end_date,
+        listing_date=str(row.get("listing_date") or "") or None,
+        delist_date=str(row.get("delist_date") or "") or None,
+    )
     if ohlcv.empty:
         return secucode, pd.DataFrame()
     val_df = fetch_cb_value_history(str(row["bond_code"]))
@@ -781,6 +847,8 @@ def build_cb_research_panel(
     bond_dfs: dict[str, pd.DataFrame] = {}
     failed: list[str] = []
 
+    log_step = max(1, min(200, max(50, n_total // 5)))
+
     if max_workers <= 1:
         for i, row in enumerate(rows, 1):
             try:
@@ -795,10 +863,12 @@ def build_cb_research_panel(
                     bond_dfs[sec] = df
             except Exception:
                 failed.append(str(row["secucode"]))
-            if verbose and (i % 100 == 0 or i == n_total):
+            if verbose and (i % log_step == 0 or i == n_total):
+                el = time.time() - t0
+                eta = el * (n_total - i) / max(i, 1)
                 print(
-                    f"[CBData] Progress {i}/{n_total} (loaded={len(bond_dfs)}, failed={len(failed)}, "
-                    f"elapsed={time.time() - t0:.1f}s)",
+                    f"[CBData] {i}/{n_total} ({100.0 * i / n_total:.0f}%) | "
+                    f"loaded={len(bond_dfs)}, failed={len(failed)} | elapsed={el:.0f}s, eta={eta:.0f}s",
                     flush=True,
                 )
     else:
@@ -824,10 +894,12 @@ def build_cb_research_panel(
                         bond_dfs[sec] = df
                 except Exception:
                     failed.append(sec_code)
-                if verbose and (done % 100 == 0 or done == n_total):
+                if verbose and (done % log_step == 0 or done == n_total):
+                    el = time.time() - t0
+                    eta = el * (n_total - done) / max(done, 1)
                     print(
-                        f"[CBData] Progress {done}/{n_total} (loaded={len(bond_dfs)}, failed={len(failed)}, "
-                        f"elapsed={time.time() - t0:.1f}s)",
+                        f"[CBData] {done}/{n_total} ({100.0 * done / n_total:.0f}%) | "
+                        f"loaded={len(bond_dfs)}, failed={len(failed)} | elapsed={el:.0f}s, eta={eta:.0f}s",
                         flush=True,
                     )
 
