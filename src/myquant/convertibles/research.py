@@ -70,7 +70,8 @@ CB_STRATEGY_CATALOG: tuple[CBStrategyMeta, ...] = (
     CBStrategyMeta("cb_high_freq_t2_reversal", "4_mean_reversion", "Fast T+2 zero-stamp-duty double-low + small scale + 3d reversal"),
     CBStrategyMeta("cb_multifactor_balanced", "5_multifactor", "6-factor balanced rank blend (double-low, scale, bond-floor, rev, low-vol, low-turn)"),
     CBStrategyMeta("cb_multifactor_stock_guard", "5_multifactor", "6-factor balanced + underlying A-share causal ST / PIT distress / price>=2.5 guard"),
-    CBStrategyMeta("cb_walkforward_ml_et", "6_cb_ml", "32-feature causal walk-forward ExtraTrees (5/10/20d open-to-open CB excess return)"),
+    CBStrategyMeta("cb_walkforward_ml_et", "6_cb_ml", "31-feature strictly PIT walk-forward ExtraTrees (5/10/20d open-to-open CB excess return)"),
+    CBStrategyMeta("cb_ml_clean_cap150", "6_cb_ml", "31-feature strictly PIT CB ML restricted to close<=150 & amt20>=10M (zero >150 bubble CBs)"),
     CBStrategyMeta("cb_ml_with_macro_shield", "6_cb_ml", "CB walk-forward ML + causal CB trend/credit-panic filter -> macro ETF shield"),
 )
 
@@ -260,7 +261,6 @@ def build_causal_cb_universe(
     notice_redeem = np.asarray(cb_data["notice_redeem_announced"], dtype=bool)
     conv_prem = np.asarray(cb_data["conv_premium_pct"], dtype=np.float64)
     rem_mv = np.asarray(cb_data["rem_mv_rmb"], dtype=np.float64)
-    rating_score = np.asarray(cb_data["rating_score"], dtype=np.float64)
 
     amt_20 = rolling_mean(np.where(traded, amount, 0.0), 20, min_p=3)
     ytm_ok = (~np.isfinite(ytm)) | (ytm >= (min_ytm_days / 365.25))
@@ -277,9 +277,8 @@ def build_causal_cb_universe(
     else:
         st_ok = np.ones_like(base_pool, dtype=bool)
 
-    # Also apply light credit-rating guard (A+ and above when rating is populated)
-    rating_ok = (rating_score <= 0.0) | (rating_score >= 2.5)
-    stock_guarded_pool = base_pool & st_ok & rating_ok[None, :]
+    # Strictly Point-in-Time underlying stock risk guard only (never use static latest rating_score!)
+    stock_guarded_pool = base_pool & st_ok
     hard_safe_stock_guarded = hard_safe_mask & st_ok
 
     return {
@@ -395,7 +394,7 @@ def build_cb_feature_matrix(
     univ: dict[str, np.ndarray],
     stock_ctx: dict[str, np.ndarray],
 ) -> tuple[np.ndarray, list[str]]:
-    """Build 32 strictly causal cross-sectional rank-normalized CB features `(T, N, F)`."""
+    """Build 31 strictly Point-in-Time causal cross-sectional rank-normalized CB features `(T, N, F)`."""
     close = np.asarray(cb_data["close"], dtype=np.float64)
     open_p = np.asarray(cb_data["open"], dtype=np.float64)
     high = np.asarray(cb_data["high"], dtype=np.float64)
@@ -412,7 +411,6 @@ def build_cb_feature_matrix(
     turnover = np.asarray(cb_data["turnover_rate"], dtype=np.float64)
     ytm = np.asarray(cb_data["years_to_maturity"], dtype=np.float64)
     days_listed = np.asarray(cb_data["days_listed"], dtype=np.float64)
-    rating_score = np.asarray(cb_data["rating_score"], dtype=np.float64)
     issue_yi = np.asarray(cb_data["issue_scale_yi"], dtype=np.float64)
 
     pool = univ["base_pool"]
@@ -490,7 +488,6 @@ def build_cb_feature_matrix(
     st_r5 = np.asarray(stock_ctx["stock_ret5"], dtype=np.float64)
     st_r20 = np.asarray(stock_ctx["stock_ret20"], dtype=np.float64)
     st_v20 = np.asarray(stock_ctx["stock_vol20"], dtype=np.float64)
-    rating_2d = np.broadcast_to(rating_score[None, :], (n_t, n_s)).astype(np.float64)
 
     raw_feats: list[tuple[str, np.ndarray]] = [
         ("neg_close", -close),
@@ -505,7 +502,6 @@ def build_cb_feature_matrix(
         ("unconv_ratio", unconv_ratio),
         ("ytm", ytm),
         ("log_days_listed", np.where(days_listed >= 0.0, np.log1p(np.maximum(days_listed, 0.0)), np.nan)),
-        ("rating_score", rating_2d),
         ("neg_ret_3", -ret_3),
         ("neg_ret_5", -ret_5),
         ("neg_ret_10", -ret_10),
@@ -760,14 +756,14 @@ def _perf_row(
     return {
         "strategy": name,
         "family": family,
-        "full_cagr_pct": round(float(m_all.get("cagr_pct", 0.0)), 2),
-        "full_sharpe": round(float(m_all.get("sharpe", 0.0)), 2),
-        "full_mdd_pct": round(float(m_all.get("max_dd_pct", 0.0)), 2),
-        "full_calmar": round(float(m_all.get("calmar", 0.0)), 2),
-        "is_sharpe": round(float(m_is.get("sharpe", 0.0)), 2),
-        "oos_cagr_pct": round(float(m_oos.get("cagr_pct", 0.0)), 2),
-        "oos_sharpe": round(float(m_oos.get("sharpe", 0.0)), 2),
-        "oos_mdd_pct": round(float(m_oos.get("max_dd_pct", 0.0)), 2),
+        "full_cagr_pct": round(float(m_all.get("CAGR%", 0.0)), 2),
+        "full_sharpe": round(float(m_all.get("Sharpe", 0.0)), 2),
+        "full_mdd_pct": round(float(m_all.get("MDD%", 0.0)), 2),
+        "full_calmar": round(float(m_all.get("Calmar", 0.0)), 2),
+        "is_sharpe": round(float(m_is.get("Sharpe", 0.0)), 2),
+        "oos_cagr_pct": round(float(m_oos.get("CAGR%", 0.0)), 2),
+        "oos_sharpe": round(float(m_oos.get("Sharpe", 0.0)), 2),
+        "oos_mdd_pct": round(float(m_oos.get("MDD%", 0.0)), 2),
         "rec1y_ret_pct": round(rec1y, 2),
         "ann_turnover": round(float(ann_turnover), 2),
         "slip20_oos_sharpe": round(float(slip20_oos_sharpe), 2) if slip20_oos_sharpe is not None else None,
@@ -1018,11 +1014,13 @@ def run_cb_research_lab(
             )
 
     cb_mkt_ret, cb_in_panic = build_cb_macro_panic_filter(cb_data, base_pool)
-    need_ml = ("cb_walkforward_ml_et" in selected_set) or ("cb_ml_with_macro_shield" in selected_set)
+    need_ml = bool(
+        {"cb_walkforward_ml_et", "cb_ml_clean_cap150", "cb_ml_with_macro_shield"} & selected_set
+    )
     ml_weights_raw: np.ndarray | None = None
     if need_ml:
         if verbose:
-            print("[CBLab] Step 3/5: Training 32-feature walk-forward CB ExtraTrees ensemble...", flush=True)
+            print("[CBLab] Step 3/5: Training 31-feature strictly PIT walk-forward CB ExtraTrees ensemble...", flush=True)
         X_cb, _feat_names = build_cb_feature_matrix(cb_data, univ, stock_ctx)
         cb_ml_seeds = 2 if n_t_cb >= 400 else 1
         ml_train_window = min(480, max(120, n_t_cb // 3))
@@ -1050,6 +1048,15 @@ def run_cb_research_lab(
         )
         if "cb_walkforward_ml_et" in selected_set:
             weights_map["cb_walkforward_ml_et"] = ml_weights_raw
+        if "cb_ml_clean_cap150" in selected_set:
+            clean_pool = guarded_pool & (close <= 150.0) & (univ["amt_20"] >= 10_000_000.0)
+            few_clean = clean_pool.sum(axis=1) < 10
+            eff_clean_pool = np.where(few_clean[:, None], guarded_pool & (close <= 150.0), clean_pool)
+            still_few = eff_clean_pool.sum(axis=1) < 5
+            eff_clean_pool = np.where(still_few[:, None], guarded_pool, eff_clean_pool)
+            weights_map["cb_ml_clean_cap150"] = build_cb_buffered_topk_weights(
+                ml_smooth, eff_clean_pool, hard_safe_guarded, top_k=20, sell_buffer_k=35, min_hold_days=5, check_every=5
+            )
         if "cb_ml_with_macro_shield" in selected_set:
             weights_map["cb_ml_with_macro_shield"] = np.where(cb_in_panic[:, None], 0.0, ml_weights_raw)
 
@@ -1123,7 +1130,7 @@ def run_cb_research_lab(
         cb_rets_8[meta.name] = r8
         cb_rets_20[meta.name] = r20
         s20_oos = (
-            float(compute_perf_summary(pd.Series(r20[oos_slice_cb], index=cb_eval_dates[oos_slice_cb]), tdpy).get("sharpe", 0.0))
+            float(compute_perf_summary(pd.Series(r20[oos_slice_cb], index=cb_eval_dates[oos_slice_cb]), tdpy).get("Sharpe", 0.0))
             if np.any(oos_slice_cb)
             else None
         )
@@ -1210,9 +1217,9 @@ def run_cb_research_lab(
                 ),
             )
 
-            sc_full_sh = float(compute_perf_summary(pd.Series(sc_tot, index=common_dates), tdpy).get("sharpe", 0.0))
+            sc_full_sh = float(compute_perf_summary(pd.Series(sc_tot, index=common_dates), tdpy).get("Sharpe", 0.0))
             sc_oos_sh = (
-                float(compute_perf_summary(pd.Series(sc_tot[oos_c], index=common_dates[oos_c]), tdpy).get("sharpe", 0.0))
+                float(compute_perf_summary(pd.Series(sc_tot[oos_c], index=common_dates[oos_c]), tdpy).get("Sharpe", 0.0))
                 if np.any(oos_c)
                 else 0.0
             )
@@ -1262,14 +1269,14 @@ def run_cb_research_lab(
                         "corr_champ_dd": round(corr_dd, 3),
                         "april_ann_pct": _ann_on_mask(r_cb, sc_april_realized),
                         "champ_off_ann_pct": _ann_on_mask(r_cb, sc_off_realized),
-                        "b50_full_cagr": round(float(m_b50_full.get("cagr_pct", 0.0)), 2),
-                        "b50_oos_sh": round(float(m_b50_oos.get("sharpe", 0.0)), 2),
-                        "b50_oos_mdd": round(float(m_b50_oos.get("max_dd_pct", 0.0)), 2),
-                        "vp_oos_sh": round(float(m_vp_oos.get("sharpe", 0.0)), 2),
-                        "vp_oos_mdd": round(float(m_vp_oos.get("max_dd_pct", 0.0)), 2),
-                        "vp_oos_calmar": round(float(m_vp_oos.get("calmar", 0.0)), 2),
-                        "delta_full_sh": round(float(m_vp_full.get("sharpe", 0.0)) - sc_full_sh, 2),
-                        "delta_oos_sh": round(float(m_vp_oos.get("sharpe", 0.0)) - sc_oos_sh, 2),
+                        "b50_full_cagr": round(float(m_b50_full.get("CAGR%", 0.0)), 2),
+                        "b50_oos_sh": round(float(m_b50_oos.get("Sharpe", 0.0)), 2),
+                        "b50_oos_mdd": round(float(m_b50_oos.get("MDD%", 0.0)), 2),
+                        "vp_oos_sh": round(float(m_vp_oos.get("Sharpe", 0.0)), 2),
+                        "vp_oos_mdd": round(float(m_vp_oos.get("MDD%", 0.0)), 2),
+                        "vp_oos_calmar": round(float(m_vp_oos.get("Calmar", 0.0)), 2),
+                        "delta_full_sh": round(float(m_vp_full.get("Sharpe", 0.0)) - sc_full_sh, 2),
+                        "delta_oos_sh": round(float(m_vp_oos.get("Sharpe", 0.0)) - sc_oos_sh, 2),
                     }
                 )
 
@@ -1293,10 +1300,10 @@ def run_cb_research_lab(
                         s
                         for s in (
                             is_best_cb,
-                            "cb_multifactor_stock_guard",
                             "cb_walkforward_ml_et",
+                            "cb_ml_clean_cap150",
                             "cb_ml_with_macro_shield",
-                            "cb_low_price_bond_floor",
+                            "cb_multifactor_stock_guard",
                             "cb_double_low_classic",
                         )
                         if s in cb_rets_8
@@ -1353,9 +1360,9 @@ def run_cb_research_lab(
         key_series["cb_mkt"] = cb_mkt_eval[cb_pos]
         for k in (
             "cb_double_low_classic",
-            "cb_low_price_bond_floor",
             "cb_multifactor_stock_guard",
             "cb_walkforward_ml_et",
+            "cb_ml_clean_cap150",
             "cb_ml_with_macro_shield",
         ):
             if k in cb_rets_8:
@@ -1366,9 +1373,9 @@ def run_cb_research_lab(
         key_series["cb_mkt"] = cb_mkt_eval
         for k in (
             "cb_double_low_classic",
-            "cb_low_price_bond_floor",
             "cb_multifactor_stock_guard",
             "cb_walkforward_ml_et",
+            "cb_ml_clean_cap150",
             "cb_ml_with_macro_shield",
         ):
             if k in cb_rets_8:

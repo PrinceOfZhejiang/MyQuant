@@ -237,6 +237,15 @@ class TestConvertibleBondPipelineAndLab(unittest.TestCase):
             X_pert, _ = build_cb_feature_matrix(pert_data, u_pert, dummy_ctx)
             np.testing.assert_array_equal(X_base[: t_cut + 1], X_pert[: t_cut + 1])
 
+            # Static latest rating_score must have zero influence on causal pool or ML features
+            pert_data["rating_score"][:] = 0.01
+            u_pert_r = build_causal_cb_universe(pert_data)
+            np.testing.assert_array_equal(u_base["stock_guarded_pool"][: t_cut + 1], u_pert_r["stock_guarded_pool"][: t_cut + 1])
+            X_pert_r, feat_names = build_cb_feature_matrix(pert_data, u_pert_r, dummy_ctx)
+            self.assertNotIn("rating_score", feat_names)
+            self.assertEqual(len(feat_names), 31)
+            np.testing.assert_array_equal(X_base[: t_cut + 1], X_pert_r[: t_cut + 1])
+
             mkt_b, pan_b = build_cb_macro_panic_filter(base_data, u_base["base_pool"])
             mkt_p, pan_p = build_cb_macro_panic_filter(pert_data, u_pert["base_pool"])
             np.testing.assert_allclose(mkt_b[: t_cut + 1], mkt_p[: t_cut + 1], atol=0.0)
@@ -277,10 +286,18 @@ class TestConvertibleBondPipelineAndLab(unittest.TestCase):
             cb_lab = report["cb_research_lab"]
             self.assertTrue(cb_lab["meta"]["champ_benchmarked"])
             self.assertEqual(cb_lab["meta"]["n_strategies"], len(CB_STRATEGY_CATALOG))
-            # Scorecard = 1 upgraded small-cap champ + 1 CB EW benchmark + 10 CB strategies
+            # Scorecard = 1 upgraded small-cap champ + 1 CB EW benchmark + all CB strategies
             self.assertEqual(len(cb_lab["standalone_scorecard"]), len(CB_STRATEGY_CATALOG) + 2)
             self.assertEqual(len(cb_lab["complementarity_audit"]), len(CB_STRATEGY_CATALOG))
             self.assertGreaterEqual(len(cb_lab["relay_and_blend_audit"]), 6)
+
+            # Guard against metric-key typos: real strategies must emit non-zero CAGR/Sharpe/MDD
+            non_zero_mdd = sum(1 for r in cb_lab["standalone_scorecard"] if r["full_mdd_pct"] < -0.1)
+            non_zero_cagr = sum(1 for r in cb_lab["standalone_scorecard"] if abs(r["full_cagr_pct"]) > 0.01)
+            self.assertGreaterEqual(non_zero_mdd, len(CB_STRATEGY_CATALOG))
+            self.assertGreaterEqual(non_zero_cagr, len(CB_STRATEGY_CATALOG))
+            non_zero_b50 = sum(1 for r in cb_lab["complementarity_audit"] if abs(r["b50_full_cagr"]) > 0.01)
+            self.assertGreaterEqual(non_zero_b50, len(CB_STRATEGY_CATALOG) - 1)
 
             for fname in (
                 "ai_handoff_report.md",
@@ -300,9 +317,10 @@ class TestConvertibleBondPipelineAndLab(unittest.TestCase):
             self.assertIn("cb_double_low_classic", md)
             self.assertIn("cb_multifactor_stock_guard", md)
             self.assertIn("cb_walkforward_ml_et", md)
+            self.assertIn("cb_ml_clean_cap150", md)
             self.assertIn("cb_ml_with_macro_shield", md)
             parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(parsed["cb_research_lab"]["meta"]["n_strategies"], 10)
+            self.assertEqual(parsed["cb_research_lab"]["meta"]["n_strategies"], len(CB_STRATEGY_CATALOG))
 
 
 if __name__ == "__main__":
