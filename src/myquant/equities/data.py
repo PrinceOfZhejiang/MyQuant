@@ -96,16 +96,18 @@ def fetch_a_share_index_history(
     end: datetime,
     granularity: str = "1d",
 ) -> pd.DataFrame:
-    """Fetch daily OHLCV bars for an A-share benchmark index (Sina or CSIndex)."""
+    """Fetch daily OHLCV bars for an A-share benchmark index (Tencent primary, Sina fallback, or CSIndex)."""
     if granularity != "1d":
         raise ValueError(f"Index daily fetcher only supports '1d', got {granularity!r}")
 
     code, _, suffix = symbol.strip().partition(".")
     suffix_upper = suffix.upper()
+    start_ts = pd.Timestamp(ensure_utc(start))
+    end_ts = pd.Timestamp(ensure_utc(end))
+    inclusive_end = max(start, end - timedelta(days=1))
 
     # CSIndex-only indices such as CSI 2000 (932000.CSI) use index_hist_csindex.
     if suffix_upper == "CSI" or code.startswith("93"):
-        inclusive_end = max(start, end - timedelta(days=1))
         df = ak.index_hist_csindex(
             symbol=code,
             start_date=start.strftime("%Y%m%d"),
@@ -125,15 +127,31 @@ def fetch_a_share_index_history(
             }
         )
         norm = normalize_ohlcv(df)
-        mask = (norm.index >= pd.Timestamp(start)) & (norm.index < pd.Timestamp(end))
+        mask = (norm.index >= start_ts) & (norm.index < end_ts)
         return norm.loc[mask]
 
-    sina_sym = f"{suffix_upper.lower()}{code}" if suffix_upper in {"SH", "SZ"} else _to_akshare_tx_symbol(code)
-    df = _call_with_sina_init_guard(ak.index_zh_daily_sina, symbol=sina_sym)
+    tx_sym = f"{suffix_upper.lower()}{code}" if suffix_upper in {"SH", "SZ"} else _to_akshare_tx_symbol(code)
+    if hasattr(ak, "index_zh_daily_tx"):
+        try:
+            tx_df = ak.index_zh_daily_tx(
+                symbol=tx_sym,
+                start_date=start.strftime("%Y%m%d"),
+                end_date=inclusive_end.strftime("%Y%m%d"),
+            )
+            if tx_df is not None and not tx_df.empty:
+                norm_tx = normalize_ohlcv(tx_df)
+                mask_tx = (norm_tx.index >= start_ts) & (norm_tx.index < end_ts)
+                sliced_tx = norm_tx.loc[mask_tx]
+                if not sliced_tx.empty:
+                    return sliced_tx
+        except Exception:
+            pass
+
+    df = _call_with_sina_init_guard(ak.index_zh_daily_sina, symbol=tx_sym)
     if df is None or df.empty:
         return pd.DataFrame()
     norm = normalize_ohlcv(df)
-    mask = (norm.index >= pd.Timestamp(start)) & (norm.index < pd.Timestamp(end))
+    mask = (norm.index >= start_ts) & (norm.index < end_ts)
     return norm.loc[mask]
 
 

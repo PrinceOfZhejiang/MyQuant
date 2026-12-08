@@ -2514,5 +2514,237 @@ class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
         self.assertIn("smallcap_ml_legacy", mod.STRATEGY_REGISTRY)
 
 
+class TestOfficialValuationAndTencentIndexUpgrade(unittest.TestCase):
+    """Verify official EastMoney daily valuation parity, self-healing, and Tencent-primary index fetching."""
+
+    @staticmethod
+    def _load_updater_module() -> Any:
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "scripts" / "equities" / "update_a_share_panel.py"
+        spec = importlib.util.spec_from_file_location("update_a_share_panel_official_val", path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_parse_eastmoney_valuation_rows_exact_unit_parity(self) -> None:
+        mod = self._load_updater_module()
+        code_to_sym = {"600519": "600519.SH", "000001": "000001.SZ"}
+        rows = [
+            {
+                "SECURITY_CODE": "600519",
+                "TOTAL_MARKET_CAP": 1.85e12,
+                "NOTLIMITED_MARKETCAP_A": 1.85e12,
+                "FREE_SHARES_A": 1.256e9,
+                "PE_TTM": 21.45,
+                "PB_MRQ": 7.82,
+                "PS_TTM": 10.61,
+                "PCF_OCF_TTM": 19.33,
+                "PEG_CAR": 1.42,
+            },
+            {
+                "SECURITY_CODE": "000001",
+                "TOTAL_MARKET_CAP": 2.1e11,
+                "NOTLIMITED_MARKETCAP_A": 2.0e11,
+                "FREE_SHARES_A": -5.0,  # invalid non-positive -> NaN
+                "PE_TTM": -12.5,       # negative PE is valid
+                "PB_MRQ": 0.52,
+                "PS_TTM": 1.45,
+                "PCF_OCF_TTM": None,
+                "PEG_CAR": -0.8,
+            },
+        ]
+        parsed = mod.parse_eastmoney_valuation_rows(rows, code_to_sym)
+        self.assertEqual(set(parsed.keys()), {"600519.SH", "000001.SZ"})
+        self.assertAlmostEqual(parsed["600519.SH"]["val_total_mv"], 1.85e12, places=1)
+        self.assertAlmostEqual(parsed["600519.SH"]["outstanding_share"], 1.256e9, places=1)
+        self.assertAlmostEqual(parsed["600519.SH"]["val_pe_ttm"], 21.45, places=4)
+        self.assertAlmostEqual(parsed["600519.SH"]["val_ps"], 10.61, places=4)
+        self.assertAlmostEqual(parsed["600519.SH"]["val_peg"], 1.42, places=4)
+        self.assertTrue(np.isnan(parsed["000001.SZ"]["outstanding_share"]))
+        self.assertAlmostEqual(parsed["000001.SZ"]["val_pe_ttm"], -12.5, places=4)
+        self.assertTrue(np.isnan(parsed["000001.SZ"]["val_pcf"]))
+
+    def test_detect_and_heal_recent_valuation_tail_is_exact_and_idempotent(self) -> None:
+        mod = self._load_updater_module()
+        rng = np.random.default_rng(123)
+        n_t, n_s = 10, 120
+        dates = pd.date_range("2026-11-20", periods=n_t, freq="B", tz="UTC")
+        syms = np.array([f"{i + 1:06d}.SZ" for i in range(n_s)])
+        sym_to_idx, code_to_sym = mod._build_symbol_lookup(syms)
+
+        close = 10.0 * np.cumprod(1.0 + rng.normal(0.0, 0.02, size=(n_t, n_s)), axis=0).astype(np.float32)
+        panel: dict[str, np.ndarray] = {
+            "dates_ns": dates.asi8,
+            "symbols": syms,
+            "close": close,
+            "traded": np.ones((n_t, n_s), dtype=np.bool_),
+            "val_total_mv": np.full((n_t, n_s), np.nan, dtype=np.float32),
+            "val_circ_mv": np.full((n_t, n_s), np.nan, dtype=np.float32),
+            "outstanding_share": np.full((n_t, n_s), 5.0e8, dtype=np.float64),
+            "val_pe_ttm": np.full((n_t, n_s), np.nan, dtype=np.float32),
+            "val_pb": np.full((n_t, n_s), np.nan, dtype=np.float32),
+            "val_ps": np.full((n_t, n_s), np.nan, dtype=np.float32),
+            "val_pcf": np.full((n_t, n_s), np.nan, dtype=np.float32),
+            "val_peg": np.full((n_t, n_s), np.nan, dtype=np.float32),
+        }
+
+        # Populate realistic official days (slight real-world jitter on ~5% of stocks each day)
+        base_pe = rng.uniform(12.0, 40.0, size=n_s)
+        base_pb = rng.uniform(1.0, 5.0, size=n_s)
+        base_ps = rng.uniform(1.0, 8.0, size=n_s)
+        base_pcf = rng.uniform(5.0, 25.0, size=n_s)
+        base_peg = rng.uniform(0.5, 2.0, size=n_s)
+        base_sh = rng.uniform(2.0e8, 8.0e8, size=n_s)
+
+        for t in range(n_t):
+            # Realistic official noise on 10% of stocks
+            j_chg = rng.choice(n_s, size=12, replace=False)
+            base_sh[j_chg] *= rng.uniform(1.005, 1.02, size=12)
+            base_pe[j_chg] *= rng.uniform(0.95, 1.05, size=12)
+            base_ps[j_chg] *= rng.uniform(0.95, 1.05, size=12)
+            base_pcf[j_chg] *= rng.uniform(0.95, 1.05, size=12)
+            scale = (close[t] / close[0]).astype(np.float64)
+            panel["outstanding_share"][t] = base_sh
+            panel["val_circ_mv"][t] = (close[t].astype(np.float64) * base_sh).astype(np.float32)
+            panel["val_total_mv"][t] = (panel["val_circ_mv"][t].astype(np.float64) * 1.15).astype(np.float32)
+            panel["val_pe_ttm"][t] = (base_pe * scale).astype(np.float32)
+            panel["val_pb"][t] = (base_pb * scale).astype(np.float32)
+            panel["val_ps"][t] = (base_ps * scale).astype(np.float32)
+            panel["val_pcf"][t] = (base_pcf * scale).astype(np.float32)
+            panel["val_peg"][t] = (base_peg * scale).astype(np.float32)
+
+        # Clean panel must produce zero false positives
+        self.assertEqual(mod.detect_valuation_repair_indices(panel, lookback_days=30, min_stocks=50), [])
+
+        # Corrupt t=6 (full close-ratio scaled), t=7 (Tencent spot only: PE/MV real, PS/PCF scaled), t=8..9 (full scaled)
+        truth_snapshot: dict[pd.Timestamp, dict[str, dict[str, float]]] = {}
+        for t in range(6, n_t):
+            truth_snapshot[dates[t]] = {
+                str(syms[j]): {k: float(panel[k][t, j]) for k in mod.OFFICIAL_VALUATION_KEYS}
+                for j in range(n_s)
+            }
+        for t in (6, 8, 9):
+            ratio = close[t].astype(np.float64) / close[t - 1].astype(np.float64)
+            for k in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb", "val_ps", "val_pcf", "val_peg"):
+                panel[k][t] = (panel[k][t - 1].astype(np.float64) * ratio).astype(np.float32)
+        # t=7: Tencent spot PE/MV real, but PS/PCF close-ratio scaled
+        ratio7 = close[7].astype(np.float64) / close[6].astype(np.float64)
+        for k in ("val_ps", "val_pcf", "val_peg"):
+            panel[k][7] = (panel[k][6].astype(np.float64) * ratio7).astype(np.float32)
+
+        detected = mod.detect_valuation_repair_indices(panel, lookback_days=30, min_stocks=50)
+        self.assertEqual(detected, [6, 7, 8, 9])
+
+        healed = mod.heal_recent_valuation_tail(
+            panel,
+            dates,
+            code_to_sym,
+            sym_to_idx,
+            lookback_days=30,
+            min_stocks=50,
+            fetcher=lambda d, _c2s: truth_snapshot.get(d, {}),
+        )
+        self.assertEqual(healed, [str(dates[t].date()) for t in (6, 7, 8, 9)])
+        # Idempotent after healing: zero rows left to repair
+        self.assertEqual(mod.detect_valuation_repair_indices(panel, lookback_days=30, min_stocks=50), [])
+
+    def test_apply_yjbb_pit_overlay_preserves_official_valuation_when_skipped(self) -> None:
+        mod = self._load_updater_module()
+        n_t, n_s = 6, 1
+        out_panel = {
+            "close": np.full((n_t, n_s), 20.0, dtype=np.float32),
+            "val_total_mv": np.full((n_t, n_s), 2.0e10, dtype=np.float32),
+            "val_pe_ttm": np.full((n_t, n_s), 20.0, dtype=np.float32),
+            "val_ps": np.full((n_t, n_s), 7.77, dtype=np.float32),
+            "val_pcf": np.full((n_t, n_s), 8.88, dtype=np.float32),
+            "val_peg": np.full((n_t, n_s), 1.23, dtype=np.float32),
+        }
+        out_hetero = {"pit_np_yoy": np.full((n_t, n_s), 10.0, dtype=np.float32)}
+        out_extra = {"pit_bvps": np.full((n_t, n_s), 5.0, dtype=np.float32)}
+        yjbb = pd.DataFrame(
+            [
+                {
+                    "股票代码": "600519",
+                    "最新公告日期": "2026-10-28",
+                    "净利润-净利润": 5.0e8,
+                    "净利润-同比增长": 25.0,
+                    "营业总收入-营业总收入": 2.5e9,
+                    "每股净资产": 12.0,
+                    "每股经营现金流量": 1.25,
+                }
+            ]
+        )
+        new_dates = [pd.Timestamp("2026-10-28", tz="UTC")]
+        mod.apply_yjbb_pit_overlay(
+            out_panel,
+            out_hetero,
+            out_extra,
+            yjbb,
+            "20260930",
+            {"600519": "600519.SH"},
+            {"600519.SH": 0},
+            new_dates,
+            skip_valuation_positions={0},
+        )
+        # PIT financials updated while official valuation multiples stayed untouched
+        self.assertAlmostEqual(float(out_hetero["pit_np_yoy"][5, 0]), 25.0, places=4)
+        self.assertAlmostEqual(float(out_extra["pit_bvps"][5, 0]), 12.0, places=4)
+        self.assertAlmostEqual(float(out_panel["val_ps"][5, 0]), 7.77, places=4)
+        self.assertAlmostEqual(float(out_panel["val_pcf"][5, 0]), 8.88, places=4)
+        self.assertAlmostEqual(float(out_panel["val_peg"][5, 0]), 1.23, places=4)
+
+    def test_fetch_a_share_index_history_prefers_tencent_and_falls_back_to_sina(self) -> None:
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+
+        from myquant.equities import data as eq_data
+
+        tx_df = pd.DataFrame(
+            {
+                "date": [pd.Timestamp("2026-12-07").date(), pd.Timestamp("2026-12-08").date()],
+                "open": [3600.0, 3620.0],
+                "close": [3618.69, 3640.12],
+                "high": [3630.0, 3650.0],
+                "low": [3595.0, 3610.0],
+                "volume": [1.0e9, 1.1e9],
+                "amount": [5.0e11, 5.5e11],
+            }
+        )
+        sina_df = pd.DataFrame(
+            {
+                "date": ["2026-12-07"],
+                "open": [3600.0],
+                "close": [3618.69],
+                "high": [3630.0],
+                "low": [3595.0],
+                "volume": [1.0e9],
+            }
+        )
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 9, tzinfo=timezone.utc)
+
+        with (
+            patch.object(eq_data.ak, "index_zh_daily_tx", return_value=tx_df) as mock_tx,
+            patch.object(eq_data, "_call_with_sina_init_guard", return_value=sina_df) as mock_sina,
+        ):
+            out = eq_data.fetch_a_share_index_history("000001.SH", start, end)
+            self.assertEqual(len(out), 2)
+            self.assertEqual(out.index[-1], pd.Timestamp("2026-12-08", tz="UTC"))
+            mock_tx.assert_called_once()
+            mock_sina.assert_not_called()
+
+        with (
+            patch.object(eq_data.ak, "index_zh_daily_tx", side_effect=RuntimeError("tx down")),
+            patch.object(eq_data, "_call_with_sina_init_guard", return_value=sina_df) as mock_sina_fb,
+        ):
+            out_fb = eq_data.fetch_a_share_index_history("000001.SH", start, end)
+            self.assertEqual(len(out_fb), 1)
+            self.assertEqual(out_fb.index[-1], pd.Timestamp("2026-12-07", tz="UTC"))
+            mock_sina_fb.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

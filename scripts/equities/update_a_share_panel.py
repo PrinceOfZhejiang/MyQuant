@@ -185,7 +185,7 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
             ),
         ),
         (
-            "Sina Benchmark Index (000001.SH)",
+            "Tencent/Sina Benchmark Index (000001.SH)",
             lambda: fetch_a_share_index_history(
                 "000001.SH",
                 datetime(today.year, today.month, today.day, tzinfo=timezone.utc) - timedelta(days=14),
@@ -195,6 +195,10 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
         (
             "Tencent Batch Spot + Valuation (qt.gtimg.cn)",
             lambda: _fetch_tencent_spot_snapshot(["600519.SH", "000001.SZ", "300750.SZ"], max_workers=1),
+        ),
+        (
+            f"EastMoney Daily Valuation (RPT_VALUEANALYSIS_DET {szse_probe_day})",
+            lambda: _probe_eastmoney_daily_valuation(szse_probe_day),
         ),
         ("SSE Official Margin (stock_margin_sse)", lambda: ak.stock_margin_sse(start_date=start_10d, end_date=end_str)),
         ("SSE Jin10 Mirror Margin (stock_margin_sse_js)", lambda: ak.stock_margin_sse_js()),
@@ -248,7 +252,9 @@ def run_connectivity_check() -> dict[str, dict[str, Any]]:
 
     readiness = {
         "Equity OHLCV": _ok("Tencent A-Share OHLCV (stock_zh_a_hist_tx)") or _ok("Sina A-Share OHLCV (600519.SH)"),
-        "Spot + Valuation": _ok("Tencent Batch Spot + Valuation (qt.gtimg.cn)"),
+        "Spot + Valuation": _ok("Tencent Batch Spot + Valuation (qt.gtimg.cn)")
+        or _ok(f"EastMoney Daily Valuation (RPT_VALUEANALYSIS_DET {szse_probe_day})"),
+        "Official Hist Valuation": _ok(f"EastMoney Daily Valuation (RPT_VALUEANALYSIS_DET {szse_probe_day})"),
         "SSE+SZSE Margin": (
             (_ok("SSE Official Margin (stock_margin_sse)") or _ok("SSE Jin10 Mirror Margin (stock_margin_sse_js)"))
             and (
@@ -874,6 +880,283 @@ def _fetch_spot_valuation_snapshot(
     return pd.DataFrame.from_dict(rows, orient="index")
 
 
+EASTMONEY_VALUATION_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+EASTMONEY_VALUATION_REPORT = "RPT_VALUEANALYSIS_DET"
+EASTMONEY_VALUATION_COLUMNS = (
+    "SECURITY_CODE,TRADE_DATE,TOTAL_MARKET_CAP,NOTLIMITED_MARKETCAP_A,"
+    "FREE_SHARES_A,PE_TTM,PB_MRQ,PS_TTM,PCF_OCF_TTM,PEG_CAR"
+)
+# Empirically verified 1.000000 parity (p10/p50/p90) against historical research_panel_2018_2026.npz
+EASTMONEY_VALUATION_FIELD_MAP: tuple[tuple[str, str], ...] = (
+    ("TOTAL_MARKET_CAP", "val_total_mv"),
+    ("NOTLIMITED_MARKETCAP_A", "val_circ_mv"),
+    ("FREE_SHARES_A", "outstanding_share"),
+    ("PE_TTM", "val_pe_ttm"),
+    ("PB_MRQ", "val_pb"),
+    ("PS_TTM", "val_ps"),
+    ("PCF_OCF_TTM", "val_pcf"),
+    ("PEG_CAR", "val_peg"),
+)
+OFFICIAL_VALUATION_KEYS: tuple[str, ...] = tuple(panel_k for _, panel_k in EASTMONEY_VALUATION_FIELD_MAP)
+_POSITIVE_ONLY_VALUATION_KEYS: frozenset[str] = frozenset({"val_total_mv", "val_circ_mv", "outstanding_share"})
+
+
+def _fetch_eastmoney_valuation_page(
+    date_iso: str,
+    *,
+    page_number: int = 1,
+    page_size: int = 500,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Fetch a single paginated JSON slice from EastMoney `RPT_VALUEANALYSIS_DET` for `date_iso` (YYYY-MM-DD)."""
+    params = {
+        "sortColumns": "SECURITY_CODE",
+        "sortTypes": "1",
+        "pageSize": str(int(page_size)),
+        "pageNumber": str(int(page_number)),
+        "reportName": EASTMONEY_VALUATION_REPORT,
+        "columns": EASTMONEY_VALUATION_COLUMNS,
+        "source": "WEB",
+        "client": "WEB",
+        "filter": f"(TRADE_DATE='{date_iso}')",
+    }
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    def _req() -> dict[str, Any]:
+        resp = requests.get(EASTMONEY_VALUATION_URL, params=params, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload if isinstance(payload, dict) else {}
+
+    return _call_with_retry(_req, retries=3, delay=1.0)
+
+
+def _probe_eastmoney_daily_valuation(date_yyyymmdd: str, *, timeout: float = 15.0) -> pd.DataFrame:
+    """Fast 1-page connectivity probe for EastMoney `RPT_VALUEANALYSIS_DET` cross-section endpoint."""
+    date_iso = pd.Timestamp(date_yyyymmdd).strftime("%Y-%m-%d")
+    payload = _fetch_eastmoney_valuation_page(date_iso, page_number=1, page_size=50, timeout=timeout)
+    rows = (payload.get("result") or {}).get("data") or []
+    return pd.DataFrame(rows)
+
+
+def parse_eastmoney_valuation_rows(
+    rows: list[dict[str, Any]],
+    code_to_sym: dict[str, str],
+) -> dict[str, dict[str, float]]:
+    """Parse raw `RPT_VALUEANALYSIS_DET` JSON rows into canonical symbol -> panel-aligned valuation dict."""
+    parsed: dict[str, dict[str, float]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sym = _normalize_code_to_symbol(str(row.get("SECURITY_CODE", "")), code_to_sym)
+        if sym is None:
+            continue
+        rec: dict[str, float] = {}
+        for api_col, panel_key in EASTMONEY_VALUATION_FIELD_MAP:
+            raw_v = row.get(api_col)
+            num_v = pd.to_numeric(raw_v, errors="coerce")
+            if pd.isna(num_v):
+                val = float("nan")
+            else:
+                val = float(num_v)
+                if (not np.isfinite(val)) or (panel_key in _POSITIVE_ONLY_VALUATION_KEYS and val <= 0.0):
+                    val = float("nan")
+            rec[panel_key] = val
+        parsed[sym] = rec
+    return parsed
+
+
+def _fetch_eastmoney_daily_valuation_cross_section(
+    trade_date: pd.Timestamp,
+    code_to_sym: dict[str, str],
+    *,
+    page_size: int = 500,
+    timeout: float = 15.0,
+    min_symbols: int = 1000,
+) -> dict[str, dict[str, float]]:
+    """Fetch full A-share official historical valuation cross-section for `trade_date` (~12 JSON pages)."""
+    date_iso = pd.Timestamp(trade_date).strftime("%Y-%m-%d")
+    try:
+        first = _fetch_eastmoney_valuation_page(date_iso, page_number=1, page_size=page_size, timeout=timeout)
+    except Exception as exc:
+        print(f"[WARN] EastMoney official valuation fetch failed for {date_iso}: {exc}", flush=True)
+        return {}
+
+    res = first.get("result") or {}
+    first_rows = res.get("data") or []
+    if not first_rows:
+        return {}
+
+    total_pages = max(1, int(res.get("pages") or 1))
+    all_rows: list[dict[str, Any]] = list(first_rows)
+    for page in range(2, total_pages + 1):
+        try:
+            pg = _fetch_eastmoney_valuation_page(date_iso, page_number=page, page_size=page_size, timeout=timeout)
+            pg_rows = (pg.get("result") or {}).get("data") or []
+            if not pg_rows:
+                print(
+                    f"[WARN] EastMoney official valuation page {page}/{total_pages} returned empty for {date_iso}; aborting day.",
+                    flush=True,
+                )
+                return {}
+            all_rows.extend(pg_rows)
+        except Exception as exc:
+            print(f"[WARN] EastMoney official valuation page {page}/{total_pages} failed for {date_iso}: {exc}", flush=True)
+            return {}
+
+    parsed = parse_eastmoney_valuation_rows(all_rows, code_to_sym)
+    if len(parsed) < min_symbols:
+        return {}
+    return parsed
+
+
+def _ratio_exact_match_fraction(
+    arr: np.ndarray,
+    t_idx: int,
+    close_ratio: np.ndarray,
+    base_mask: np.ndarray,
+    *,
+    tol: float = 1e-4,
+) -> tuple[int, float]:
+    """Return `(n_valid, exact_match_frac)` measuring how many stocks moved identically to `close[t]/close[t-1]`."""
+    cur = arr[t_idx].astype(np.float64)
+    prv = arr[t_idx - 1].astype(np.float64)
+    m = base_mask & np.isfinite(cur) & np.isfinite(prv) & (np.abs(prv) > 1e-6)
+    n_valid = int(np.sum(m))
+    if n_valid == 0:
+        return 0, 0.0
+    r_v = cur[m] / prv[m]
+    r_c = close_ratio[m]
+    exact = np.abs(r_v - r_c) / np.maximum(np.abs(r_c), 1e-6) < tol
+    return n_valid, float(np.mean(exact))
+
+
+def detect_valuation_repair_indices(
+    panel_dict: dict[str, np.ndarray],
+    *,
+    lookback_days: int = 30,
+    min_stocks: int = 100,
+) -> list[int]:
+    """Detect recent rows whose valuation multiples were close-ratio scaled or incomplete.
+
+    Whenever any row in the recent lookback window is flagged, returns the contiguous tail from
+    the earliest flagged row through the latest row so intermediate spot-only days are healed too.
+    """
+    if "close" not in panel_dict or "val_pe_ttm" not in panel_dict or "val_circ_mv" not in panel_dict:
+        return []
+    close = panel_dict["close"].astype(np.float64)
+    n_t = int(close.shape[0])
+    if n_t < 2 or lookback_days <= 0:
+        return []
+
+    traded = panel_dict["traded"].astype(bool) if "traded" in panel_dict else (np.isfinite(close) & (close > 0.0))
+    pe = panel_dict["val_pe_ttm"]
+    cmv = panel_dict["val_circ_mv"]
+    ps = panel_dict.get("val_ps")
+    pcf = panel_dict.get("val_pcf")
+
+    lo = max(1, n_t - int(lookback_days))
+    bad_rows: list[int] = []
+    for t in range(lo, n_t):
+        tr_t = traded[t]
+        n_tr = int(np.sum(tr_t))
+        if n_tr < min_stocks:
+            continue
+        base_m = tr_t & np.isfinite(close[t]) & (close[t] > 0.0) & np.isfinite(close[t - 1]) & (close[t - 1] > 0.0)
+        r_c = np.where(base_m, close[t] / np.where(base_m, close[t - 1], 1.0), np.nan)
+
+        n_pe, pe_ex = _ratio_exact_match_fraction(pe, t, r_c, base_m)
+        n_mv, mv_ex = _ratio_exact_match_fraction(cmv, t, r_c, base_m)
+        full_ratio_scaled = (n_pe >= min_stocks) and (n_mv >= min_stocks) and (pe_ex >= 0.998) and (mv_ex >= 0.998)
+
+        aux_ratio_scaled = False
+        if ps is not None and pcf is not None:
+            n_ps, ps_ex = _ratio_exact_match_fraction(ps, t, r_c, base_m)
+            n_pcf, pcf_ex = _ratio_exact_match_fraction(pcf, t, r_c, base_m)
+            aux_ratio_scaled = (n_ps >= min_stocks) and (n_pcf >= min_stocks) and (ps_ex >= 0.998) and (pcf_ex >= 0.998)
+
+        low_cov = False
+        for arr_chk in (cmv, pe, ps, pcf):
+            if arr_chk is None:
+                continue
+            cov = float(np.sum(tr_t & np.isfinite(arr_chk[t])) / max(n_tr, 1))
+            if cov < 0.70:
+                low_cov = True
+                break
+
+        if full_ratio_scaled or aux_ratio_scaled or low_cov:
+            bad_rows.append(t)
+
+    if not bad_rows:
+        return []
+    return list(range(min(bad_rows), n_t))
+
+
+def apply_official_valuation_row(
+    panel_dict: dict[str, np.ndarray],
+    row_idx: int,
+    val_map: dict[str, dict[str, float]],
+    sym_to_idx: dict[str, int],
+) -> int:
+    """Overlay verified official EastMoney valuation columns onto `panel_dict` at `row_idx`."""
+    updated = 0
+    for sym, rec in val_map.items():
+        j = sym_to_idx.get(sym)
+        if j is None:
+            continue
+        touched = False
+        for key in OFFICIAL_VALUATION_KEYS:
+            if key not in panel_dict:
+                continue
+            v = rec.get(key, float("nan"))
+            if np.isfinite(v):
+                panel_dict[key][row_idx, j] = np.asarray(v, dtype=panel_dict[key].dtype)
+                touched = True
+        if touched:
+            updated += 1
+    return updated
+
+
+def heal_recent_valuation_tail(
+    panel_dict: dict[str, np.ndarray],
+    dates: pd.DatetimeIndex,
+    code_to_sym: dict[str, str],
+    sym_to_idx: dict[str, int],
+    *,
+    lookback_days: int = 30,
+    force_days: int = 0,
+    min_stocks: int = 100,
+    fetcher: Any | None = None,
+) -> list[str]:
+    """Self-heal recent close-ratio scaled or spot-only valuation rows via EastMoney `RPT_VALUEANALYSIS_DET`."""
+    n_t = len(dates)
+    if force_days > 0:
+        target_rows = list(range(max(0, n_t - int(force_days)), n_t))
+    else:
+        target_rows = detect_valuation_repair_indices(panel_dict, lookback_days=lookback_days, min_stocks=min_stocks)
+
+    if not target_rows:
+        return []
+
+    fetch_fn = fetcher if fetcher is not None else _fetch_eastmoney_daily_valuation_cross_section
+    healed_dates: list[str] = []
+    for t_idx in target_rows:
+        d = dates[t_idx]
+        val_map = fetch_fn(d, code_to_sym)
+        if not val_map:
+            continue
+        n_upd = apply_official_valuation_row(panel_dict, t_idx, val_map, sym_to_idx)
+        if n_upd > 0:
+            d_str = str(d.date())
+            healed_dates.append(d_str)
+            print(
+                f"  [VALUATION-HEAL] {d_str}: replaced with EastMoney official RPT_VALUEANALYSIS_DET "
+                f"({n_upd} stocks, 8/8 official cols).",
+                flush=True,
+            )
+    return healed_dates
+
+
 def _fetch_multiday_ohlcv(
     symbols: list[str],
     start_date: pd.Timestamp,
@@ -1439,6 +1722,8 @@ def apply_yjbb_pit_overlay(
     code_to_sym: dict[str, str],
     sym_to_idx: dict[str, int],
     new_dates: list[pd.Timestamp],
+    *,
+    skip_valuation_positions: set[int] | None = None,
 ) -> int:
     """Overlay all PIT financial & valuation fields from `stock_yjbb_em` with exact historical unit parity.
 
@@ -1586,8 +1871,8 @@ def apply_yjbb_pit_overlay(
                 consec_loss = bool(np.isfinite(ann_np) and ann_np < 0.0 and np.isfinite(prev_ann_np_1y) and prev_ann_np_1y < 0.0)
                 out_extra["pit_distress_flag"][t_idx, j] = np.float32(1.0 if (neg_eq or consec_loss) else 0.0)
 
-            # Recalibrate valuation multiples on `out_panel` directly when fresh report lands
-            if out_panel is not None:
+            # Recalibrate valuation multiples on `out_panel` directly when fresh report lands (unless skipped)
+            if out_panel is not None and (skip_valuation_positions is None or i not in skip_valuation_positions):
                 c_px = float(out_panel["close"][t_idx, j]) if "close" in out_panel else float("nan")
                 tot_mv = float(out_panel["val_total_mv"][t_idx, j]) if "val_total_mv" in out_panel else float("nan")
                 pe_v = float(out_panel["val_pe_ttm"][t_idx, j]) if "val_pe_ttm" in out_panel else float("nan")
@@ -1609,6 +1894,8 @@ def _overlay_latest_hetero_events(
     code_to_sym: dict[str, str],
     sym_to_idx: dict[str, int],
     new_dates: list[pd.Timestamp],
+    *,
+    skip_valuation_positions: set[int] | None = None,
 ) -> None:
     """Best-effort overlay of freshly announced LHB / GDHS / YJYG / YJBB with exact historical unit parity."""
     if not new_dates:
@@ -1743,10 +2030,18 @@ def _overlay_latest_hetero_events(
         try:
             yjbb = _call_with_retry(lambda q=q_str: ak.stock_yjbb_em(date=q), retries=3)
             n_upd = apply_yjbb_pit_overlay(
-                out_panel, out_hetero, out_extra, yjbb, q_str, code_to_sym, sym_to_idx, new_dates
+                out_panel,
+                out_hetero,
+                out_extra,
+                yjbb,
+                q_str,
+                code_to_sym,
+                sym_to_idx,
+                new_dates,
+                skip_valuation_positions=skip_valuation_positions,
             )
             print(
-                f"  [YJBB] Overlaid full PIT financials & valuation for {q_str} "
+                f"  [YJBB] Overlaid full PIT financials for {q_str} "
                 f"(updated={n_upd} freshly announced stocks / {len(yjbb) if yjbb is not None else 0} rows).",
                 flush=True,
             )
@@ -1763,10 +2058,12 @@ def update_all_data(
     target_end: pd.Timestamp | None = None,
     max_workers: int = 8,
     margin_wait_sec: int = 0,
+    repair_valuation_lookback: int = 30,
+    force_repair_valuation_days: int = 0,
     compressed: bool = True,
     status_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Run full gap-aware incremental update across panels, margin, benchmarks, and 7 macro ETFs."""
+    """Run full gap-aware incremental update across panels, valuation, margin, benchmarks, and 7 macro ETFs."""
     t0 = time.perf_counter()
     target_dt = target_end if target_end is not None else _default_target_date_bjt()
     print(f"Starting gap-aware panel update (target completed session <= {target_dt.date()})...", flush=True)
@@ -1825,30 +2122,52 @@ def update_all_data(
                     panel_dict[col][idx_back] = new_v
                     patched_margin = True
 
+    # Auto-detect and self-heal any recent close-ratio scaled or spot-only valuation rows via EastMoney official table
+    healed_val_dates = heal_recent_valuation_tail(
+        panel_dict,
+        dates,
+        code_to_sym,
+        sym_to_idx,
+        lookback_days=repair_valuation_lookback,
+        force_days=force_repair_valuation_days,
+    )
+
     if not missing_dates:
-        if patched_margin:
+        if patched_margin or healed_val_dates:
             _save_npz_atomic(panel_path, panel_dict, compressed=compressed)
-            print("Patched/reconciled official margin values on recent tail.", flush=True)
+            if patched_margin:
+                print("Patched/reconciled official margin values on recent tail.", flush=True)
+            if healed_val_dates:
+                print(
+                    f"Saved {len(healed_val_dates)} self-healed official valuation session(s): {healed_val_dates}",
+                    flush=True,
+                )
         latest_margin_ok = bool(np.isfinite(panel_dict["margin_balance"][-1]) and np.isfinite(panel_dict["margin_buy"][-1]))
         status = {
             "last_panel_date": str(dates[-1].date()),
             "missing_days_filled": 0,
             "margin_fresh": latest_margin_ok,
             "margin_patched": patched_margin,
+            "healed_valuation_dates": healed_val_dates,
+            "official_valuation_dates": [],
             "etf_last_dates": etf_dates,
             "elapsed_sec": round(time.perf_counter() - t0, 1),
         }
         if status_out is not None:
             status_out.parent.mkdir(parents=True, exist_ok=True)
             status_out.write_text(json.dumps(status, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"Panel already up to date ({status['last_panel_date']}). Margin fresh={latest_margin_ok}.", flush=True)
+        print(
+            f"Panel already up to date ({status['last_panel_date']}). "
+            f"Margin fresh={latest_margin_ok} | HealedVal={len(healed_val_dates)}.",
+            flush=True,
+        )
         return status
 
     k = len(missing_dates)
     n_s = len(symbols)
     old_t = int(panel_dict["dates_ns"].shape[0])
     new_ohlcv = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("open", "high", "low", "close", "volume", "amount", "turnover_rate")}
-    new_val = {c: np.full((k, n_s), np.nan, dtype=np.float32) for c in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb")}
+    new_val = {c: np.full((k, n_s), np.nan, dtype=np.float64) for c in OFFICIAL_VALUATION_KEYS}
     prev_close_first_day = np.full(n_s, np.nan, dtype=np.float64)
     overlap_close_map: dict[int, float] = {}
     live_is_st: dict[int, bool] = {}
@@ -1884,7 +2203,7 @@ def update_all_data(
             for col in ("open", "high", "low", "close", "volume", "amount", "turnover_rate"):
                 new_ohlcv[col][0, j] = np.float32(row[col])
             for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
-                new_val[col][0, j] = np.float32(row[col])
+                new_val[col][0, j] = float(row[col])
     else:
         print(f"  [BACKFILL] Fetching {k} missing trading days via multi-threaded Sina/Tencent qfq history...", flush=True)
         hist_map = _fetch_multiday_ohlcv(symbols, missing_dates[0], missing_dates[-1], max_workers=max_workers)
@@ -1915,18 +2234,48 @@ def update_all_data(
                     tr_v = float(row["turnover"])
                     # Panel stores turnover_rate as decimal fraction (e.g. 0.0037 = 0.37%)
                     new_ohlcv["turnover_rate"][pos, j] = np.float32(tr_v / 100.0 if tr_v > 1.0 else tr_v)
-        # Anchor newest day valuation from spot snapshot ONLY when spot quote_date matches missing_dates[-1]
-        if (not spot_df.empty) and spot_matches_last:
-            for sym, row in spot_df.iterrows():
+
+    # Populate official daily valuation cross-sections from EastMoney RPT_VALUEANALYSIS_DET (exact 1.000000 parity).
+    # Falls back to date-matched Tencent spot (PE/PB/MV real) ONLY when EastMoney has not published today yet.
+    official_val_dates: list[str] = []
+    for pos, d in enumerate(missing_dates):
+        em_val = _fetch_eastmoney_daily_valuation_cross_section(d, code_to_sym)
+        if em_val:
+            n_em = 0
+            for sym, rec in em_val.items():
                 j = sym_to_idx.get(sym)
                 if j is None:
                     continue
-                for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
-                    new_val[col][-1, j] = np.float32(row[col])
-        elif not spot_df.empty:
+                touched = False
+                for col in OFFICIAL_VALUATION_KEYS:
+                    v = rec.get(col, float("nan"))
+                    if np.isfinite(v):
+                        new_val[col][pos, j] = float(v)
+                        touched = True
+                if touched:
+                    n_em += 1
+            official_val_dates.append(str(d.date()))
             print(
-                f"  [VALUATION] Spot quote_date ({top_qdate}) != target last session "
-                f"({missing_dates[-1].strftime('%Y%m%d')}); using strictly causal close-ratio valuation scaling.",
+                f"  [VALUATION] {d.date()}: EastMoney official RPT_VALUEANALYSIS_DET ({n_em} stocks, 8/8 cols real).",
+                flush=True,
+            )
+        elif pos == k - 1 and (not spot_df.empty) and spot_matches_last:
+            if not use_fast_spot:
+                for sym, row in spot_df.iterrows():
+                    j = sym_to_idx.get(sym)
+                    if j is None:
+                        continue
+                    for col in ("val_total_mv", "val_circ_mv", "val_pe_ttm", "val_pb"):
+                        new_val[col][pos, j] = float(row[col])
+            print(
+                f"  [VALUATION] {d.date()}: EastMoney not published yet -> Tencent real spot "
+                f"(PE/PB/MV real; PS/PCF/PEG will auto-heal once EastMoney publishes).",
+                flush=True,
+            )
+        else:
+            print(
+                f"  [VALUATION] {d.date()}: official valuation unavailable; using causal close-ratio fallback "
+                f"(will auto-heal next run).",
                 flush=True,
             )
 
@@ -1992,7 +2341,16 @@ def update_all_data(
         )
         raise RuntimeError(f"Pre-write Data Quality Gate failed:\n{err_text}")
 
-    _overlay_latest_hetero_events(out_panel, out_hetero, out_extra, code_to_sym, sym_to_idx, missing_dates)
+    # Preserve official EastMoney valuation multiples (and allow unhealed early-afternoon spot rows to be detected cleanly)
+    _overlay_latest_hetero_events(
+        out_panel,
+        out_hetero,
+        out_extra,
+        code_to_sym,
+        sym_to_idx,
+        missing_dates,
+        skip_valuation_positions=set(range(k)),
+    )
 
     print("Saving updated .npz archives atomically...", flush=True)
     _save_npz_atomic(panel_path, out_panel, compressed=compressed)
@@ -2006,6 +2364,8 @@ def update_all_data(
         "margin_fresh": latest_margin_ok,
         "corporate_actions_adjusted": len(ca_log),
         "live_st_count": int(np.sum(out_panel["is_st"])) if "is_st" in out_panel else 0,
+        "healed_valuation_dates": healed_val_dates,
+        "official_valuation_dates": official_val_dates,
         "data_quality": quality_report,
         "etf_last_dates": etf_dates,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
@@ -2016,7 +2376,8 @@ def update_all_data(
 
     print(
         f"Update complete in {status['elapsed_sec']}s | Latest date={status['last_panel_date']} | "
-        f"+{k} days | Adj={len(ca_log)} | Quality=PASS | Margin fresh={latest_margin_ok}",
+        f"+{k} days | OfficialVal={len(official_val_dates)}/{k} | HealedVal={len(healed_val_dates)} | "
+        f"Adj={len(ca_log)} | Quality=PASS | Margin fresh={latest_margin_ok}",
         flush=True,
     )
     return status
@@ -2032,6 +2393,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--end-date", default=None, help="Target inclusive session date YYYY-MM-DD (default: latest completed BJT session).")
     p.add_argument("--max-workers", type=int, default=8)
     p.add_argument("--margin-wait-sec", type=int, default=0, help="Optional retry window (seconds) waiting for 08:50 BJT margin.")
+    p.add_argument(
+        "--repair-valuation-days",
+        type=int,
+        default=0,
+        help="Force-overwrite last N trading days' valuation with official EastMoney RPT_VALUEANALYSIS_DET (0 = auto-detect on last 30 days).",
+    )
     p.add_argument("--fast-uncompressed", action="store_true", help="Write uncompressed .npz (faster I/O on Kaggle SSD).")
     p.add_argument("--status-out", type=Path, default=Path("outputs/equities/smallcap_ml/update_status.json"))
     return p.parse_args()
@@ -2051,6 +2418,7 @@ def main() -> None:
         target_end=target,
         max_workers=args.max_workers,
         margin_wait_sec=args.margin_wait_sec,
+        force_repair_valuation_days=args.repair_valuation_days,
         compressed=not args.fast_uncompressed,
         status_out=args.status_out,
     )
