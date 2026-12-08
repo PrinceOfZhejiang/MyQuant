@@ -166,8 +166,8 @@ class TestRelayResearchLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            # Default Kaggle Run-All path: suite="full" -> Round-3 Full-Throttle Dynamic Relay Lab
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            # Explicit suite="relay" -> Round-3 Full-Throttle Dynamic Relay Lab
+            report = run_strategy_research(cfg, suite="relay", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["relay_lab"])
             rl = report["relay_lab"]
             self.assertEqual(len(rl["off_day_forensic_audit"]), 6)

@@ -38,9 +38,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suite",
-        choices=("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "full"),
+        choices=("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "full"),
         default="full",
-        help="Research suite to execute (default: full -> Round-3 Full-Throttle Dynamic Relay Lab).",
+        help="Research suite to execute (default: full -> Round-4 Profit Capture & Exit Forensic Lab).",
     )
     parser.add_argument(
         "--models",

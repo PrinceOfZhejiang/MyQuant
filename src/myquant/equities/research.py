@@ -74,11 +74,12 @@ from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_MAP,
     run_alternative_strategies_lab,
 )
+from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
-ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "trinity", "relay", "full"]
+ResearchSuite = Literal["diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "full"]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
 RESEARCH_PANEL_KEYS: frozenset[str] = frozenset(
@@ -2943,6 +2944,93 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             lines.append(_df_to_markdown_table(yr_rl))
             lines.append("")
 
+    profit_exit = report.get("profit_exit_lab")
+    if profit_exit:
+        pm = profit_exit.get("meta", {})
+        lines.append("## 1. Baseline Exit Forensic Audit (Every Production Sell Event & Post-Exit T+5/10/20 Drift)")
+        lines.append(
+            f"- variants_tested: `{pm.get('n_variants')}` | "
+            f"is_selected_exit: `{pm.get('is_selected_exit')}` | "
+            f"is_selected_sizing: `{pm.get('is_selected_sizing')}` | "
+            f"is_selected_regime: `{pm.get('is_selected_regime')}` | "
+            f"is_selected_model: `{pm.get('is_selected_model')}`"
+        )
+        lines.append(
+            _df_to_markdown_table(
+                profit_exit.get("exit_forensic_audit", []),
+                [
+                    "exit_reason",
+                    "exits",
+                    "share_pct",
+                    "avg_hold_d",
+                    "realized_ret_pct",
+                    "fwd5_pct",
+                    "fwd10_pct",
+                    "fwd20_pct",
+                    "fwd20_excess_pct",
+                    "missed_20pct_winner_rate",
+                    "oos_fwd20_pct",
+                ],
+            )
+        )
+        lines.append("")
+
+        lines.append("## 2. Macro Off-Regime Whipsaw Audit (Avoided Loss vs Missed Rally per Spell)")
+        lines.append(_df_to_markdown_table(profit_exit.get("regime_whipsaw_audit", [])))
+        lines.append("")
+
+        lines.append("## 3. Profit Capture & Exit Upgrade Scorecard (8 bps Realistic + 20 bps Stress)")
+        lines.append(
+            _df_to_markdown_table(
+                profit_exit.get("ablation_scorecard", []),
+                [
+                    "variant",
+                    "group",
+                    "full_cagr_pct",
+                    "full_sharpe",
+                    "full_mdd_pct",
+                    "full_calmar",
+                    "is_cagr_pct",
+                    "is_sharpe",
+                    "oos_cagr_pct",
+                    "oos_sharpe",
+                    "oos_mdd_pct",
+                    "rec1y_ret_pct",
+                    "slip20_full_cagr",
+                    "slip20_oos_sh",
+                ],
+            )
+        )
+        lines.append("")
+
+        lines.append("## 4. Realized Round-Trip Trade Payoff, Win Rate & Big-Winner Capture (>=20% / >=50%)")
+        lines.append(
+            _df_to_markdown_table(
+                profit_exit.get("trade_profit_profiles", []),
+                [
+                    "variant",
+                    "closed_trades",
+                    "avg_hold_d",
+                    "win_trade_pct",
+                    "avg_win_pct",
+                    "avg_loss_pct",
+                    "payoff_ratio",
+                    "big_win_20pct_cnt",
+                    "big_win_50pct_cnt",
+                    "max_trade_pct",
+                    "ann_turnover",
+                    "eq_exposure_pct",
+                ],
+            )
+        )
+        lines.append("")
+
+        yr_pe = profit_exit.get("key_yearly_returns", [])
+        if yr_pe:
+            lines.append("## 5. Key Candidates Calendar-Year Returns (IS: <= 2022 | Blind OOS: >= 2023)")
+            lines.append(_df_to_markdown_table(yr_pe))
+            lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -2971,7 +3059,7 @@ def run_strategy_research(
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
-    if suite not in ("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "full"):
+    if suite not in ("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "full"):
         raise ValueError(f"Unsupported research suite: {suite}")
 
     cfg = cfg or SmallCapMLConfig(
@@ -2982,9 +3070,70 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_relay = (suite == "relay") or (
+    run_profit_exit = (suite == "profit_exit") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_profit_exit:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-4 Profit Capture & Exit Forensic Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        pe_res = run_profit_exit_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_pe: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "profit_exit_lab": True,
+                "primary_model": "smallcap_ml_champion",
+                "primary_model_n_seeds": 2 if len(all_dates_raw) >= 400 else int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "profit_exit_lab": pe_res,
+        }
+        pd.DataFrame(pe_res["exit_forensic_audit"]).to_csv(out_dir / "profit_exit_forensic_audit.csv", index=False)
+        pd.DataFrame(pe_res["regime_whipsaw_audit"]).to_csv(out_dir / "profit_exit_regime_whipsaw.csv", index=False)
+        pd.DataFrame(pe_res["ablation_scorecard"]).to_csv(out_dir / "profit_exit_scorecard.csv", index=False)
+        pd.DataFrame(pe_res["trade_profit_profiles"]).to_csv(out_dir / "profit_exit_trade_profiles.csv", index=False)
+        pd.DataFrame(pe_res["key_yearly_returns"]).to_csv(out_dir / "profit_exit_yearly_returns.csv", index=False)
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_pe, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_pe)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Profit & Exit Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_pe
+
+    run_relay = suite == "relay"
     if run_relay:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
