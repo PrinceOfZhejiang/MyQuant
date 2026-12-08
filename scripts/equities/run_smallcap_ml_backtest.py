@@ -49,13 +49,19 @@ def parse_args() -> argparse.Namespace:
         default="market_open",
         help="ETF shield execution mode: real secondary-market open or total-return NAV (default: market_open).",
     )
+    parser.add_argument(
+        "--arch",
+        choices=("right_tail_extratrees", "legacy_lowvol_three_tree"),
+        default="right_tail_extratrees",
+        help="Model architecture (default: right_tail_extratrees 4-seed champion).",
+    )
     parser.add_argument("--start", default="2018-01-01", help="Evaluation start date YYYY-MM-DD.")
     parser.add_argument("--end", default=None, help="Optional evaluation end date YYYY-MM-DD.")
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="Initial capital in RMB.")
     parser.add_argument("--min-amt", type=float, default=20_000_000.0, help="Min 20d avg turnover in RMB.")
     parser.add_argument("--min-close", type=float, default=2.5, help="Min stock close price in RMB.")
     parser.add_argument("--slippage-bps", type=float, default=8.0, help="One-way equity slippage in bps.")
-    parser.add_argument("--n-seeds", type=int, default=2, help="Random seeds per LightGBM refit.")
+    parser.add_argument("--n-seeds", type=int, default=4, help="Random seeds per walk-forward refit (default: 4).")
     parser.add_argument("--num-threads", type=int, default=4, help="LightGBM worker threads.")
     parser.add_argument(
         "--save-dir",
@@ -73,7 +79,7 @@ def _fmt_metrics(label: str, stats: dict[str, float]) -> dict[str, float | str]:
 
 def main() -> None:
     args = parse_args()
-    cfg = SmallCapMLConfig(
+    base_kwargs = dict(
         eval_start=args.start,
         eval_end=args.end,
         min_amt_20d=args.min_amt,
@@ -87,6 +93,11 @@ def main() -> None:
         shield_exec=args.shield_exec,
         initial_capital=args.capital,
         slippage_bps=args.slippage_bps,
+    )
+    cfg = (
+        SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
+        if args.arch == "legacy_lowvol_three_tree"
+        else SmallCapMLConfig(**base_kwargs)
     )
     save_dir = None if args.no_save else args.save_dir
     res = run_smallcap_ml_backtest(cfg, save_dir=save_dir, verbose=True)

@@ -264,9 +264,10 @@ def run_champion_signoff_research_lab(
 
     # Build causal targets for (5, 10, 20, 40)
     raw_tgts = {h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in (5, 10, 20, 40)}
+    legacy_horizons = (5, 10, 20)
     bind_tgts = {
         h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, univ.smallcap_pool, ind_codes, n_ind)
-        for h in cfg.horizons
+        for h in legacy_horizons
     }
     ind_tgts_10_40 = {
         h: build_industry_residual_target(raw_tgts[h], univ.smallcap_pool, ind_codes, n_ind)
@@ -278,14 +279,25 @@ def run_champion_signoff_research_lab(
     eff_seeds = 2 if n_t >= 400 else int(cfg.n_seeds)
     n_indep_seeds = 4 if n_t >= 400 else 2
 
-    # Step 2: Train production baseline (2 seeds) + 4 independent single-seed upside ET2 models
+    # Step 2: Train legacy production baseline (2 seeds) + 4 independent single-seed upside ET2 models
     if verbose:
         print(
-            f"[SignOffLab] Step 2/5: Training production baseline ({eff_seeds} seeds) "
+            f"[SignOffLab] Step 2/5: Training legacy production baseline ({eff_seeds} seeds) "
             f"& {n_indep_seeds} independent upside ET2 seeds...",
             flush=True,
         )
-    prod_cfg = replace(cfg, n_seeds=eff_seeds)
+    prod_cfg = replace(
+        cfg,
+        model_architecture="legacy_lowvol_three_tree",
+        target_mode="beta_ind_residual",
+        target_clip_low=-0.20,
+        target_clip_high=0.30,
+        use_vol_scaled_target=True,
+        horizons=legacy_horizons,
+        horizon_weights=(0.30, 0.45, 0.25),
+        asym_bot_weight=0.50,
+        n_seeds=eff_seeds,
+    )
     sc_prod = train_smallcap_ml_ensemble(
         X_sc,
         univ.smallcap_pool,

@@ -33,8 +33,7 @@ from myquant.equities.macro_shield import (
     compute_liquidity_regime_signals,
 )
 from myquant.equities.models import (
-    build_beta_ind_residual_target,
-    build_open_to_open_target,
+    build_training_targets,
     train_smallcap_ml_ensemble,
 )
 from myquant.equities.strategy import (
@@ -315,28 +314,26 @@ def generate_live_signals(
     ret = panel_data["returns"].astype(np.float64)
     traded = panel_data["traded"].astype(bool)
     sw_l1 = panel_data["sw_l1"]
-    ind_codes, _ = pd.factorize(sw_l1, sort=True)
-    n_ind = int(ind_codes.max()) + 1 if len(ind_codes) > 0 else 1
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
 
-    raw_tgts = {h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in cfg.horizons}
-    bind_tgts = {
-        h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, univ.smallcap_pool, ind_codes, n_ind)
-        for h in cfg.horizons
-    }
-    del raw_tgts
+    _, train_tgts = build_training_targets(
+        open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
+    )
 
     # With real account state we only need score smoothing window (~10d), else 65d replay window
     min_score_window = max(cfg.score_smooth_days + 5, 15) if acct_state is not None else max(score_days, 40)
     pred_start = max(0, n_t - min_score_window)
     if verbose:
         print(
-            f"Training/scoring 3-tree ensemble for tail window [{dates[pred_start].date()} .. {dates[-1].date()}]...",
+            f"Training/scoring {cfg.model_architecture} ({cfg.n_seeds} seeds) for tail window "
+            f"[{dates[pred_start].date()} .. {dates[-1].date()}]...",
             flush=True,
         )
     ens_out = train_smallcap_ml_ensemble(
         X_packed,
         univ.smallcap_pool,
-        bind_tgts,
+        train_tgts,
         univ.vol_20,
         dates,
         cfg,
@@ -344,7 +341,7 @@ def generate_live_signals(
         verbose=verbose,
     )
     score_ens = ens_out["probit_ensemble"]
-    del X_packed, bind_tgts, ens_out
+    del X_packed, train_tgts, ens_out
     gc.collect()
 
     score_smooth = rolling_mean(score_ens, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else score_ens
@@ -605,7 +602,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--shield-weighting", choices=("inv_vol", "ew"), default="inv_vol")
     p.add_argument("--tail-days", type=int, default=760, help="Recent trading days to load (default 760 ~ 3 yrs).")
     p.add_argument("--score-days", type=int, default=65, help="Tail days to score for Top-K buffer continuity.")
-    p.add_argument("--n-seeds", type=int, default=2)
+    p.add_argument("--n-seeds", type=int, default=4)
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--no-margin-fallback", action="store_true", help="Disable automatic fallback from margin_open to margin_lag1.")
     p.add_argument("--output-dir", type=Path, default=DEFAULT_EQUITY_OUTPUT_DIR)

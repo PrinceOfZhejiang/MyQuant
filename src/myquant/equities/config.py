@@ -9,6 +9,8 @@ from typing import Literal
 from myquant.core.utils import PROJECT_ROOT
 
 FeatureSet = Literal["core", "extended"]
+ModelArchitecture = Literal["right_tail_extratrees", "legacy_lowvol_three_tree"]
+TargetMode = Literal["industry_residual", "beta_ind_residual"]
 LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
 ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend"]
 ShieldExecution = Literal["market_open", "tr_nav"]
@@ -47,16 +49,25 @@ class SmallCapMLConfig:
     # Feature specification: "extended" (85 real-world features) or "core" (64 baseline features)
     feature_set: FeatureSet = "extended"
 
-    # Walk-forward 3-model ensemble weights & regularized shallow tree hyperparameters:
-    # (lgbm_regression, extratrees_regression, extratrees_asymmetric_classifier)
+    # Walk-forward ML architecture & right-tail target configuration
+    # Default: 4-seed right-tail ExtraTrees dual-head (L2 regression + raw-return asymmetric classifier)
+    # on industry-residual 10/20/40d targets (preserving market beta and right-tail upside).
+    model_architecture: ModelArchitecture = "right_tail_extratrees"
+    target_mode: TargetMode = "industry_residual"
+    target_clip_low: float = -0.25
+    target_clip_high: float = 0.60
+    use_vol_scaled_target: bool = False
+    right_tail_reg_weight: float = 0.55
+    right_tail_cls_weight: float = 0.45
+    # Legacy 3-model ensemble weights (lgbm_regression, extratrees_regression, extratrees_asymmetric_classifier)
     model_weights: tuple[float, float, float] = (0.35, 0.35, 0.30)
-    horizons: tuple[int, int, int] = (5, 10, 20)
-    horizon_weights: tuple[float, float, float] = (0.30, 0.45, 0.25)
-    asym_bot_weight: float = 0.50
+    horizons: tuple[int, ...] = (10, 20, 40)
+    horizon_weights: tuple[float, ...] = (0.25, 0.45, 0.30)
+    asym_bot_weight: float = 0.35
     refit_months: int = 2
     train_window: int = 480
     half_life: float = 240.0
-    n_seeds: int = 2
+    n_seeds: int = 4
     num_threads: int = 4
     score_smooth_days: int = 2
     lgbm_max_depth: int = 3
@@ -124,6 +135,14 @@ class SmallCapMLConfig:
             raise ValueError("smallcap_mv_pct must lie in (0, 1]")
         if self.feature_set not in ("core", "extended"):
             raise ValueError(f"Unsupported feature_set: {self.feature_set}")
+        if self.model_architecture not in ("right_tail_extratrees", "legacy_lowvol_three_tree"):
+            raise ValueError(f"Unsupported model_architecture: {self.model_architecture}")
+        if self.target_mode not in ("industry_residual", "beta_ind_residual"):
+            raise ValueError(f"Unsupported target_mode: {self.target_mode}")
+        if self.target_clip_low >= self.target_clip_high:
+            raise ValueError("target_clip_low must be strictly less than target_clip_high")
+        if abs((self.right_tail_reg_weight + self.right_tail_cls_weight) - 1.0) > 1e-6:
+            raise ValueError("right_tail_reg_weight + right_tail_cls_weight must sum to 1.0")
         if len(self.model_weights) != 3 or abs(sum(self.model_weights) - 1.0) > 1e-6:
             raise ValueError("model_weights must be a 3-tuple summing to 1.0")
         if len(self.horizons) != len(self.horizon_weights) or abs(sum(self.horizon_weights) - 1.0) > 1e-6:
@@ -166,6 +185,23 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported shield_weighting: {self.shield_weighting}")
         if self.shield_rebal_weeks < 1:
             raise ValueError("shield_rebal_weeks must be >= 1")
+
+    @classmethod
+    def legacy_lowvol_baseline(cls, **overrides: object) -> SmallCapMLConfig:
+        """Construct the previous 2-seed beta+industry-neutral 3-tree low-vol baseline config."""
+        defaults: dict[str, object] = {
+            "model_architecture": "legacy_lowvol_three_tree",
+            "target_mode": "beta_ind_residual",
+            "target_clip_low": -0.20,
+            "target_clip_high": 0.30,
+            "use_vol_scaled_target": True,
+            "horizons": (5, 10, 20),
+            "horizon_weights": (0.30, 0.45, 0.25),
+            "asym_bot_weight": 0.50,
+            "n_seeds": 2,
+        }
+        defaults.update(overrides)
+        return cls(**defaults)  # type: ignore[arg-type]
 
     @property
     def effective_shield_cost_bps(self) -> float:

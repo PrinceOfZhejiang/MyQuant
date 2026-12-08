@@ -2335,7 +2335,7 @@ def train_model_experiment(
             cache[ridge_cache_key], ctx.univ.smallcap_pool
         )
     elif spec.name == "baseline_prod_85f" and not (spec.lgbm_params or spec.et_params or spec.cls_params):
-        cfg_eff = replace(ctx.cfg, n_seeds=eff_seeds)
+        cfg_eff = replace(ctx.cfg, model_architecture="legacy_lowvol_three_tree", n_seeds=eff_seeds)
         ens = train_smallcap_ml_ensemble(
             X_mat,
             ctx.univ.smallcap_pool,

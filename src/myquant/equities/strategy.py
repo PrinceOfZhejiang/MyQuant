@@ -27,9 +27,9 @@ from myquant.equities.macro_shield import (
     overlay_idle_cash_with_etf,
 )
 from myquant.equities.models import (
-    build_beta_ind_residual_target,
     build_industry_residual_target,
     build_open_to_open_target,
+    build_training_targets,
     train_smallcap_ml_ensemble,
 )
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
@@ -316,7 +316,8 @@ def run_smallcap_ml_backtest(
 
     if verbose:
         print(
-            f"Starting small-cap ML backtest (features={cfg.feature_set}, "
+            f"Starting small-cap ML backtest (arch={cfg.model_architecture}, target={cfg.target_mode}, "
+            f"horizons={cfg.horizons}, features={cfg.feature_set}, "
             f"liquidity={cfg.liquidity_regime_mode}, shield={cfg.shield_pool}/{cfg.shield_weighting}, "
             f"exec={cfg.shield_exec}, eval={cfg.eval_start}..{cfg.eval_end or 'latest'}, "
             f"n_seeds={cfg.n_seeds})...",
@@ -425,34 +426,30 @@ def run_smallcap_ml_backtest(
             flush=True,
         )
 
-    # 3. Strictly causal open-to-open beta + industry double-neutralized targets
+    # 3. Strictly causal open-to-open targets per configured target_mode
     open_p = panel_data["open"].astype(np.float64)
     close_p = panel_data["close"].astype(np.float64)
     ret = panel_data["returns"].astype(np.float64)
     traded = panel_data["traded"].astype(bool)
 
-    raw_tgts = {
-        h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in cfg.horizons
-    }
-    bind_tgts = {
-        h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, univ.smallcap_pool, ind_codes, n_ind)
-        for h in cfg.horizons
-    }
+    raw_tgts, train_tgts = build_training_targets(
+        open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
+    )
     tgt_o10 = raw_tgts[10] if 10 in raw_tgts else build_open_to_open_target(open_p, traded, univ.limit_up_open, 10)
     ind_o10 = build_industry_residual_target(tgt_o10, univ.smallcap_pool, ind_codes, n_ind)
 
-    # 4. Walk-forward 3-model ensemble
+    # 4. Walk-forward ML ensemble
     scores = train_smallcap_ml_ensemble(
         X_features,
         univ.smallcap_pool,
-        bind_tgts,
+        train_tgts,
         univ.vol_20,
         all_dates,
         cfg,
         predict_start_idx=predict_start_idx,
         verbose=verbose,
     )
-    del X_features, bind_tgts
+    del X_features, train_tgts
     gc.collect()
 
     is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))

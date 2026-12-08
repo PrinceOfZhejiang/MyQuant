@@ -2402,5 +2402,117 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         self.assertGreaterEqual(len(nb_data.get("cells", [])), 3)
 
 
+class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
+    def test_default_config_matches_round6_4seed_champion_and_legacy_factory(self) -> None:
+        cfg = SmallCapMLConfig()
+        self.assertEqual(cfg.model_architecture, "right_tail_extratrees")
+        self.assertEqual(cfg.target_mode, "industry_residual")
+        self.assertEqual(cfg.horizons, (10, 20, 40))
+        self.assertEqual(cfg.horizon_weights, (0.25, 0.45, 0.30))
+        self.assertAlmostEqual(cfg.target_clip_low, -0.25)
+        self.assertAlmostEqual(cfg.target_clip_high, 0.60)
+        self.assertFalse(cfg.use_vol_scaled_target)
+        self.assertAlmostEqual(cfg.asym_bot_weight, 0.35)
+        self.assertEqual(cfg.n_seeds, 4)
+
+        leg = SmallCapMLConfig.legacy_lowvol_baseline()
+        self.assertEqual(leg.model_architecture, "legacy_lowvol_three_tree")
+        self.assertEqual(leg.target_mode, "beta_ind_residual")
+        self.assertEqual(leg.horizons, (5, 10, 20))
+        self.assertEqual(leg.horizon_weights, (0.30, 0.45, 0.25))
+        self.assertTrue(leg.use_vol_scaled_target)
+        self.assertAlmostEqual(leg.asym_bot_weight, 0.50)
+        self.assertEqual(leg.n_seeds, 2)
+
+    def test_right_tail_extratrees_matches_round6_flexible_trainer_bit_for_bit_and_is_causal(self) -> None:
+        from myquant.equities.models import run_walkforward_right_tail_extratrees, train_smallcap_ml_ensemble
+        from myquant.equities.upside_model_research import FlexibleObjectiveConfig, run_walkforward_flexible_horizons
+
+        rng = np.random.default_rng(77)
+        n_t, n_s, n_f = 220, 80, 6
+        dates = pd.date_range("2022-01-03", periods=n_t, freq="B", tz="UTC")
+        X = rng.normal(0.0, 1.0, size=(n_t, n_s, n_f)).astype(np.float32)
+        mask = np.ones((n_t, n_s), dtype=bool)
+        vol20 = np.full((n_t, n_s), 0.025, dtype=np.float64)
+        tgts = {h: rng.normal(0.0, 0.09, size=(n_t, n_s)) for h in (10, 20)}
+        cfg = SmallCapMLConfig(
+            horizons=(10, 20),
+            horizon_weights=(0.45, 0.55),
+            train_window=160,
+            n_seeds=2,
+            num_threads=2,
+            et_n_rounds=12,
+            et_min_data_in_leaf=20,
+        )
+
+        # Bit-for-bit parity against Round-6 validated run_walkforward_flexible_horizons
+        p_reg_prod, p_cls_prod = run_walkforward_right_tail_extratrees(
+            X, mask, mask, tgts, vol20, dates,
+            train_window=cfg.train_window, n_seeds=2, num_threads=2,
+            n_rounds=cfg.et_n_rounds, min_data_in_leaf=cfg.et_min_data_in_leaf,
+            min_train_end=100, min_daily_obs=30, min_groups=5, verbose=False,
+        )
+        p_reg_ref, p_cls_ref = run_walkforward_flexible_horizons(
+            X, mask, mask, tgts, vol20, dates, cfg,
+            FlexibleObjectiveConfig(
+                use_vol_scaling=False, clip_low=-0.25, clip_high=0.60, use_huber_blend=False,
+                w_bot=0.35, extra_trees=True, train_classifier=True, n_seeds=2, tag="ref",
+            ),
+            min_train_end=100, min_daily_obs=30, min_groups=5, seed_offset=907, verbose=False,
+        )
+        for k in p_reg_prod:
+            np.testing.assert_allclose(p_reg_prod[k], p_reg_ref[k], equal_nan=True, atol=1e-10)
+        for k in p_cls_prod:
+            np.testing.assert_allclose(p_cls_prod[k], p_cls_ref[k], equal_nan=True, atol=1e-10)
+
+        # Strict causality: perturbing targets after cut=160 must leave predictions before cut untouched
+        cut = 160
+        tgts_p = {h: v.copy() for h, v in tgts.items()}
+        for h in tgts_p:
+            tgts_p[h][cut:] = 0.55
+        p_reg_p, p_cls_p = run_walkforward_right_tail_extratrees(
+            X, mask, mask, tgts_p, vol20, dates,
+            train_window=cfg.train_window, n_seeds=2, num_threads=2,
+            n_rounds=cfg.et_n_rounds, min_data_in_leaf=cfg.et_min_data_in_leaf,
+            min_train_end=100, min_daily_obs=30, min_groups=5, verbose=False,
+        )
+        for k in p_reg_prod:
+            np.testing.assert_allclose(p_reg_prod[k][:cut], p_reg_p[k][:cut], equal_nan=True, atol=1e-10)
+        for k in p_cls_prod:
+            np.testing.assert_allclose(p_cls_prod[k][:cut], p_cls_p[k][:cut], equal_nan=True, atol=1e-10)
+
+        # Both production and legacy architectures execute cleanly via train_smallcap_ml_ensemble
+        ens_new = train_smallcap_ml_ensemble(X, mask, tgts, vol20, dates, cfg, verbose=False)
+        self.assertEqual(
+            set(ens_new.keys()),
+            {"extratrees_regression", "extratrees_asymmetric_classifier", "probit_ensemble"},
+        )
+        cfg_leg = SmallCapMLConfig.legacy_lowvol_baseline(
+            horizons=(10, 20), horizon_weights=(0.45, 0.55), train_window=160, n_seeds=1, num_threads=2,
+            lgbm_n_rounds=10, et_n_rounds=10, lgbm_min_data_in_leaf=20, et_min_data_in_leaf=20,
+        )
+        ens_leg = train_smallcap_ml_ensemble(X, mask, tgts, vol20, dates, cfg_leg, verbose=False)
+        self.assertEqual(
+            set(ens_leg.keys()),
+            {"lgbm_regression", "extratrees_regression", "extratrees_asymmetric_classifier", "probit_ensemble"},
+        )
+
+    def test_goldminer_exporter_defaults_to_4_seeds_and_registers_legacy(self) -> None:
+        import importlib.util
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        exp_path = root / "scripts" / "equities" / "export_goldminer_backtest.py"
+        spec = importlib.util.spec_from_file_location("export_goldminer_backtest_mod", exp_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        args = mod.parse_args([])
+        self.assertEqual(args.strategy, "smallcap_ml")
+        self.assertEqual(args.n_seeds, 4)
+        self.assertIn("smallcap_ml", mod.STRATEGY_REGISTRY)
+        self.assertIn("smallcap_ml_legacy", mod.STRATEGY_REGISTRY)
+
+
 if __name__ == "__main__":
     unittest.main()

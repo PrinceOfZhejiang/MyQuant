@@ -114,6 +114,32 @@ def build_beta_ind_residual_target(
     return build_industry_residual_target(tgt_beta_adj, pool_mask, ind_codes, n_ind, min_pool_obs=min_pool_obs)
 
 
+def build_training_targets(
+    open_p: np.ndarray,
+    ret: np.ndarray,
+    traded: np.ndarray,
+    limit_up_open: np.ndarray,
+    pool_mask: np.ndarray,
+    ind_codes: np.ndarray,
+    n_ind: int,
+    cfg: SmallCapMLConfig,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Build causal open-to-open raw targets and neutralized training targets per `cfg.target_mode`."""
+    raw_tgts = {h: build_open_to_open_target(open_p, traded, limit_up_open, h) for h in cfg.horizons}
+    if cfg.target_mode == "industry_residual":
+        train_tgts = {
+            h: build_industry_residual_target(raw_tgts[h], pool_mask, ind_codes, n_ind) for h in cfg.horizons
+        }
+    elif cfg.target_mode == "beta_ind_residual":
+        train_tgts = {
+            h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, pool_mask, ind_codes, n_ind)
+            for h in cfg.horizons
+        }
+    else:
+        raise ValueError(f"Unsupported target_mode: {cfg.target_mode}")
+    return raw_tgts, train_tgts
+
+
 def gather_causal_training_samples(
     feat_stack: np.ndarray | PackedFeatureMatrix,
     train_mask: np.ndarray,
@@ -125,6 +151,8 @@ def gather_causal_training_samples(
     train_window: int = 480,
     stride: int = 10,
     half_life: float = 240.0,
+    clip_low: float = -0.20,
+    clip_high: float = 0.30,
     min_train_end: int = 160,
     min_daily_obs: int = 60,
     min_groups: int = 12,
@@ -162,7 +190,7 @@ def gather_causal_training_samples(
                 continue
             x_day = feat_stack[td, idx, :]
         yd = tgt[td, idx]
-        y_exc = np.clip(yd - np.mean(yd), -0.20, 0.30)
+        y_exc = np.clip(yd - np.mean(yd), clip_low, clip_high)
 
         v = vol20[td, idx]
         v_safe = np.where(np.isfinite(v) & (v > 0.015), v, 0.025)
@@ -547,6 +575,155 @@ def probit_rank_score(score: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(r), ndtri(np.clip(r, 0.002, 0.998)), np.nan)
 
 
+def run_walkforward_right_tail_extratrees(
+    X_stack: np.ndarray | PackedFeatureMatrix,
+    train_mask: np.ndarray,
+    pred_mask: np.ndarray,
+    targets: dict[int, np.ndarray],
+    vol20: np.ndarray,
+    dates: pd.DatetimeIndex,
+    *,
+    refit_months: int = 2,
+    train_window: int = 480,
+    half_life: float = 240.0,
+    clip_low: float = -0.25,
+    clip_high: float = 0.60,
+    use_vol_scaled_top: bool = False,
+    max_depth: int = 3,
+    num_leaves: int = 10,
+    min_data_in_leaf: int = 350,
+    feature_fraction: float = 0.35,
+    lambda_l2: float = 300.0,
+    n_rounds: int = 110,
+    n_seeds: int = 4,
+    num_threads: int = 4,
+    predict_start_idx: int = 0,
+    min_train_end: int = 160,
+    min_daily_obs: int = 60,
+    min_groups: int = 12,
+    seed_offset: int = 907,
+    tag: str = "right_tail_extratrees",
+    verbose: bool = True,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Train walk-forward dual-head right-tail ExtraTrees (L2 regression + raw-return Top-15%/Bottom-20%).
+
+    Shares a single constructed LightGBM Dataset per refit/horizon across regression and binary
+    heads, cutting memory overhead while matching Round-6 sign-off predictions bit-for-bit.
+    """
+    n_t, n_s, _ = X_stack.shape
+    horizons = tuple(targets.keys())
+    out_reg = {f"l2_raw_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons}
+    out_cls = {f"{hd}_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons for hd in ("top15", "bot20")}
+    refit_starts = _compute_refit_boundaries(dates, refit_months)
+
+    base_p = {
+        "boosting_type": "gbdt",
+        "learning_rate": 0.04,
+        "num_leaves": num_leaves,
+        "max_depth": max_depth,
+        "min_data_in_leaf": min_data_in_leaf,
+        "feature_fraction": feature_fraction,
+        "bagging_fraction": 0.70,
+        "bagging_freq": 1,
+        "lambda_l1": 2.0,
+        "lambda_l2": lambda_l2,
+        "max_bin": 63,
+        "extra_trees": True,
+        "num_threads": num_threads,
+        "verbose": -1,
+        "deterministic": True,
+        "force_col_wise": True,
+    }
+    p_reg = {**base_p, "objective": "regression"}
+    p_cls = {**base_p, "objective": "binary"}
+
+    n_steps = len(refit_starts) - 1
+    t_s = time.time()
+
+    for k in range(n_steps):
+        t0, t1 = refit_starts[k], refit_starts[k + 1]
+        if t1 <= predict_start_idx:
+            continue
+        step_reg: dict[str, list[lgb.Booster]] = {}
+        step_cls: dict[str, list[lgb.Booster]] = {}
+
+        for h in horizons:
+            tgt = targets[h]
+            st_stride = 5 if h <= 5 else (10 if h <= 20 else 15)
+            packed = gather_causal_training_samples(
+                X_stack,
+                train_mask,
+                tgt,
+                vol20,
+                t0,
+                embargo=h + 2,
+                train_window=train_window,
+                stride=st_stride,
+                half_life=half_life,
+                clip_low=clip_low,
+                clip_high=clip_high,
+                min_train_end=min_train_end,
+                min_daily_obs=min_daily_obs,
+                min_groups=min_groups,
+            )
+            if packed is None:
+                continue
+            X, y_raw, y_shp, w_row, grp = packed
+
+            y_top15 = np.zeros(len(y_raw), dtype=np.float32)
+            y_bot20 = np.zeros(len(y_raw), dtype=np.float32)
+            y_top_src = y_shp if use_vol_scaled_top else y_raw
+            pos = 0
+            for g in grp:
+                yt = y_top_src[pos : pos + g]
+                yr = y_raw[pos : pos + g]
+                y_top15[pos : pos + g] = (yt >= np.quantile(yt, 0.85)).astype(np.float32)
+                y_bot20[pos : pos + g] = (yr <= np.quantile(yr, 0.20)).astype(np.float32)
+                pos += g
+
+            seeds = tuple(seed_offset + k * 7 + h + 402 * s for s in range(n_seeds))
+            ds = lgb.Dataset(
+                X,
+                label=y_raw,
+                weight=w_row,
+                params={"max_bin": 63, "verbose": -1, "num_threads": num_threads},
+                free_raw_data=False,
+            ).construct()
+            step_reg[f"l2_raw_h{h}"] = [
+                lgb.train(
+                    {**p_reg, "seed": sd, "feature_fraction_seed": sd, "bagging_seed": sd},
+                    ds,
+                    num_boost_round=n_rounds,
+                )
+                for sd in seeds
+            ]
+            for hd, y_bin in (("top15", y_top15), ("bot20", y_bot20)):
+                ds.set_label(y_bin)
+                step_cls[f"{hd}_h{h}"] = [
+                    lgb.train(
+                        {**p_cls, "seed": sd, "feature_fraction_seed": sd, "bagging_seed": sd},
+                        ds,
+                        num_boost_round=n_rounds,
+                    )
+                    for sd in seeds
+                ]
+            del ds
+
+        if step_reg:
+            _predict_step_models(X_stack, pred_mask, step_reg, out_reg, max(t0, predict_start_idx), t1, num_threads)
+        if step_cls:
+            _predict_step_models(X_stack, pred_mask, step_cls, out_cls, max(t0, predict_start_idx), t1, num_threads)
+
+        if verbose and ((k + 1) % 9 == 0 or k == n_steps - 1):
+            print(
+                f"    [{tag}] refit {k + 1}/{n_steps} ({dates[t0].strftime('%Y-%m-%d')}) "
+                f"elapsed={time.time() - t_s:.1f}s",
+                flush=True,
+            )
+
+    return out_reg, out_cls
+
+
 def train_smallcap_ml_ensemble(
     X_features: np.ndarray | PackedFeatureMatrix,
     sc40_mask: np.ndarray,
@@ -558,9 +735,65 @@ def train_smallcap_ml_ensemble(
     predict_start_idx: int = 0,
     verbose: bool = True,
 ) -> dict[str, np.ndarray]:
-    """Train the 3 orthogonal tree models serially and compute the Probit ensemble score."""
+    """Train the configured walk-forward ML ensemble serially and return Probit ensemble scores."""
     lgbm_ff = 0.45 if cfg.feature_set == "extended" else 0.50
     et_ff = 0.35 if cfg.feature_set == "extended" else 0.40
+
+    if cfg.model_architecture == "right_tail_extratrees":
+        if verbose:
+            print(
+                f"[1/1] Training right_tail_extratrees ({cfg.n_seeds} seeds, horizons={cfg.horizons}, "
+                f"target={cfg.target_mode}, clip=[{cfg.target_clip_low:.2f}, {cfg.target_clip_high:.2f}], "
+                f"w_bot={cfg.asym_bot_weight:.2f})...",
+                flush=True,
+            )
+        p_reg, p_cls = run_walkforward_right_tail_extratrees(
+            X_features,
+            sc40_mask,
+            sc40_mask,
+            targets,
+            vol20,
+            dates,
+            refit_months=cfg.refit_months,
+            train_window=cfg.train_window,
+            half_life=cfg.half_life,
+            clip_low=cfg.target_clip_low,
+            clip_high=cfg.target_clip_high,
+            use_vol_scaled_top=cfg.use_vol_scaled_target,
+            max_depth=cfg.et_max_depth,
+            num_leaves=cfg.et_num_leaves,
+            min_data_in_leaf=cfg.et_min_data_in_leaf,
+            feature_fraction=et_ff,
+            lambda_l2=cfg.et_lambda_l2,
+            n_rounds=cfg.et_n_rounds,
+            n_seeds=cfg.n_seeds,
+            num_threads=cfg.num_threads,
+            predict_start_idx=predict_start_idx,
+            tag="right_tail_extratrees",
+            verbose=verbose,
+        )
+        sc_et = combine_gbdt_horizons(
+            p_reg, sc40_mask, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights, objs=("l2_raw",)
+        )
+        sc_cls = combine_asymmetric_classifier_horizons(
+            p_cls,
+            sc40_mask,
+            w_bot=cfg.asym_bot_weight,
+            horizons=cfg.horizons,
+            horizon_weights=cfg.horizon_weights,
+        )
+        del p_reg, p_cls
+        gc.collect()
+
+        sc_ensemble = (
+            cfg.right_tail_reg_weight * probit_rank_score(sc_et, sc40_mask)
+            + cfg.right_tail_cls_weight * probit_rank_score(sc_cls, sc40_mask)
+        )
+        return {
+            "extratrees_regression": sc_et,
+            "extratrees_asymmetric_classifier": sc_cls,
+            "probit_ensemble": sc_ensemble,
+        }
 
     if verbose:
         print("[1/3] Training lgbm_regression (shallow regularized GBDT, beta+industry residual)...", flush=True)

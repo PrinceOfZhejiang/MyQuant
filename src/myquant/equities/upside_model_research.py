@@ -570,14 +570,26 @@ def run_upside_model_research_lab(
     eff_seeds = 2 if n_t >= 400 else int(cfg.n_seeds)
     ladder_seeds = 1
 
-    # Step 2: Train production baseline (2 seeds) + 3-lock decomposition ladder + full 3-model upside family (2 seeds)
+    # Step 2: Train legacy baseline (2 seeds) + 3-lock decomposition ladder + full 3-model upside family (2 seeds)
     if verbose:
-        print("[UpsideLab] Step 2/5: Training production baseline (2 seeds) & 3-lock decomposition ladder...", flush=True)
-    prod_cfg = replace(cfg, n_seeds=eff_seeds)
+        print("[UpsideLab] Step 2/5: Training legacy baseline (2 seeds) & 3-lock decomposition ladder...", flush=True)
+    legacy_horizons = (5, 10, 20)
+    prod_cfg = replace(
+        cfg,
+        model_architecture="legacy_lowvol_three_tree",
+        target_mode="beta_ind_residual",
+        target_clip_low=-0.20,
+        target_clip_high=0.30,
+        use_vol_scaled_target=True,
+        horizons=legacy_horizons,
+        horizon_weights=(0.30, 0.45, 0.25),
+        asym_bot_weight=0.50,
+        n_seeds=eff_seeds,
+    )
     sc_prod = train_smallcap_ml_ensemble(
         X_sc,
         univ.smallcap_pool,
-        {h: bind_tgts[h] for h in cfg.horizons},
+        {h: bind_tgts[h] for h in legacy_horizons},
         univ.vol_20,
         all_dates,
         prod_cfg,

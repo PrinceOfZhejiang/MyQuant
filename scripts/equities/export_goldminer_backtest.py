@@ -30,8 +30,8 @@ from myquant.equities import (
 
 
 def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
-    """Run the production small-cap ML strategy and build GoldMiner export payload."""
-    cfg = SmallCapMLConfig(
+    """Run the production small-cap ML strategy (or legacy baseline) and build GoldMiner export payload."""
+    base_kwargs = dict(
         equity_data_dir=args.equity_data_dir,
         macro_etf_dir=args.macro_etf_dir,
         eval_start=args.start,
@@ -45,6 +45,11 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         slippage_bps=args.slippage_bps,
         n_seeds=args.n_seeds,
         num_threads=args.num_threads,
+    )
+    cfg = (
+        SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
+        if args.strategy == "smallcap_ml_legacy"
+        else SmallCapMLConfig(**base_kwargs)
     )
     res = run_smallcap_ml_backtest(cfg, save_dir=None, verbose=True)
 
@@ -68,6 +73,9 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
     summary = {
         "strategy": args.strategy,
         "config": {
+            "model_architecture": cfg.model_architecture,
+            "target_mode": cfg.target_mode,
+            "horizons": list(cfg.horizons),
             "eval_start": cfg.eval_start,
             "eval_end": cfg.eval_end,
             "feature_set": cfg.feature_set,
@@ -106,7 +114,7 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
     summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print("=" * 95)
-    print(f"GOLDMINER BACKTEST EXPORT COMPLETE | strategy={args.strategy}")
+    print(f"GOLDMINER BACKTEST EXPORT COMPLETE | strategy={args.strategy} ({cfg.model_architecture})")
     print("=" * 95)
     print(f"Weights CSV  : {weights_path} ({len(weights_df):,} rows, {len(exec_dates)} trading days)")
     print(f"Nav CSV      : {nav_path}")
@@ -122,6 +130,7 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
 
 STRATEGY_REGISTRY: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
     "smallcap_ml": _run_smallcap_ml_export,
+    "smallcap_ml_legacy": _run_smallcap_ml_export,
 }
 
 
@@ -152,7 +161,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--shield-exec", choices=("market_open", "tr_nav"), default="market_open")
     parser.add_argument("--capital", type=float, default=1_000_000.0)
     parser.add_argument("--slippage-bps", type=float, default=8.0)
-    parser.add_argument("--n-seeds", type=int, default=2)
+    parser.add_argument("--n-seeds", type=int, default=4)
     parser.add_argument("--num-threads", type=int, default=4)
     return parser.parse_args(argv)
 

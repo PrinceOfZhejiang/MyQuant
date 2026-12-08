@@ -1303,7 +1303,19 @@ def run_profit_exit_research_lab(
     if verbose:
         print("[ProfitExitLab] Step 2/5: Training production, right-tail upside & longer-horizon ML models...", flush=True)
     eff_seeds = 2 if n_t >= 400 else cfg.n_seeds
-    prod_cfg = replace(cfg, n_seeds=eff_seeds)
+    legacy_horizons = (5, 10, 20)
+    prod_cfg = replace(
+        cfg,
+        model_architecture="legacy_lowvol_three_tree",
+        target_mode="beta_ind_residual",
+        target_clip_low=-0.20,
+        target_clip_high=0.30,
+        use_vol_scaled_target=True,
+        horizons=legacy_horizons,
+        horizon_weights=(0.30, 0.45, 0.25),
+        asym_bot_weight=0.50,
+        n_seeds=eff_seeds,
+    )
 
     all_horizons = (5, 10, 20, 40)
     raw_tgts = {h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in all_horizons}
@@ -1316,11 +1328,11 @@ def run_profit_exit_research_lab(
         for h in (10, 20, 40)
     }
 
-    # 2a. Exact production 3-model ensemble
+    # 2a. Legacy production 3-model ensemble
     sc_prod = train_smallcap_ml_ensemble(
         X_sc,
         univ.smallcap_pool,
-        {h: bind_tgts[h] for h in cfg.horizons},
+        {h: bind_tgts[h] for h in legacy_horizons},
         univ.vol_20,
         all_dates,
         prod_cfg,
