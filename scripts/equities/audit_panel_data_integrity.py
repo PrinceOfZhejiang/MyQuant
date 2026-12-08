@@ -839,7 +839,7 @@ def check_hetero_pit_continuity(
                             "msg": f"{full_k} had abrupt daily scale jump(s): {jump_dates[-5:]}.",
                         }
                     )
-                if changed_cells == 0 and cov_base > 0.05:
+                if changed_cells == 0 and cov_base > 0.05 and nz_base.size > 0:
                     findings.append(
                         {
                             "level": "WARN",

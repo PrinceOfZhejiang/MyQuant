@@ -2767,6 +2767,84 @@ class TestOfficialValuationAndTencentIndexUpgrade(unittest.TestCase):
         # Valid historical value must NOT be overwritten
         self.assertAlmostEqual(float(panel_dict["bench_932000_CSI"][0]), 2100.0, places=4)
 
+    def test_apply_lhb_institutional_window_exact_ratio_and_idempotency(self) -> None:
+        mod = self._load_updater_module()
+        dates = pd.date_range("2026-09-01", periods=70, freq="B", tz="UTC")
+        n_t, n_s = len(dates), 2
+        out_hetero = {
+            "lhb_inst_net_5d": np.full((n_t, n_s), 99.0, dtype=np.float32),   # dirty stale values
+            "lhb_inst_net_20d": np.full((n_t, n_s), 99.0, dtype=np.float32),
+            "lhb_inst_net_60d": np.full((n_t, n_s), 99.0, dtype=np.float32),
+            "lhb_inst_cnt_diff_20d": np.full((n_t, n_s), 9.0, dtype=np.float32),
+            "lhb_neg_hotmoney_20d": np.full((n_t, n_s), 1.5, dtype=np.float32),
+        }
+        # Events at t=69 (within 5d), t=55 (within 20d, outside 5d), t=20 (within 60d, outside 20d)
+        lhb_df = pd.DataFrame(
+            [
+                {"SECURITY_CODE": "000011", "TRADE_DATE": str(dates[69].date()), "BUY_TIMES": 3, "SELL_TIMES": 1, "RATIO": 2.2450},
+                {"SECURITY_CODE": "000011", "TRADE_DATE": str(dates[55].date()), "BUY_TIMES": 1, "SELL_TIMES": 2, "RATIO": -1.1000},
+                {"SECURITY_CODE": "000011", "TRADE_DATE": str(dates[20].date()), "BUY_TIMES": 0, "SELL_TIMES": 4, "RATIO": -8.0000},
+            ]
+        )
+        code_to_sym = {"000011": "000011.SZ", "000001": "000001.SZ"}
+        sym_to_idx = {"000011.SZ": 0, "000001.SZ": 1}
+
+        chg1 = mod.apply_lhb_institutional_window(out_hetero, dates, lhb_df, code_to_sym, sym_to_idx, [69])
+        self.assertGreater(chg1, 0)
+        self.assertAlmostEqual(float(out_hetero["lhb_inst_net_5d"][69, 0]), 2.2450, places=4)
+        self.assertAlmostEqual(float(out_hetero["lhb_inst_net_20d"][69, 0]), 1.1450, places=4)
+        self.assertAlmostEqual(float(out_hetero["lhb_inst_net_60d"][69, 0]), -6.8550, places=4)
+        self.assertAlmostEqual(float(out_hetero["lhb_inst_cnt_diff_20d"][69, 0]), 1.0, places=4)  # (3-1)+(1-2)=1
+        # Stock 1 with no LHB events must be cleanly reset to 0.0, and retired hotmoney column reset to 0.0
+        self.assertEqual(float(out_hetero["lhb_inst_net_20d"][69, 1]), 0.0)
+        self.assertEqual(float(out_hetero["lhb_neg_hotmoney_20d"][69, 0]), 0.0)
+        # Idempotent on repeat call
+        chg2 = mod.apply_lhb_institutional_window(out_hetero, dates, lhb_df, code_to_sym, sym_to_idx, [69])
+        self.assertEqual(chg2, 0)
+
+    def test_apply_gdhs_overlay_exact_stealth_accum_causality_and_idempotency(self) -> None:
+        mod = self._load_updater_module()
+        dates = pd.date_range("2026-10-20", periods=10, freq="B", tz="UTC")
+        n_t, n_s = len(dates), 3
+        out_hetero = {
+            "gdhs_neg_chg_pct": np.full((n_t, n_s), 2.0, dtype=np.float32),
+            "gdhs_neg_chg_2p": np.full((n_t, n_s), 3.0, dtype=np.float32),
+            "gdhs_fresh_drop": np.full((n_t, n_s), 1.0, dtype=np.float32),
+            "gdhs_stealth_accum": np.full((n_t, n_s), 0.5, dtype=np.float32),
+        }
+        out_extra = {
+            "gdhs_chip_accel": np.full((n_t, n_s), 0.0, dtype=np.float32),
+        }
+        # Exact verified real-world examples (000001.SZ -> 2.7471, 000002.SZ -> -24.3730, clip floor -> -98.0)
+        gdhs = pd.DataFrame(
+            [
+                {"代码": "000001", "公告日期": str(dates[5].date()), "股东户数-增减比例": -9.8111, "区间涨跌幅": 17.6601},
+                {"代码": "000002", "公告日期": str(dates[6].date()), "股东户数-增减比例": 13.3550, "区间涨跌幅": 27.5449},
+                {"代码": "000003", "公告日期": str(dates[5].date()), "股东户数-增减比例": 80.0, "区间涨跌幅": 200.0},
+            ]
+        )
+        code_to_sym = {"000001": "000001.SZ", "000002": "000002.SZ", "000003": "000003.SZ"}
+        sym_to_idx = {"000001.SZ": 0, "000002.SZ": 1, "000003.SZ": 2}
+        target_pos = list(range(3, n_t))
+
+        chg1 = mod.apply_gdhs_overlay(out_hetero, out_extra, dates, gdhs, code_to_sym, sym_to_idx, target_pos)
+        self.assertGreater(chg1, 0)
+        # Strict causality: dates[4] is BEFORE announcement dates[5] -> MUST remain untouched
+        self.assertAlmostEqual(float(out_hetero["gdhs_stealth_accum"][4, 0]), 0.5, places=4)
+        self.assertAlmostEqual(float(out_hetero["gdhs_neg_chg_pct"][4, 0]), 2.0, places=4)
+        # Exact verified stealth formula on announcement day & subsequent days
+        self.assertAlmostEqual(float(out_hetero["gdhs_stealth_accum"][5, 0]), 2.7471, places=3)
+        self.assertAlmostEqual(float(out_hetero["gdhs_stealth_accum"][6, 1]), -24.3730, places=3)
+        # Clip floor: clip(-80, -50, 50) - 0.4 * clip(200, -120, 120) = -50 - 48 = -98.0
+        self.assertAlmostEqual(float(out_hetero["gdhs_stealth_accum"][5, 2]), -98.0, places=3)
+        # 2p & chip_accel use strictly prior day (prev_neg = 2.0)
+        self.assertAlmostEqual(float(out_hetero["gdhs_neg_chg_2p"][5, 0]), 9.8111 + 2.0, places=3)
+        self.assertAlmostEqual(float(out_extra["gdhs_chip_accel"][5, 0]), 9.8111 - 2.0, places=3)
+        # Idempotent on repeated execution (never double-adds neg_chg_2p!)
+        chg2 = mod.apply_gdhs_overlay(out_hetero, out_extra, dates, gdhs, code_to_sym, sym_to_idx, target_pos)
+        self.assertEqual(chg2, 0)
+        self.assertAlmostEqual(float(out_hetero["gdhs_neg_chg_2p"][5, 0]), 9.8111 + 2.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
