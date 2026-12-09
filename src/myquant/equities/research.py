@@ -76,6 +76,7 @@ from myquant.equities.alternative_strategies import (
 )
 from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
 from myquant.equities.continuous_portfolio_research import run_continuous_portfolio_research_lab
+from myquant.equities.portfolio_breadth_research import run_portfolio_breadth_research_lab
 from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
@@ -93,6 +94,7 @@ ResearchSuite = Literal[
     "upside_model",
     "signoff",
     "continuous_portfolio",
+    "portfolio_breadth",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3224,6 +3226,43 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(cont.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
+    breadth = report.get("portfolio_breadth_lab")
+    if breadth:
+        bm = breadth.get("meta", {})
+        lines.append("## 1. Portfolio Breadth Sweep Scorecard (20-60 Stocks, Step 5 | IS <= 2022 | OOS >= 2023)")
+        lines.append(
+            f"- breadth_grid: `{bm.get('target_breadth_grid')}` | "
+            f"variants: `{bm.get('n_variants')}` | "
+            f"n_seeds: `{bm.get('n_seeds')}` | "
+            f"base_capital_cny: `{bm.get('base_capital_cny')}`"
+        )
+        lines.append(_df_to_markdown_table(breadth.get("breadth_scorecard", [])))
+        lines.append("")
+
+        lines.append("## 2. Portfolio Structure, Diversification & Liquidity Footprint Audit")
+        lines.append(_df_to_markdown_table(breadth.get("portfolio_structure_audit", [])))
+        lines.append("")
+
+        lines.append("## 3. Institutional Capital Capacity (1M-100M CNY) x Slippage (8/15/25 bps) Frontier")
+        lines.append(_df_to_markdown_table(breadth.get("capacity_friction_grid", [])))
+        lines.append("")
+
+        lines.append("## 4. Per-Seed Stability, Monthly Win-Rate & Max Underwater Recovery Audit")
+        lines.append(_df_to_markdown_table(breadth.get("seed_stability_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% / Max Drawdown%)")
+        lines.append(_df_to_markdown_table(breadth.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 6. Calendar-Year Returns Comparison (With Macro Shield)")
+        lines.append(_df_to_markdown_table(breadth.get("yearly_returns_with_shield", [])))
+        lines.append("")
+
+        lines.append("## 7. Calendar-Year Returns Comparison (Pure Equity Leg Only, 0% Idle Cash)")
+        lines.append(_df_to_markdown_table(breadth.get("yearly_returns_zero_cash", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3263,6 +3302,7 @@ def run_strategy_research(
         "upside_model",
         "signoff",
         "continuous_portfolio",
+        "portfolio_breadth",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3275,9 +3315,88 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_continuous = (suite == "continuous_portfolio") or (
+    run_breadth = (suite == "portfolio_breadth") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_breadth:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Portfolio Breadth (20-60 Stocks, Step 5) & Capacity Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        breadth_res = run_portfolio_breadth_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_breadth: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "portfolio_breadth_lab": True,
+                "primary_model": cfg.model_architecture,
+                "primary_model_n_seeds": int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "portfolio_breadth_lab": breadth_res,
+        }
+        pd.DataFrame(breadth_res["breadth_scorecard"]).to_csv(
+            out_dir / "portfolio_breadth_scorecard.csv", index=False
+        )
+        pd.DataFrame(breadth_res["portfolio_structure_audit"]).to_csv(
+            out_dir / "portfolio_breadth_structure.csv", index=False
+        )
+        pd.DataFrame(breadth_res["capacity_friction_grid"]).to_csv(
+            out_dir / "portfolio_breadth_capacity_grid.csv", index=False
+        )
+        pd.DataFrame(breadth_res["seed_stability_audit"]).to_csv(
+            out_dir / "portfolio_breadth_seed_stability.csv", index=False
+        )
+        pd.DataFrame(breadth_res["crisis_window_audit"]).to_csv(
+            out_dir / "portfolio_breadth_crisis_windows.csv", index=False
+        )
+        pd.DataFrame(breadth_res["yearly_returns_with_shield"]).to_csv(
+            out_dir / "portfolio_breadth_yearly_with_shield.csv", index=False
+        )
+        pd.DataFrame(breadth_res["yearly_returns_zero_cash"]).to_csv(
+            out_dir / "portfolio_breadth_yearly_zero_cash.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_breadth, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_breadth)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(
+                f"[Research] Portfolio Breadth & Capacity Lab completed in {elapsed_total:.1f}s -> {md_path}",
+                flush=True,
+            )
+        return report_breadth
+
+    run_continuous = suite == "continuous_portfolio"
     if run_continuous:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

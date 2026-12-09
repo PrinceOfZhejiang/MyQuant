@@ -49,10 +49,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "upside_model",
             "signoff",
             "continuous_portfolio",
+            "portfolio_breadth",
             "full",
         ),
         default="full",
-        help="Research suite to execute (default: full -> Round-7 Continuous Portfolio Control Lab).",
+        help="Research suite to execute (default: full -> 20-60 Stock Portfolio Breadth & Capacity Lab).",
     )
     parser.add_argument(
         "--models",

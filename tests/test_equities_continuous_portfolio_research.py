@@ -193,7 +193,7 @@ class TestContinuousPortfolioResearchLab(unittest.TestCase):
                 et_n_rounds=15,
                 et_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="continuous_portfolio", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["continuous_portfolio_lab"])
             cont = report["continuous_portfolio_lab"]
             self.assertEqual(cont["meta"]["round"], 9)
