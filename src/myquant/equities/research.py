@@ -3169,12 +3169,12 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
     cont = report.get("continuous_portfolio_lab")
     if cont:
         cm = cont.get("meta", {})
-        lines.append("## 1. Continuous Portfolio Control Ablation Ladder (IS <= 2022 | Blind OOS >= 2023)")
+        is_r9 = int(cm.get("round") or 0) >= 9
+        lines.append("## 1. Continuous Portfolio Control Refinement & Sign-Off Scorecard (IS <= 2022 | Blind OOS >= 2023)")
         lines.append(
             f"- is_selected_champion: `{cm.get('is_selected_champion')}` | "
             f"variants: `{cm.get('n_ablation_variants')}` | "
-            f"rt_seeds: `{cm.get('rt_seeds')}` | def_seeds: `{cm.get('def_seeds')}` | "
-            f"plateau_checks: `{cm.get('n_plateau_checks')}`"
+            f"rt_seeds: `{cm.get('rt_seeds')}`"
         )
         lines.append(_df_to_markdown_table(cont.get("ablation_ladder", [])))
         lines.append("")
@@ -3187,17 +3187,30 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(cont.get("trade_profit_profiles", [])))
         lines.append("")
 
-        lines.append("## 4. Standalone Macro ETF Shield Comparison (Prod Top-2 vs Smooth Continuous)")
-        lines.append(_df_to_markdown_table(cont.get("shield_comparison", [])))
-        lines.append("")
+        if is_r9:
+            lines.append("## 4. Macro ETF Shield De-Bubbling Audit (6 Idle-Cash Regimes: Actual / Smooth / Bond / MM / 0% Cash / -5% Bear)")
+            lines.append(_df_to_markdown_table(cont.get("shield_debubble_audit", [])))
+            lines.append("")
 
-        lines.append("## 5. IS-Selected Champion Blind OOS Stress Showdown (8 bps vs 20 bps, Shield & 0% Cash)")
-        lines.append(_df_to_markdown_table(cont.get("stress_showdown", [])))
-        lines.append("")
+            lines.append("## 5. Institutional Capital Capacity (0.5M-20M CNY) x Slippage (8-30 bps) Stress Grid")
+            lines.append(_df_to_markdown_table(cont.get("capacity_friction_grid", [])))
+            lines.append("")
 
-        lines.append("## 6. Parameter Neighborhood Plateau Audit (Around IS-Selected Champion)")
-        lines.append(_df_to_markdown_table(cont.get("plateau_audit", [])))
-        lines.append("")
+            lines.append("## 6. Per-Seed Stability (4 Disjoint Seeds), Monthly Win-Rate & Max Underwater Recovery Audit")
+            lines.append(_df_to_markdown_table(cont.get("seed_monthly_underwater_audit", [])))
+            lines.append("")
+        else:
+            lines.append("## 4. Standalone Macro ETF Shield Comparison (Prod Top-2 vs Smooth Continuous)")
+            lines.append(_df_to_markdown_table(cont.get("shield_comparison", [])))
+            lines.append("")
+
+            lines.append("## 5. IS-Selected Champion Blind OOS Stress Showdown (8 bps vs 20 bps, Shield & 0% Cash)")
+            lines.append(_df_to_markdown_table(cont.get("stress_showdown", [])))
+            lines.append("")
+
+            lines.append("## 6. Parameter Neighborhood Plateau Audit (Around IS-Selected Champion)")
+            lines.append(_df_to_markdown_table(cont.get("plateau_audit", [])))
+            lines.append("")
 
         lines.append("## 7. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% & Max Drawdown%)")
         lines.append(_df_to_markdown_table(cont.get("crisis_window_audit", [])))

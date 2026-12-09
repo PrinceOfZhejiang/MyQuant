@@ -1,27 +1,27 @@
-"""Round-8 Refined Continuous Portfolio Control & Asset-Specific Optimization Lab (Read-Only).
+"""Round-9 Continuous Optimizer Refinement & Institutional Sign-Off Audit Lab (Read-Only).
 
-Builds directly on Round-7 empirical findings with four targeted mathematical upgrades
-designed to beat the live production baseline on both return and risk-adjusted metrics
-under realistic (8 bps) and stress (20 bps) slippage, with and without the macro shield:
+Performs final pre-production refinement and institutional due diligence on the Round-8
+breakthrough (`opt_damped_vol_b05_k105`: Volatility-Damped Shrunk Covariance + L1 Turnover
+Convex QP) vs the live production baseline (`prod_baseline`), with zero live code mutation:
 
-1. Volatility-Damped Correlation Covariance (`vol_beta` in [0, 1]):
-   Preserves full pairwise correlation anti-crowding while damping quadratic variance
-   penalties (`sigma_i^beta * sigma_j^beta * rho_ij`) so right-tail breakout winners
-   are not prematurely trimmed during high-volatility rallies.
-2. Vectorized Asymmetric L1 Turnover Penalty + Trend Hold Bonus:
-   Supports per-stock L1 deadbands (`kappa_i`) inside the exact 3-way ADMM convex QP,
-   raising deadband width (`0.0085 - 0.014`) to cut turnover below production while
-   giving rising winners (`close > MA10` & positive 5d momentum) extra hold inertia.
-3. Flat-Top Saturation Smooth Regime & Soft-Ramp Regime Control:
-   Eliminates the Round-7 half-invested bull-market drag by saturating at 100% in
-   healthy markets, applying smooth exposure ramps only across genuine danger zones,
-   preserving fast liquidity-ignition re-entry, and coupling regime stress to dynamic
-   risk aversion `gamma_t`.
-4. Zero-Interference Internal Regime-Adaptive Signal Routing + Full-Saturation Smooth
-   Macro ETF Shield:
-   Smoothly shifts weights across the production 4-seed right-tail model's own internal
-   horizons (10/20/40d) and asymmetric heads (`l2_raw` / `top15` / `bot20`) with zero
-   extra model training, paired with a full-saturation Softmax x inv-vol macro ETF shield.
+1. Targeted Refinement Scorecard (8 clean, low-DOF candidates):
+   - `prod_baseline`: Live 4-seed right-tail ExtraTrees + equal-weight Top-20.
+   - `champ_b050_k105` & `champ_b065_k105`: Damped-vol covariance (`vol_beta=0.50 / 0.65`,
+     `gamma=1.6`, `kappa=105bps`, `max_w=8%`).
+   - `refine_pure_ramp2d`: Noise-free 2-day entry/exit ramp (no `yellow_warn` drag, keeps
+     instant emergency crash exit & fast liquidity ignition).
+   - `refine_dyn_gamma`: Full-budget continuous dynamic risk aversion (`gamma_t in [1.15, 2.45]`
+     driven by trailing trend & breadth) that shifts stock selection smoothly from high-beta
+     leaders to low-vol independent names under mild stress without cutting bull-market exposure.
+   - Combined refinements (`refine_pure_ramp_plus_dyn_gamma`, `refine_b065_dyn_gamma`,
+     `refine_b050_dyn_gamma_k120`).
+2. Rigidity, Crowding & Trade Payoff Forensic Audit.
+3. Macro ETF Shield De-Bubbling Audit (6 idle-cash regimes: Actual Shield, Full-Sat Smooth
+   Shield, Bond-Only, Money Market 511880, 0% Cash, and -5%/yr Bear-Shield Stress).
+4. Capital Capacity (`0.5M / 1M / 5M / 20M CNY`) x Slippage (`8 / 15 / 20 / 30 bps`) Grid.
+5. Per-Seed Stability (4 disjoint seeds captured in single-pass training), Monthly Win-Rate,
+   and Maximum Underwater Drawdown Recovery Audit.
+6. Historical Crisis/Surge Windows + Calendar-Year Returns (With Shield & 0% Pure Equity).
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from scipy.linalg import cho_factor, cho_solve
-from scipy.special import logit
 
 from myquant.core.engine import SimConfig, simulate_exposures
 from myquant.core.utils import ensure_utc
@@ -49,7 +48,6 @@ from myquant.equities.config import SmallCapMLConfig
 from myquant.equities.features import (
     PackedFeatureMatrix,
     build_packed_smallcap_features,
-    fast_cs_rank,
     rolling_mean,
     safe_row_mean,
 )
@@ -83,33 +81,29 @@ from myquant.equities.strategy import (
 )
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
-RegimeControlMode = Literal["binary_prod", "soft_ramp_prod", "flat_top_continuous"]
-SignalSourceMode = Literal["prod_probit", "internal_regime_adaptive"]
 AllocatorMode = Literal["buffered_topk", "cov_l1_convex"]
-ShieldMode = Literal["prod_shield", "smooth_shield_full"]
+RegimeRampMode = Literal["binary_prod", "pure_ramp_2d"]
+GammaScheduleMode = Literal["constant", "dynamic_stress"]
 
 
 @dataclass(frozen=True)
-class ContinuousPortfolioSpec:
-    """Declarative specification for a controlled Round-8 ablation variant."""
+class SignOffVariantSpec:
+    """Declarative specification for a Round-9 refinement & sign-off candidate."""
 
     name: str
     stage: str
     description: str
-    signal_mode: SignalSourceMode = "prod_probit"
-    allocator_mode: AllocatorMode = "buffered_topk"
-    regime_mode: RegimeControlMode = "binary_prod"
-    shield_mode: ShieldMode = "prod_shield"
+    allocator_mode: AllocatorMode = "cov_l1_convex"
+    regime_ramp_mode: RegimeRampMode = "binary_prod"
+    gamma_mode: GammaScheduleMode = "constant"
     max_stock_weight: float = 0.08
     max_ind_weight: float = 0.25
-    risk_aversion_base: float = 1.6
-    risk_aversion_stress_mult: float = 1.0
+    risk_aversion_base: float = 1.60
+    gamma_low: float = 1.15
+    gamma_high: float = 2.45
     turnover_penalty: float = 0.0105
-    trend_hold_mult: float = 1.0
-    trend_alpha_bonus: float = 0.0
     vol_damping_beta: float = 0.50
     cov_shrinkage: float = 0.35
-    april_ramp_days: int = 0
     candidate_pool_k: int = 65
 
 
@@ -123,7 +117,7 @@ def _project_capped_simplex_le(
     upper: np.ndarray,
     cap: float,
     *,
-    n_bisect: int = 20,
+    n_bisect: int = 18,
 ) -> np.ndarray:
     """Exact Euclidean projection onto {0 <= y_i <= upper_i, sum(y) <= cap}."""
     if cap <= 1e-12 or len(v) == 0:
@@ -139,8 +133,7 @@ def _project_capped_simplex_le(
     lo = 0.0
     for _ in range(n_bisect):
         mid = 0.5 * (lo + hi)
-        s = float(np.sum(np.clip(v - mid, 0.0, u)))
-        if s > cap:
+        if float(np.sum(np.clip(v - mid, 0.0, u))) > cap:
             lo = mid
         else:
             hi = mid
@@ -158,13 +151,7 @@ def project_feasible_portfolio_weights(
     *,
     n_bisect: int = 18,
 ) -> np.ndarray:
-    """Exact Euclidean projection onto {0 <= w <= u, sum_{g} w <= ind_cap, sum(w) <= budget_cap}.
-
-    Uses the exact identity that for disjoint industry groups, the projected sum of group g
-    at global multiplier `lam` equals `min(ind_cap, sum(clip(v_g - lam, 0, u_g)))`. This finds
-    the exact global `lam` via vectorized bisection with zero inner industry loops, then
-    projects only those industries whose unconstrained box sum exceeds `ind_cap`.
-    """
+    """Exact Euclidean projection onto {0 <= w <= u, sum_{g} w <= ind_cap, sum(w) <= budget_cap}."""
     n = len(v)
     if n == 0 or budget_cap <= 1e-12:
         return np.zeros(n, dtype=np.float64)
@@ -217,18 +204,14 @@ def solve_l1_turnover_mv_qp(
     upper: np.ndarray,
     group_codes: np.ndarray,
     *,
-    risk_aversion: float = 1.6,
+    risk_aversion: float = 1.60,
     turnover_penalty: float | np.ndarray = 0.0105,
     ind_cap: float = 0.25,
     budget_cap: float = 1.0,
     max_iter: int = 50,
     tol: float = 2.5e-5,
 ) -> np.ndarray:
-    """Solve min_{w in F} 0.5*gamma*w'Sigma*w - alpha'w + sum_i kappa_i |w_i - prev_w_i| via 3-way ADMM.
-
-    Supports both scalar and per-asset `turnover_penalty` vectors (strictly convex in both cases)
-    so rising trend winners can enjoy wider hold deadbands without heuristic override rules.
-    """
+    """Solve min_{w in F} 0.5*gamma*w'Sigma*w - alpha'w + sum_i kappa_i |w_i - prev_w_i| via 3-way ADMM."""
     n = len(alpha)
     if n == 0 or budget_cap <= 1e-10:
         return np.zeros(n, dtype=np.float64)
@@ -266,11 +249,8 @@ def solve_l1_turnover_mv_qp(
         rhs = a + rho * (z - uz) + rho * (y - uy)
         x = cho_solve(c_fac, rhs, check_finite=False)
 
-        # Exact vectorized L1 soft-thresholding centered at prev_w
         v_z = x + uz - wp
         z_new = wp + np.sign(v_z) * np.maximum(np.abs(v_z) - tau_vec, 0.0)
-
-        # Exact Euclidean projection onto box + disjoint industry caps + total budget cap
         y_new = project_feasible_portfolio_weights(x + uy, u, inv_g, n_g, group_slices, ind_cap, budget_cap)
 
         uz += x - z_new
@@ -303,19 +283,12 @@ def estimate_causal_shrunk_covariance(
     *,
     half_life: float = 30.0,
     shrinkage: float = 0.35,
-    vol_beta: float = 1.0,
+    vol_beta: float = 0.50,
     horizon_scale: float = 20.0,
     min_daily_vol: float = 0.012,
     max_daily_vol: float = 0.085,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Estimate causal EWMA shrunk covariance with optional volatility-damping exponent `vol_beta`.
-
-    When `vol_beta = 1.0`, returns standard Ledoit-Wolf constant-correlation shrunk covariance.
-    When `vol_beta = 0.5`, preserves 100% of cross-stock correlation anti-crowding while damping
-    single-stock quadratic variance penalties (`sigma_eff = sigma^beta * med_sigma^(1 - beta)`),
-    preventing premature trimming of volatile right-tail winners.
-    When `vol_beta = 0.0`, becomes a pure correlation-based anti-crowding risk matrix.
-    """
+    """Estimate causal EWMA shrunk covariance with volatility-damping exponent `vol_beta`."""
     n_obs, m = ret_window.shape
     if m == 0:
         return np.zeros((0, 0), dtype=np.float64), np.zeros(0, dtype=np.float64)
@@ -370,7 +343,7 @@ def estimate_causal_shrunk_covariance(
     return cov_daily * float(horizon_scale), daily_vol
 
 
-def compute_smooth_macro_regimes(
+def compute_pure_ramp_and_market_stress(
     close_p: np.ndarray,
     ret: np.ndarray,
     traded: np.ndarray,
@@ -379,32 +352,19 @@ def compute_smooth_macro_regimes(
     limit_down: np.ndarray,
     dates: pd.DatetimeIndex,
     *,
-    in_bear: np.ndarray,
+    binary_scale: np.ndarray,
     bear_fast_exit: np.ndarray,
-    frozen_liq: np.ndarray,
-    margin_balance: np.ndarray | None = None,
-    margin_buy: np.ndarray | None = None,
-    liquidity_mode: str = "margin_open",
-    z_window: int = 120,
 ) -> dict[str, np.ndarray]:
-    """Build strictly causal Flat-Top continuous risk budget and Soft-Ramp production regime.
+    """Compute strictly causal (1) noise-free 2-day ramp budget and (2) smooth market stress in [0, 1].
 
-    Both designs avoid the Round-7 half-invested bull-market drag:
-    - `flat_top_budget`: Saturates cleanly at 1.0 in healthy/normal regimes (`health >= 0.48`),
-      transitions smoothly across genuine danger zones (`0.18 < health < 0.48`), and bypasses
-      slow upward damping on strong margin-ignition / capitulation rebound days.
-    - `soft_ramp_budget`: Retains the battle-tested bear/liquidity spine while replacing 100%<->0%
-      single-day cliffs with smooth 2-3 day ramps plus mild yellow-zone trimming (75%) when
-      small-caps slip below MA20 or liquidity cools moderately.
+    `pure_ramp_budget` never adds extra yellow-zone cuts during bull markets: it follows
+    `binary_scale` identically in steady states while turning normal 100%<->0% jumps into
+    2-day ramps (`1.0 -> 0.40 -> 0.0`, `0.0 -> 0.60 -> 1.0`), preserving 1-day fast exits
+    on crash panics and 1-day fast entries on liquidity ignition.
     """
     n_t = len(dates)
     ret_a = np.where(traded & np.isfinite(ret), ret, np.nan)
     ma20 = rolling_mean(close_p, 20, min_p=15)
-
-    mkt_r = safe_row_mean(ret_a, base_mask)
-    mkt_nav = np.cumprod(1.0 + mkt_r)
-    mkt_ma60 = pd.Series(mkt_nav).rolling(60, min_periods=30).mean().to_numpy(dtype=np.float64)
-    mkt_vol60 = pd.Series(mkt_r).rolling(60, min_periods=20).std().to_numpy(dtype=np.float64)
 
     sc_r = safe_row_mean(ret_a, base_mask & (mv_rank <= 0.30))
     sc_nav = np.cumprod(1.0 + sc_r)
@@ -419,150 +379,61 @@ def compute_smooth_macro_regimes(
         0.0,
     )
 
-    v_sc20 = np.maximum(np.where(np.isfinite(sc_vol20), sc_vol20, 0.015), 0.008) * np.sqrt(20.0)
-    v_sc60 = np.maximum(np.where(np.isfinite(sc_vol60), sc_vol60, 0.015), 0.008) * np.sqrt(60.0)
-    v_mk60 = np.maximum(np.where(np.isfinite(mkt_vol60), mkt_vol60, 0.012), 0.006) * np.sqrt(60.0)
-
-    t_sc20 = np.where(np.isfinite(sc_ma20) & (sc_ma20 > 0.0), (sc_nav / np.where(sc_ma20 > 0.0, sc_ma20, 1.0) - 1.0) / v_sc20, 0.0)
-    t_sc60 = np.where(np.isfinite(sc_ma60) & (sc_ma60 > 0.0), (sc_nav / np.where(sc_ma60 > 0.0, sc_ma60, 1.0) - 1.0) / v_sc60, 0.0)
-    t_mk60 = np.where(np.isfinite(mkt_ma60) & (mkt_ma60 > 0.0), (mkt_nav / np.where(mkt_ma60 > 0.0, mkt_ma60, 1.0) - 1.0) / v_mk60, 0.0)
-    trend_z = 0.45 * t_sc20 + 0.35 * t_sc60 + 0.20 * t_mk60
-    s_trend = np.asarray(_sigmoid(2.2 * (trend_z + 0.20)), dtype=np.float64)
-
     tot_b = np.maximum(np.sum(base_mask, axis=1), 1)
     breadth = np.sum(base_mask & np.isfinite(ma20) & (close_p > ma20), axis=1) / tot_b
-    s_breadth = np.asarray(_sigmoid(6.0 * (breadth - 0.38)), dtype=np.float64)
-
-    s_liq = np.full(n_t, 0.75, dtype=np.float64)
-    mbuy_z = np.zeros(n_t, dtype=np.float64)
-    cap_rebound = np.zeros(n_t, dtype=bool)
-    if liquidity_mode in ("margin_open", "margin_lag1") and margin_balance is not None and margin_buy is not None:
-        m_bal = pd.Series(np.asarray(margin_balance, dtype=np.float64)).replace(0.0, np.nan)
-        m_buy = pd.Series(np.asarray(margin_buy, dtype=np.float64))
-        ratio = m_buy / m_bal
-        mp = min(z_window, 40)
-        mu = ratio.rolling(z_window, min_periods=mp).mean()
-        sd = ratio.rolling(z_window, min_periods=mp).std()
-        z_ser = (ratio - mu) / sd.replace(0.0, np.nan)
-        chg20 = m_bal / m_bal.shift(20) - 1.0
-        if liquidity_mode == "margin_lag1":
-            z_ser = z_ser.shift(1)
-            chg20 = chg20.shift(1)
-        z_arr = z_ser.to_numpy(dtype=np.float64)
-        chg_arr = chg20.to_numpy(dtype=np.float64)
-        mbuy_z = np.where(np.isfinite(z_arr), z_arr, 0.0)
-        cap_rebound = np.isfinite(chg_arr) & (chg_arr < -0.05) & (mbuy_z > 0.35)
-        s_liq = np.where(
-            np.isfinite(z_arr),
-            np.asarray(_sigmoid(2.0 * (mbuy_z + 0.70)), dtype=np.float64),
-            0.75,
-        )
-
     ld_ratio = np.sum(base_mask & limit_down, axis=1).astype(np.float64) / tot_b
-    ld_stress = np.asarray(_sigmoid(160.0 * (ld_ratio - 0.013)), dtype=np.float64)
-    crash_stress = np.asarray(_sigmoid(50.0 * (-sc_ret5 - 0.052)), dtype=np.float64)
-    panic_factor = np.clip(1.0 - 0.75 * (ld_stress * crash_stress) - 0.20 * ld_stress, 0.0, 1.0)
 
-    raw_health = np.clip((0.50 * s_trend + 0.15 * s_breadth + 0.35 * s_liq) * panic_factor, 0.0, 1.0)
-    ignite_now = (mbuy_z > 1.65) | cap_rebound | bear_fast_exit
+    # Emergency crash flag matching production fast-crash fuse
+    emergency_crash = (sc_ret5 < -0.055) & (ld_ratio >= 0.012)
 
-    # 1. Flat-Top Saturation Continuous Risk Budget
-    #    Healthy regime (health >= 0.48) stays fully invested (1.0); danger band (0.18..0.48) transitions smoothly.
-    health_smooth = np.zeros(n_t, dtype=np.float64)
+    # Pure 2-day ramp on binary_scale (zero extra yellow-zone cuts)
+    pure_ramp_budget = np.zeros(n_t, dtype=np.float64)
     if n_t > 0:
-        health_smooth[0] = raw_health[0]
+        pure_ramp_budget[0] = float(binary_scale[0])
         for t in range(1, n_t):
-            if ignite_now[t]:
-                # Fast ignition bypass prevents missing V-shaped rebounds (e.g. Feb/Sep 2024)
-                health_smooth[t] = max(raw_health[t], 0.55)
-            elif panic_factor[t] < 0.45:
-                health_smooth[t] = 0.20 * health_smooth[t - 1] + 0.80 * raw_health[t]
-            else:
-                a = 0.55 if raw_health[t] < health_smooth[t - 1] else 0.40
-                health_smooth[t] = (1.0 - a) * health_smooth[t - 1] + a * raw_health[t]
-
-    raw_flat_budget = np.clip((health_smooth - 0.18) / (0.48 - 0.18), 0.0, 1.0)
-    flat_top_budget = np.zeros(n_t, dtype=np.float64)
-    if n_t > 0:
-        flat_top_budget[0] = raw_flat_budget[0]
-        for t in range(1, n_t):
-            if (
-                raw_flat_budget[t] <= 0.03
-                or raw_flat_budget[t] >= 0.97
-                or ignite_now[t]
-                or abs(raw_flat_budget[t] - flat_top_budget[t - 1]) >= 0.08
-            ):
-                flat_top_budget[t] = raw_flat_budget[t]
-            else:
-                flat_top_budget[t] = flat_top_budget[t - 1]
-
-    # 2. Soft-Ramp Enhanced Production Regime
-    #    Uses proven bear/liquidity spine + yellow-zone warning (75%) + smooth 2-day ramp transitions.
-    effective_bear = np.asarray(in_bear, dtype=bool) & (~np.asarray(bear_fast_exit, dtype=bool))
-    yellow_warn = (
-        (~effective_bear)
-        & (~frozen_liq)
-        & (~ignite_now)
-        & (
-            (np.isfinite(sc_ma20) & (sc_nav < 0.985 * sc_ma20) & (breadth < 0.40))
-            | (mbuy_z < -0.75)
-        )
-    )
-    target_soft = np.ones(n_t, dtype=np.float64)
-    target_soft = np.where(yellow_warn, 0.72, target_soft)
-    target_soft = np.where(frozen_liq, 0.0, target_soft)
-    target_soft = np.where(effective_bear, 0.0, target_soft)
-
-    soft_ramp_budget = np.zeros(n_t, dtype=np.float64)
-    if n_t > 0:
-        soft_ramp_budget[0] = target_soft[0]
-        for t in range(1, n_t):
-            tgt = target_soft[t]
-            prev = soft_ramp_budget[t - 1]
-            if panic_factor[t] < 0.45 and tgt < prev:
-                # Emergency crash fuse exits immediately
-                soft_ramp_budget[t] = tgt
-            elif ignite_now[t] and tgt > prev:
-                # Liquidity ignition enters swiftly (75% day 1, 100% day 2)
-                soft_ramp_budget[t] = min(tgt, max(prev + 0.75, tgt))
-            elif tgt < prev:
-                # Smooth 2-step risk reduction (max 60% drop per day)
-                soft_ramp_budget[t] = max(tgt, prev - 0.60)
+            tgt = float(binary_scale[t])
+            prev = pure_ramp_budget[t - 1]
+            if tgt < prev:
+                if emergency_crash[t]:
+                    pure_ramp_budget[t] = tgt
+                else:
+                    pure_ramp_budget[t] = max(tgt, prev - 0.60)
             elif tgt > prev:
-                # Smooth 2-step re-entry (max 60% add per day)
-                soft_ramp_budget[t] = min(tgt, prev + 0.60)
+                if bool(bear_fast_exit[t]):
+                    pure_ramp_budget[t] = tgt
+                else:
+                    pure_ramp_budget[t] = min(tgt, prev + 0.60)
             else:
-                soft_ramp_budget[t] = tgt
+                pure_ramp_budget[t] = tgt
 
-    # Continuous April calendar multiplier (optional smooth 2-day ramp on late March / early May)
-    dates_naive = dates.tz_localize(None) if dates.tz is not None else dates
-    is_april = np.asarray(dates_naive.month == 4, dtype=bool)
-    april_mult_hard = np.where(is_april, 0.0, 1.0)
-    april_mult_ramp = april_mult_hard.copy()
-    for t in range(n_t):
-        if is_april[t]:
-            april_mult_ramp[t] = 0.0
-        else:
-            # 1 trading day before April -> 50% ramp down; 1 trading day after April -> 65% ramp up
-            if t + 1 < n_t and is_april[t + 1]:
-                april_mult_ramp[t] = 0.50
-            elif t - 1 >= 0 and is_april[t - 1]:
-                april_mult_ramp[t] = 0.65
+    # Smooth market stress in [0, 1] for continuous dynamic risk aversion gamma_t
+    # High stress (~0.8-1.0) when small-caps lag MA20/MA60, breadth < 45%, or realized vol spikes
+    v_sc20 = np.maximum(np.where(np.isfinite(sc_vol20), sc_vol20, 0.015), 0.008) * np.sqrt(20.0)
+    v_sc60 = np.maximum(np.where(np.isfinite(sc_vol60), sc_vol60, 0.015), 0.008) * np.sqrt(60.0)
+    t_sc20 = np.where(np.isfinite(sc_ma20) & (sc_ma20 > 0.0), (sc_nav / np.where(sc_ma20 > 0.0, sc_ma20, 1.0) - 1.0) / v_sc20, 0.0)
+    t_sc60 = np.where(np.isfinite(sc_ma60) & (sc_ma60 > 0.0), (sc_nav / np.where(sc_ma60 > 0.0, sc_ma60, 1.0) - 1.0) / v_sc60, 0.0)
+    vol_ratio = np.where(
+        np.isfinite(sc_vol20) & np.isfinite(sc_vol60) & (sc_vol60 > 1e-6),
+        sc_vol20 / np.where(sc_vol60 > 1e-6, sc_vol60, 1.0),
+        1.0,
+    )
 
-    # Continuous offense tilt in [0, 1] for internal horizon/head routing (zero extra model)
-    offense_tilt = np.clip(0.50 + 0.50 * np.tanh(1.2 * trend_z + 0.4 * mbuy_z), 0.15, 0.90)
+    raw_stress = (
+        0.45 * np.asarray(_sigmoid(-1.8 * (0.55 * t_sc20 + 0.45 * t_sc60)), dtype=np.float64)
+        + 0.30 * np.asarray(_sigmoid(-5.0 * (breadth - 0.48)), dtype=np.float64)
+        + 0.25 * np.asarray(_sigmoid(3.0 * (vol_ratio - 1.15)), dtype=np.float64)
+    )
+    # Mild 3-day EMA smoothing so gamma_t moves smoothly without inducing churn
+    market_stress = pd.Series(raw_stress).ewm(span=3, adjust=False).mean().to_numpy(dtype=np.float64)
+    market_stress = np.clip(market_stress, 0.0, 1.0)
 
     return {
-        "health_smooth": health_smooth,
-        "flat_top_budget": flat_top_budget,
-        "soft_ramp_budget": soft_ramp_budget,
-        "april_mult_hard": april_mult_hard,
-        "april_mult_ramp": april_mult_ramp,
-        "offense_tilt": offense_tilt,
+        "pure_ramp_budget": pure_ramp_budget,
+        "market_stress": market_stress,
     }
 
 
-def run_walkforward_decomposed_right_tail_extratrees(
+def run_walkforward_seed_tracked_right_tail_extratrees(
     X_stack: np.ndarray | PackedFeatureMatrix,
     train_mask: np.ndarray,
     pred_mask: np.ndarray,
@@ -578,11 +449,12 @@ def run_walkforward_decomposed_right_tail_extratrees(
     seed_offset: int = 907,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Train exact production 4-seed right-tail ExtraTrees and expose per-horizon & per-head predictions.
+    """Train exact production 4-seed right-tail ExtraTrees and retain per-seed Probit scores.
 
-    Enables zero-extra-training internal regime-adaptive routing across horizons (10/20/40d)
-    and asymmetric heads (`l2_raw`, `top15`, `bot20`), while guaranteeing bit-for-bit identity
-    with production `train_smallcap_ml_ensemble` on `prod_probit`.
+    Single-pass training yields:
+    - `prod_probit`: Bit-for-bit identical to production `train_smallcap_ml_ensemble`.
+    - `seed_probits`: List of `n_seeds` independent single-seed Probit score arrays for zero-cost
+      seed-variance auditing.
     """
     n_t, n_s, _ = X_stack.shape
     horizons = tuple(cfg.horizons)
@@ -591,6 +463,11 @@ def run_walkforward_decomposed_right_tail_extratrees(
 
     out_reg = {f"l2_raw_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons}
     out_cls = {f"{hd}_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons for hd in ("top15", "bot20")}
+    seed_reg = [{f"l2_raw_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons} for _ in range(n_seeds)]
+    seed_cls = [
+        {f"{hd}_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons for hd in ("top15", "bot20")}
+        for _ in range(n_seeds)
+    ]
     refit_starts = _compute_refit_boundaries(dates, cfg.refit_months)
 
     base_p = {
@@ -693,12 +570,11 @@ def run_walkforward_decomposed_right_tail_extratrees(
                 a0, a1 = int(X_stack.offsets[p_start]), int(X_stack.offsets[t1])
                 if a1 > a0:
                     Xt_blk = X_stack.values[a0:a1]
-                    for out_d, step_d in ((out_reg, step_reg), (out_cls, step_cls)):
+                    for out_d, s_list, step_d in ((out_reg, seed_reg, step_reg), (out_cls, seed_cls, step_cls)):
                         for key, bs in step_d.items():
-                            pred = np.zeros(a1 - a0, dtype=np.float64)
-                            for b in bs:
-                                pred += b.predict(Xt_blk, num_threads=cfg.num_threads)
-                            pred32 = (pred / float(len(bs))).astype(np.float32)
+                            p_each = [b.predict(Xt_blk, num_threads=cfg.num_threads) for b in bs]
+                            p_mean32 = (sum(p_each) / float(len(bs))).astype(np.float32)
+                            p_each32 = [p.astype(np.float32) for p in p_each]
                             for t in range(p_start, t1):
                                 ta, tb = int(X_stack.offsets[t]), int(X_stack.offsets[t + 1])
                                 if tb <= ta:
@@ -706,79 +582,50 @@ def run_walkforward_decomposed_right_tail_extratrees(
                                 cols = X_stack.col_s[ta:tb]
                                 ok = pred_mask[t, cols]
                                 if np.any(ok):
-                                    out_d[key][t, cols[ok]] = pred32[ta - a0 : tb - a0][ok]
+                                    sl_blk = slice(ta - a0, tb - a0)
+                                    out_d[key][t, cols[ok]] = p_mean32[sl_blk][ok]
+                                    for s_idx, ps in enumerate(p_each32):
+                                        s_list[s_idx][key][t, cols[ok]] = ps[sl_blk][ok]
             else:
                 for t in range(p_start, t1):
                     idx = np.flatnonzero(pred_mask[t])
                     if len(idx) == 0:
                         continue
                     Xt = X_stack[t, idx, :]
-                    for out_d, step_d in ((out_reg, step_reg), (out_cls, step_cls)):
+                    for out_d, s_list, step_d in ((out_reg, seed_reg, step_reg), (out_cls, seed_cls, step_cls)):
                         for key, bs in step_d.items():
-                            pred = np.zeros(len(idx), dtype=np.float64)
-                            for b in bs:
-                                pred += b.predict(Xt, num_threads=cfg.num_threads)
-                            out_d[key][t, idx] = (pred / float(len(bs))).astype(np.float32)
+                            p_each = [b.predict(Xt, num_threads=cfg.num_threads) for b in bs]
+                            out_d[key][t, idx] = (sum(p_each) / float(len(bs))).astype(np.float32)
+                            for s_idx, ps in enumerate(p_each):
+                                s_list[s_idx][key][t, idx] = ps.astype(np.float32)
 
         if verbose and ((k + 1) % 9 == 0 or k == n_steps - 1):
             print(
-                f"    [right_tail_decomposed] refit {k + 1}/{n_steps} ({dates[t0].strftime('%Y-%m-%d')}) "
+                f"    [right_tail_seed_tracked] refit {k + 1}/{n_steps} ({dates[t0].strftime('%Y-%m-%d')}) "
                 f"elapsed={time.time() - t_s:.1f}s",
                 flush=True,
             )
 
-    # Exact production Probit ensemble
-    sc_et = combine_gbdt_horizons(
-        out_reg, pred_mask, horizons=horizons, horizon_weights=cfg.horizon_weights, objs=("l2_raw",)
-    )
-    sc_cls = combine_asymmetric_classifier_horizons(
-        out_cls, pred_mask, w_bot=cfg.asym_bot_weight, horizons=horizons, horizon_weights=cfg.horizon_weights
-    )
-    prod_probit = (
-        cfg.right_tail_reg_weight * probit_rank_score(sc_et, pred_mask)
-        + cfg.right_tail_cls_weight * probit_rank_score(sc_cls, pred_mask)
-    )
+    def _blend_probit(r_dict: dict[str, np.ndarray], c_dict: dict[str, np.ndarray]) -> np.ndarray:
+        sc_et = combine_gbdt_horizons(
+            r_dict, pred_mask, horizons=horizons, horizon_weights=cfg.horizon_weights, objs=("l2_raw",)
+        )
+        sc_cls = combine_asymmetric_classifier_horizons(
+            c_dict, pred_mask, w_bot=cfg.asym_bot_weight, horizons=horizons, horizon_weights=cfg.horizon_weights
+        )
+        return (
+            cfg.right_tail_reg_weight * probit_rank_score(sc_et, pred_mask)
+            + cfg.right_tail_cls_weight * probit_rank_score(sc_cls, pred_mask)
+        )
 
-    # Build pure-offense (20/40d + top15 heavy, low bot20 penalty) and pure-defense (10/20d + strong bot20 guard)
-    # profiles strictly from the same 4-seed right-tail model (zero extra training, zero destructive interference).
-    reg_rk = {h: fast_cs_rank(out_reg[f"l2_raw_h{h}"].astype(np.float64), mask=pred_mask, pct=True) for h in horizons}
-    cls_off_rk: dict[int, np.ndarray] = {}
-    cls_def_rk: dict[int, np.ndarray] = {}
-    for h in horizons:
-        pt = np.clip(out_cls[f"top15_h{h}"].astype(np.float64), 1e-4, 1.0 - 1e-4)
-        pb = np.clip(out_cls[f"bot20_h{h}"].astype(np.float64), 1e-4, 1.0 - 1e-4)
-        cls_off_rk[h] = fast_cs_rank(logit(pt) - 0.20 * logit(pb), mask=pred_mask, pct=True)
-        cls_def_rk[h] = fast_cs_rank(logit(pt) - 0.65 * logit(pb), mask=pred_mask, pct=True)
-
-    if horizons == (10, 20, 40):
-        off_hw = (0.15, 0.45, 0.40)
-        def_hw = (0.45, 0.40, 0.15)
-    else:
-        off_hw = cfg.horizon_weights
-        def_hw = cfg.horizon_weights
-
-    def _nan_weighted_blend(rk_map: dict[int, np.ndarray], weights: tuple[float, ...]) -> np.ndarray:
-        num = np.zeros((n_t, n_s), dtype=np.float64)
-        den = np.zeros((n_t, n_s), dtype=np.float64)
-        for h, w in zip(horizons, weights):
-            arr = rk_map[h]
-            ok = np.isfinite(arr)
-            num += np.where(ok, w * arr, 0.0)
-            den += np.where(ok, w, 0.0)
-        return np.where(den > 1e-12, num / np.where(den > 1e-12, den, 1.0), np.nan)
-
-    sc_reg_off = _nan_weighted_blend(reg_rk, off_hw)
-    sc_cls_off = _nan_weighted_blend(cls_off_rk, off_hw)
-    offense_probit = 0.50 * probit_rank_score(sc_reg_off, pred_mask) + 0.50 * probit_rank_score(sc_cls_off, pred_mask)
-
-    sc_reg_def = _nan_weighted_blend(reg_rk, def_hw)
-    sc_cls_def = _nan_weighted_blend(cls_def_rk, def_hw)
-    defense_probit = 0.55 * probit_rank_score(sc_reg_def, pred_mask) + 0.45 * probit_rank_score(sc_cls_def, pred_mask)
+    prod_probit = _blend_probit(out_reg, out_cls)
+    seed_probits = [_blend_probit(seed_reg[s], seed_cls[s]) for s in range(n_seeds)]
+    del out_reg, out_cls, seed_reg, seed_cls
+    gc.collect()
 
     return {
         "prod_probit": prod_probit,
-        "offense_probit": offense_probit,
-        "defense_probit": defense_probit,
+        "seed_probits": seed_probits,
     }
 
 
@@ -788,12 +635,7 @@ def build_smooth_macro_etf_shield_full(
     *,
     cost_bps: float | None = None,
 ) -> tuple[np.ndarray, pd.DataFrame, float]:
-    """Full-saturation smooth Softmax x inv-vol macro ETF shield (fixes Round-7 under-allocation).
-
-    Allocates 100% into trending satellites whenever at least one ETF clears trend+momentum
-    conviction, weighting smoothly via Softmax(score / T) * inv_vol instead of a hard Top-2
-    cliff, while smoothly falling back to 10Y Treasury / Money Market when trends break down.
-    """
+    """Full-saturation smooth Softmax x inv-vol macro ETF shield."""
     ret_tr, ret_oo, nav_df, prem_df, elig_df = load_macro_etf_panel(dates, etf_dir=cfg.macro_etf_dir)
     cols = list(DOMESTIC_MACRO_ETFS.keys())
     col_idx = {c: i for i, c in enumerate(cols)}
@@ -832,7 +674,7 @@ def build_smooth_macro_etf_shield_full(
             td_b10 = float(trend_dist[anchor_bond].iloc[t]) if np.isfinite(trend_dist[anchor_bond].iloc[t]) else 0.5
             b10_share = float(_sigmoid(2.5 * td_b10)) if b10_ok else 0.0
 
-            cands: list[tuple[int, float, float, float]] = []
+            cands: list[tuple[int, float, float]] = []
             for c in pool:
                 if not bool(elig_df[c].iloc[t]):
                     continue
@@ -844,22 +686,18 @@ def build_smooth_macro_etf_shield_full(
                 tr_gate = float(_sigmoid(3.0 * td))
                 prem_mult = float(np.clip(1.0 - max(0.0, pr - 0.012) / 0.025, 0.0, 1.0))
                 if ms > 0.0 and tr_gate > 0.35 and prem_mult > 0.10:
-                    conv = ms * tr_gate * prem_mult
-                    cands.append((col_idx[c], conv, 1.0 / max(v20, 0.08), tr_gate))
+                    cands.append((col_idx[c], ms * tr_gate * prem_mult, 1.0 / max(v20, 0.08)))
 
             target_w = np.zeros(len(cols), dtype=np.float64)
             if cands:
-                # Smooth Softmax weighting over all qualified trending ETFs (concentrates cleanly on top 2-3)
                 convs = np.array([x[1] for x in cands], dtype=np.float64)
                 invs = np.array([x[2] for x in cands], dtype=np.float64)
                 logits = (convs - float(np.max(convs))) / 0.35
                 sm = np.exp(np.clip(logits, -20.0, 0.0)) * invs
                 sm /= float(np.sum(sm))
-
-                # Full saturation once total conviction >= 0.30 (fixes Round-7 IS drag)
                 sat_fill = float(np.clip(float(np.sum(convs)) / 0.30, 0.25, 1.0))
                 w_sat = np.minimum(sat_fill * sm, 0.65)
-                for (ci, _, _, _), wv in zip(cands, w_sat):
+                for (ci, _, _), wv in zip(cands, w_sat):
                     target_w[ci] += float(wv)
                 rem = max(0.0, 1.0 - float(np.sum(target_w)))
             else:
@@ -885,7 +723,6 @@ def build_smooth_macro_etf_shield_full(
 def build_continuous_optimized_weights(
     score_mat: np.ndarray,
     ret: np.ndarray,
-    close_p: np.ndarray,
     traded: np.ndarray,
     entry_mask: np.ndarray,
     hold_mask: np.ndarray,
@@ -896,37 +733,19 @@ def build_continuous_optimized_weights(
     max_stock_weight: float = 0.08,
     max_ind_weight: float = 0.25,
     turnover_penalty: float = 0.0105,
-    trend_hold_mult: float = 1.0,
-    trend_alpha_bonus: float = 0.0,
     vol_damping_beta: float = 0.50,
     cov_window: int = 60,
     cov_shrinkage: float = 0.35,
     candidate_pool_k: int = 65,
     alpha_scale: float = 0.025,
 ) -> np.ndarray:
-    """Build daily asset-specific weights via damped-vol covariance + asymmetric L1 convex QP."""
+    """Build daily asset-specific weights via damped-vol covariance + L1 turnover convex QP."""
     n_t, n_s = score_mat.shape
     w_out = np.zeros((n_t, n_s), dtype=np.float64)
     groups = np.where(sw_l1 == "", "_OTHER", sw_l1)
     _, ind_codes_all = np.unique(groups, return_inverse=True)
 
     ret_clean = np.where(traded & np.isfinite(ret), ret, np.nan)
-    c_clean = np.where(traded & np.isfinite(close_p) & (close_p > 0.0), close_p, np.nan)
-    ma10 = rolling_mean(c_clean, 10, min_p=5)
-    c_prev5 = pd.DataFrame(c_clean).ffill(limit=5).shift(5).to_numpy(dtype=np.float64)
-    ret5 = np.where(
-        np.isfinite(c_clean) & np.isfinite(c_prev5) & (c_prev5 > 0.0),
-        c_clean / np.where(np.isfinite(c_prev5) & (c_prev5 > 0.0), c_prev5, 1.0) - 1.0,
-        0.0,
-    )
-    # Smooth stock-level trend health in [0, 1] (strictly causal up to close(t))
-    above_ma10 = np.where(
-        np.isfinite(c_clean) & np.isfinite(ma10) & (ma10 > 0.0),
-        c_clean / np.where(np.isfinite(ma10) & (ma10 > 0.0), ma10, 1.0) - 1.0,
-        0.0,
-    )
-    stock_trend_strength = np.asarray(_sigmoid(35.0 * above_ma10) * _sigmoid(25.0 * ret5), dtype=np.float64)
-
     prev_w = np.zeros(n_s, dtype=np.float64)
 
     for t in range(n_t):
@@ -967,23 +786,7 @@ def build_continuous_optimized_weights(
 
         sc_c = np.where(finite_sc, sc_c, -0.5)
         wp_c = prev_w[cands]
-        tr_c = stock_trend_strength[t, cands]
         alpha_c = alpha_scale * sc_c
-
-        # Optional smooth trend hold bonus ONLY for currently held winners (lets right-tail runners compound)
-        if trend_alpha_bonus > 0.0:
-            alpha_c = alpha_c + np.where(wp_c > 1e-4, trend_alpha_bonus * tr_c, 0.0)
-
-        # Per-stock L1 turnover deadband: wider hold inertia for rising holdings, standard for weak/new
-        if trend_hold_mult > 1.0:
-            kappa_c = float(turnover_penalty) * np.where(
-                wp_c > 1e-4, 1.0 + (trend_hold_mult - 1.0) * tr_c, 1.0
-            )
-        else:
-            kappa_c = float(turnover_penalty)
-
-        # Entry-eligible stocks can size up to max_stock_weight; hold-only stocks (limit-up / MV 40-60%)
-        # can hold or trim smoothly without being force-liquidated.
         is_entry_c = valid_entry[cands]
         upper_c = np.where(is_entry_c, float(max_stock_weight), wp_c)
 
@@ -1004,7 +807,7 @@ def build_continuous_optimized_weights(
             upper_c,
             ind_codes_all[cands],
             risk_aversion=float(risk_aversion_series[t]),
-            turnover_penalty=kappa_c,
+            turnover_penalty=turnover_penalty,
             ind_cap=max_ind_weight,
             budget_cap=budget_t,
         )
@@ -1026,7 +829,7 @@ def audit_portfolio_structure(
     cov_window: int = 60,
     sample_stride: int = 5,
 ) -> dict[str, float]:
-    """Quantify portfolio diversification, factor crowding (PC1 share), and switch rigidity."""
+    """Quantify diversification, factor crowding (PC1 share), and cliff switching."""
     ret_clean = np.where(traded & np.isfinite(ret), ret, np.nan)
     eval_idx = np.flatnonzero(eval_mask)
     if len(eval_idx) == 0:
@@ -1097,205 +900,149 @@ def audit_portfolio_structure(
     }
 
 
-ABLATION_LADDER_SPECS: tuple[ContinuousPortfolioSpec, ...] = (
-    # Stage 0: Exact Production Baseline
-    ContinuousPortfolioSpec(
+def compute_monthly_and_underwater_profile(
+    rets: pd.Series,
+    ref_rets: pd.Series | None = None,
+) -> dict[str, float]:
+    """Compute monthly win rate, worst/best month, max underwater recovery days, and corr vs baseline."""
+    r = rets.dropna()
+    if len(r) < 5:
+        return {}
+    nav = (1.0 + r).cumprod().to_numpy(dtype=np.float64)
+    peak = np.maximum.accumulate(np.concatenate([[1.0], nav]))[1:]
+    underwater = nav < peak - 1e-12
+    max_uw = 0
+    curr_uw = 0
+    for is_uw in underwater:
+        if is_uw:
+            curr_uw += 1
+            if curr_uw > max_uw:
+                max_uw = curr_uw
+        else:
+            curr_uw = 0
+
+    # Monthly compounded returns (timezone-safe)
+    r_naive = r.copy()
+    if getattr(r_naive.index, "tz", None) is not None:
+        r_naive.index = r_naive.index.tz_localize(None)
+    monthly = r_naive.groupby(r_naive.index.to_period("M")).apply(lambda s: float(np.prod(1.0 + s.to_numpy()) - 1.0))
+    m_arr = monthly.to_numpy(dtype=np.float64)
+    win_m = float(np.mean(m_arr > 0.0) * 100.0) if len(m_arr) > 0 else 0.0
+    worst_m = float(np.min(m_arr) * 100.0) if len(m_arr) > 0 else 0.0
+    best_m = float(np.max(m_arr) * 100.0) if len(m_arr) > 0 else 0.0
+
+    corr_val = 1.0
+    if ref_rets is not None:
+        aligned = pd.concat([r, ref_rets], axis=1).dropna()
+        if len(aligned) >= 10:
+            c = float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
+            corr_val = c if np.isfinite(c) else 0.0
+
+    return {
+        "n_months": int(len(m_arr)),
+        "win_month_pct": round(win_m, 1),
+        "worst_month_pct": round(worst_m, 2),
+        "best_month_pct": round(best_m, 2),
+        "max_underwater_days": int(max_uw),
+        "daily_corr_vs_prod": round(corr_val, 3),
+    }
+
+
+ABLATION_LADDER_SPECS: tuple[SignOffVariantSpec, ...] = (
+    SignOffVariantSpec(
         name="prod_baseline",
         stage="0_baseline",
-        description="Production 4-seed right-tail ExtraTrees + equal-weight Top-20 + 0/1 bear/liquidity/April cliffs.",
-        signal_mode="prod_probit",
+        description="Live 4-seed right-tail ExtraTrees + equal-weight Top-20 + binary bear/liquidity/April.",
         allocator_mode="buffered_topk",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
+        regime_ramp_mode="binary_prod",
+        gamma_mode="constant",
     ),
-    # Stage 1: Volatility-Damped Covariance + Wide L1 Deadband (fixing Round-7 turnover & high-vol runner trimming)
-    ContinuousPortfolioSpec(
-        name="opt_std_cov_g16_k105",
-        stage="1_cov_deadband",
-        description="Standard covariance (beta=1.0) + gamma=1.6 + wide L1 deadband kappa=105bps (8% cap).",
-        signal_mode="prod_probit",
+    SignOffVariantSpec(
+        name="champ_b050_k105",
+        stage="1_core_champ",
+        description="Round-8 winner: damped-vol covariance (beta=0.50, gamma=1.60, kappa=105bps, max_w=8%).",
         allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
-        turnover_penalty=0.0105,
-        vol_damping_beta=1.0,
-    ),
-    ContinuousPortfolioSpec(
-        name="opt_damped_vol_b05_k105",
-        stage="1_cov_deadband",
-        description="Volatility-damped correlation covariance (beta=0.5) + gamma=1.6 + kappa=105bps (8% cap).",
-        signal_mode="prod_probit",
-        allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
-        turnover_penalty=0.0105,
+        regime_ramp_mode="binary_prod",
+        gamma_mode="constant",
         vol_damping_beta=0.50,
-    ),
-    ContinuousPortfolioSpec(
-        name="opt_pure_corr_b00_k105",
-        stage="1_cov_deadband",
-        description="Pure correlation anti-crowding matrix (beta=0.0) + gamma=1.6 + kappa=105bps (8% cap).",
-        signal_mode="prod_probit",
-        allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
+        risk_aversion_base=1.60,
         turnover_penalty=0.0105,
-        vol_damping_beta=0.0,
     ),
-    ContinuousPortfolioSpec(
-        name="opt_damped_b05_wide_k140",
-        stage="1_cov_deadband",
-        description="Volatility-damped covariance (beta=0.5) + wider L1 deadband kappa=140bps to cut churn below prod.",
-        signal_mode="prod_probit",
+    SignOffVariantSpec(
+        name="champ_b065_k105",
+        stage="1_core_champ",
+        description="Sweet-spot midpoint damped-vol covariance (beta=0.65, gamma=1.60, kappa=105bps, max_w=8%).",
         allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
-        turnover_penalty=0.0140,
-        vol_damping_beta=0.50,
-    ),
-    # Stage 2: Asymmetric L1 Hold Inertia & Trend Runner Bonus (let right-tail winners compound)
-    ContinuousPortfolioSpec(
-        name="opt_damped_asym_trend_hold",
-        stage="2_trend_hold",
-        description="Damped cov (beta=0.5, k=105bps) + 1.6x wider L1 deadband & +40bps hold inertia for rising winners.",
-        signal_mode="prod_probit",
-        allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
+        regime_ramp_mode="binary_prod",
+        gamma_mode="constant",
+        vol_damping_beta=0.65,
+        risk_aversion_base=1.60,
         turnover_penalty=0.0105,
-        trend_hold_mult=1.60,
-        trend_alpha_bonus=0.0040,
-        vol_damping_beta=0.50,
     ),
-    ContinuousPortfolioSpec(
-        name="opt_damped_asym_cap10",
-        stage="2_trend_hold",
-        description="Same asymmetric trend-hold damped optimizer with 10% single-stock cap for higher conviction punch.",
-        signal_mode="prod_probit",
+    SignOffVariantSpec(
+        name="refine_pure_ramp2d",
+        stage="2_clean_refinements",
+        description="Champion (beta=0.50) + noise-free 2-day entry/exit ramp (zero yellow_warn bull drag).",
         allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.10,
-        risk_aversion_base=1.6,
-        turnover_penalty=0.0110,
-        trend_hold_mult=1.60,
-        trend_alpha_bonus=0.0040,
+        regime_ramp_mode="pure_ramp_2d",
+        gamma_mode="constant",
         vol_damping_beta=0.50,
-    ),
-    # Stage 3: Internal Regime-Adaptive Horizon/Head Routing (zero extra model, zero interference)
-    ContinuousPortfolioSpec(
-        name="opt_damped_internal_adaptive",
-        stage="3_adaptive_signal",
-        description="Damped asym optimizer + smooth internal routing across 10/20/40d horizons & top15/bot20 heads.",
-        signal_mode="internal_regime_adaptive",
-        allocator_mode="cov_l1_convex",
-        regime_mode="binary_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
+        risk_aversion_base=1.60,
         turnover_penalty=0.0105,
-        trend_hold_mult=1.60,
-        trend_alpha_bonus=0.0040,
-        vol_damping_beta=0.50,
     ),
-    # Stage 4: Smooth Regime Control (Soft-Ramp vs Flat-Top Continuous)
-    ContinuousPortfolioSpec(
-        name="regime_soft_ramp_topk",
-        stage="4_smooth_regime",
-        description="Equal-weight Top-20 + Soft-Ramp regime (2-day transitions + 72% yellow warning + fast ignition).",
-        signal_mode="prod_probit",
-        allocator_mode="buffered_topk",
-        regime_mode="soft_ramp_prod",
-        shield_mode="prod_shield",
-        april_ramp_days=1,
-    ),
-    ContinuousPortfolioSpec(
-        name="regime_flat_top_topk",
-        stage="4_smooth_regime",
-        description="Equal-weight Top-20 + Flat-Top saturation continuous risk budget (100% bull + fast ignition).",
-        signal_mode="prod_probit",
-        allocator_mode="buffered_topk",
-        regime_mode="flat_top_continuous",
-        shield_mode="prod_shield",
-        april_ramp_days=1,
-    ),
-    # Stage 5: Full-Saturation Smooth Macro ETF Shield
-    ContinuousPortfolioSpec(
-        name="shield_smooth_full_only",
-        stage="5_smooth_shield",
-        description="Production equity leg paired with full-saturation Softmax x inv-vol macro ETF shield.",
-        signal_mode="prod_probit",
-        allocator_mode="buffered_topk",
-        regime_mode="binary_prod",
-        shield_mode="smooth_shield_full",
-    ),
-    # Stage 6: Unified Full-Stack Continuous Control Finalists
-    ContinuousPortfolioSpec(
-        name="full_damped_soft_ramp_prod_sh",
-        stage="6_full_stack",
-        description="Damped asym cov QP (8%) + internal adaptive signal + Soft-Ramp regime + prod shield.",
-        signal_mode="internal_regime_adaptive",
+    SignOffVariantSpec(
+        name="refine_dyn_gamma",
+        stage="2_clean_refinements",
+        description="Champion (beta=0.50) + continuous dynamic risk aversion gamma_t in [1.15, 2.45] (full budget).",
         allocator_mode="cov_l1_convex",
-        regime_mode="soft_ramp_prod",
-        shield_mode="prod_shield",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
-        risk_aversion_stress_mult=1.0,
-        turnover_penalty=0.0105,
-        trend_hold_mult=1.60,
-        trend_alpha_bonus=0.0040,
+        regime_ramp_mode="binary_prod",
+        gamma_mode="dynamic_stress",
         vol_damping_beta=0.50,
-        april_ramp_days=1,
+        gamma_low=1.15,
+        gamma_high=2.45,
+        turnover_penalty=0.0105,
     ),
-    ContinuousPortfolioSpec(
-        name="full_damped_soft_ramp_smooth_sh",
-        stage="6_full_stack",
-        description="Damped asym cov QP (8%) + internal adaptive signal + Soft-Ramp regime + full-sat smooth shield.",
-        signal_mode="internal_regime_adaptive",
+    SignOffVariantSpec(
+        name="refine_pure_ramp_plus_dyn_gamma",
+        stage="2_clean_refinements",
+        description="Champion (beta=0.50) + noise-free 2-day ramp + dynamic risk aversion gamma_t in [1.15, 2.45].",
         allocator_mode="cov_l1_convex",
-        regime_mode="soft_ramp_prod",
-        shield_mode="smooth_shield_full",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
-        risk_aversion_stress_mult=1.0,
-        turnover_penalty=0.0105,
-        trend_hold_mult=1.60,
-        trend_alpha_bonus=0.0040,
+        regime_ramp_mode="pure_ramp_2d",
+        gamma_mode="dynamic_stress",
         vol_damping_beta=0.50,
-        april_ramp_days=1,
+        gamma_low=1.15,
+        gamma_high=2.45,
+        turnover_penalty=0.0105,
     ),
-    ContinuousPortfolioSpec(
-        name="full_damped_flat_top_smooth_sh",
-        stage="6_full_stack",
-        description="Damped asym cov QP (8%) + internal adaptive signal + Flat-Top continuous budget + smooth shield.",
-        signal_mode="internal_regime_adaptive",
+    SignOffVariantSpec(
+        name="refine_b065_dyn_gamma",
+        stage="2_clean_refinements",
+        description="Midpoint damped covariance (beta=0.65) + continuous dynamic risk aversion gamma_t in [1.15, 2.45].",
         allocator_mode="cov_l1_convex",
-        regime_mode="flat_top_continuous",
-        shield_mode="smooth_shield_full",
-        max_stock_weight=0.08,
-        risk_aversion_base=1.6,
-        risk_aversion_stress_mult=1.0,
+        regime_ramp_mode="binary_prod",
+        gamma_mode="dynamic_stress",
+        vol_damping_beta=0.65,
+        gamma_low=1.15,
+        gamma_high=2.45,
         turnover_penalty=0.0105,
-        trend_hold_mult=1.60,
-        trend_alpha_bonus=0.0040,
+    ),
+    SignOffVariantSpec(
+        name="refine_b050_dyn_gamma_k120",
+        stage="2_clean_refinements",
+        description="Champion (beta=0.50) + dynamic gamma_t + wider L1 deadband kappa=120bps for lower friction.",
+        allocator_mode="cov_l1_convex",
+        regime_ramp_mode="binary_prod",
+        gamma_mode="dynamic_stress",
         vol_damping_beta=0.50,
-        april_ramp_days=1,
+        gamma_low=1.15,
+        gamma_high=2.45,
+        turnover_penalty=0.0120,
     ),
 )
 
 
 def _select_is_champion(rows: list[dict[str, Any]], *, exclude_names: set[str] | None = None) -> str:
-    """Select best continuous variant strictly by in-sample risk-adjusted composite (zero OOS peeking)."""
+    """Select final champion strictly by in-sample risk-adjusted composite (zero OOS peeking)."""
     excl = exclude_names or set()
     cands = [r for r in rows if r["variant"] not in excl]
     if not cands:
@@ -1305,7 +1052,7 @@ def _select_is_champion(rows: list[dict[str, Any]], *, exclude_names: set[str] |
         is_sh = float(r.get("is_sharpe") or 0.0)
         is_eq_sh = float(r.get("is_eq_sharpe") or 0.0)
         is_cal = float(r.get("is_calmar") or 0.0)
-        to_pen = max(0.0, float(r.get("ann_turnover") or 0.0) - 30.0) * 0.015
+        to_pen = max(0.0, float(r.get("ann_turnover") or 0.0) - 32.0) * 0.015
         return 0.45 * is_sh + 0.40 * is_eq_sh + 0.15 * min(is_cal, 4.0) - to_pen
 
     return max(cands, key=_is_obj)["variant"]
@@ -1316,7 +1063,7 @@ def run_continuous_portfolio_research_lab(
     *,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Execute Round-8 Refined Continuous Portfolio Control Lab (Read-Only, Zero Live Mutation)."""
+    """Execute Round-9 Champion Refinement & Institutional Sign-Off Audit Lab (Read-Only)."""
     t0 = time.time()
     for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
         if not p.exists():
@@ -1345,12 +1092,12 @@ def run_continuous_portfolio_research_lab(
 
     if verbose:
         print(
-            f"[ContinuousLab] Starting Round-8 Refined Continuous Portfolio Control Lab "
+            f"[ContinuousSignOff] Starting Round-9 Refinement & Institutional Sign-Off Audit "
             f"({all_dates[0].date()}..{all_dates[-1].date()}, rt_seeds={rt_seeds})...",
             flush=True,
         )
 
-    # 1. Causal universe and packed feature matrix
+    # 1. Causal universe & features
     with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(
         cfg.hetero_extra_path, allow_pickle=True
     ) as zh2:
@@ -1363,10 +1110,9 @@ def run_continuous_portfolio_research_lab(
     close_p = panel_data["close"].astype(np.float64)
     ret = panel_data["returns"].astype(np.float64)
     traded = panel_data["traded"].astype(bool)
-
     hold_mask_relaxed = univ.base_liquid & (univ.mv_rank <= 0.60) & (~univ.yjyg_landmine)
 
-    # 2. Single-pass 4-seed right-tail ExtraTrees with decomposed horizon/head outputs (zero extra model)
+    # 2. Single-pass 4-seed right-tail ExtraTrees capturing ensemble + 4 independent single seeds
     raw_tgts = {h: build_open_to_open_target(open_p, traded, univ.limit_up_open, h) for h in cfg.horizons}
     ind_tgts = {
         h: build_industry_residual_target(raw_tgts[h], univ.smallcap_pool, ind_codes, n_ind) for h in cfg.horizons
@@ -1379,8 +1125,8 @@ def run_continuous_portfolio_research_lab(
 
     cfg_rt = replace(cfg, n_seeds=rt_seeds)
     if verbose:
-        print(f"  [1/1] Training {rt_seeds}-seed decomposed right-tail ExtraTrees ({cfg.horizons}d)...", flush=True)
-    rt_out = run_walkforward_decomposed_right_tail_extratrees(
+        print(f"  [1/1] Training {rt_seeds}-seed tracked right-tail ExtraTrees ({cfg.horizons}d)...", flush=True)
+    rt_out = run_walkforward_seed_tracked_right_tail_extratrees(
         X_features,
         univ.smallcap_pool,
         univ.smallcap_pool,
@@ -1397,7 +1143,7 @@ def run_continuous_portfolio_research_lab(
     del X_features, ind_tgts
     gc.collect()
 
-    # 3. Binary production regime vs Soft-Ramp & Flat-Top continuous regimes
+    # 3. Regimes, pure 2-day ramp, market stress, and 6-regime shield stress suite
     in_bear = compute_bear_regime(
         close_p,
         ret,
@@ -1432,7 +1178,7 @@ def run_continuous_portfolio_research_lab(
     binary_scale = np.where(is_april, float(cfg.april_scale), binary_scale)
     binary_scale = np.where(effective_bear, 0.0, binary_scale)
 
-    regimes = compute_smooth_macro_regimes(
+    ramp_state = compute_pure_ramp_and_market_stress(
         close_p,
         ret,
         traded,
@@ -1440,28 +1186,19 @@ def run_continuous_portfolio_research_lab(
         univ.mv_rank,
         univ.limit_down,
         all_dates,
-        in_bear=in_bear,
+        binary_scale=binary_scale,
         bear_fast_exit=bear_fast_exit,
-        frozen_liq=frozen_liq,
-        margin_balance=panel_data.get("margin_balance"),
-        margin_buy=panel_data.get("margin_buy"),
-        liquidity_mode=cfg.liquidity_regime_mode,
-        z_window=cfg.liquidity_z_window,
     )
 
-    # 4. Macro ETF shields (production Top-2 vs full-saturation smooth shield)
     shields_dict, _ = build_shield_stress_series(all_dates, cfg)
+    smooth_sh_5_all, _, _ = build_smooth_macro_etf_shield_full(all_dates, cfg, cost_bps=cfg.effective_shield_cost_bps)
+    smooth_sh_20_all, _, _ = build_smooth_macro_etf_shield_full(all_dates, cfg, cost_bps=20.0)
+    shields_dict["normal"]["smooth_full_sat_shield"] = smooth_sh_5_all
+    shields_dict["stress"]["smooth_full_sat_shield"] = smooth_sh_20_all
+
     prod_sh_5 = shields_dict["normal"]["actual_macro_shield"][eval_mask]
     prod_sh_20 = shields_dict["stress"]["actual_macro_shield"][eval_mask]
     zero_sh = np.zeros(int(np.sum(eval_mask)), dtype=np.float64)
-
-    smooth_sh_5_all, _, smooth_sh_to = build_smooth_macro_etf_shield_full(
-        all_dates, cfg, cost_bps=cfg.effective_shield_cost_bps
-    )
-    smooth_sh_20_all, _, _ = build_smooth_macro_etf_shield_full(all_dates, cfg, cost_bps=20.0)
-    _, _, prod_sh_to = build_macro_shield(all_dates, cfg)
-    smooth_sh_5 = smooth_sh_5_all[eval_mask]
-    smooth_sh_20 = smooth_sh_20_all[eval_mask]
 
     panel_eval = cache_to_market_panel(
         panel_data,
@@ -1471,71 +1208,48 @@ def run_continuous_portfolio_research_lab(
     del panel_data
     gc.collect()
 
-    # Smooth score series: static production vs internal regime-adaptive routing
     rt_smooth = (
         rolling_mean(rt_out["prod_probit"], cfg.score_smooth_days, min_p=1)
         if cfg.score_smooth_days > 1
         else rt_out["prod_probit"]
     )
-    off_smooth = (
-        rolling_mean(rt_out["offense_probit"], cfg.score_smooth_days, min_p=1)
-        if cfg.score_smooth_days > 1
-        else rt_out["offense_probit"]
-    )
-    def_smooth = (
-        rolling_mean(rt_out["defense_probit"], cfg.score_smooth_days, min_p=1)
-        if cfg.score_smooth_days > 1
-        else rt_out["defense_probit"]
-    )
-    tilt = regimes["offense_tilt"][:, None]
-    internal_adaptive_smooth = np.where(
-        np.isfinite(off_smooth) & np.isfinite(def_smooth),
-        tilt * off_smooth + (1.0 - tilt) * def_smooth,
-        rt_smooth,
-    )
+    seed_smooths = [
+        rolling_mean(sp, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sp
+        for sp in rt_out["seed_probits"]
+    ]
 
-    w_topk_base = build_buffered_topk_weights(
-        rt_smooth,
-        univ.tradable_universe,
-        sw_l1,
-        top_k=cfg.top_k,
-        sell_buffer_k=cfg.sell_buffer_k,
-        max_ind_weight=cfg.max_ind_weight,
-        min_hold_days=cfg.min_hold_days,
-        check_every=cfg.check_every,
-    )
-
-    def _build_weights_for_spec(spec: ContinuousPortfolioSpec) -> np.ndarray:
-        ap_mult = regimes["april_mult_ramp"] if spec.april_ramp_days > 0 else regimes["april_mult_hard"]
-        if spec.regime_mode == "binary_prod":
-            budget = binary_scale.copy()
-            health_ref = np.where(binary_scale > 0.5, 0.85, 0.15)
-        elif spec.regime_mode == "soft_ramp_prod":
-            budget = regimes["soft_ramp_budget"] * ap_mult
-            health_ref = np.clip(budget, 0.15, 0.90)
-        else:
-            budget = regimes["flat_top_budget"] * ap_mult
-            health_ref = regimes["health_smooth"]
-
+    def _build_weights_for_spec(spec: SignOffVariantSpec, score_in: np.ndarray | None = None) -> np.ndarray:
+        sc_use = rt_smooth if score_in is None else score_in
         if spec.allocator_mode == "buffered_topk":
-            if spec.regime_mode == "binary_prod":
-                return apply_regime_state_machine(
-                    w_topk_base,
-                    in_bear,
-                    april_mask=is_april,
-                    april_scale=cfg.april_scale,
-                    bear_fast_exit=bear_fast_exit,
-                    frozen_liquidity=frozen_liq,
-                    frozen_scale=cfg.liquidity_frozen_scale,
-                )
-            return w_topk_base * budget[:, None]
+            w_tk = build_buffered_topk_weights(
+                sc_use,
+                univ.tradable_universe,
+                sw_l1,
+                top_k=cfg.top_k,
+                sell_buffer_k=cfg.sell_buffer_k,
+                max_ind_weight=cfg.max_ind_weight,
+                min_hold_days=cfg.min_hold_days,
+                check_every=cfg.check_every,
+            )
+            return apply_regime_state_machine(
+                w_tk,
+                in_bear,
+                april_mask=is_april,
+                april_scale=cfg.april_scale,
+                bear_fast_exit=bear_fast_exit,
+                frozen_liquidity=frozen_liq,
+                frozen_scale=cfg.liquidity_frozen_scale,
+            )
 
-        sc_use = internal_adaptive_smooth if spec.signal_mode == "internal_regime_adaptive" else rt_smooth
-        gamma_series = spec.risk_aversion_base * (1.0 + spec.risk_aversion_stress_mult * np.maximum(0.0, 0.85 - health_ref))
+        budget = ramp_state["pure_ramp_budget"] if spec.regime_ramp_mode == "pure_ramp_2d" else binary_scale
+        if spec.gamma_mode == "dynamic_stress":
+            gamma_series = spec.gamma_low + (spec.gamma_high - spec.gamma_low) * ramp_state["market_stress"]
+        else:
+            gamma_series = np.full(len(all_dates), spec.risk_aversion_base, dtype=np.float64)
+
         return build_continuous_optimized_weights(
             sc_use,
             ret,
-            close_p,
             traded,
             univ.tradable_universe,
             hold_mask_relaxed,
@@ -1545,23 +1259,22 @@ def run_continuous_portfolio_research_lab(
             max_stock_weight=spec.max_stock_weight,
             max_ind_weight=spec.max_ind_weight,
             turnover_penalty=spec.turnover_penalty,
-            trend_hold_mult=spec.trend_hold_mult,
-            trend_alpha_bonus=spec.trend_alpha_bonus,
             vol_damping_beta=spec.vol_damping_beta,
             cov_shrinkage=spec.cov_shrinkage,
             candidate_pool_k=spec.candidate_pool_k,
         )
 
-    def _simulate_variant(
+    def _simulate_weights(
         name: str,
         w_full: np.ndarray,
         *,
-        shield_mode: ShieldMode,
         slippage_bps: float = 8.0,
+        initial_capital: float | None = None,
         compute_structure: bool = True,
     ) -> dict[str, Any]:
+        cap = cfg.initial_capital if initial_capital is None else float(initial_capital)
         sim_cfg = SimConfig(
-            initial_capital=cfg.initial_capital,
+            initial_capital=cap,
             target_vol=0.25,
             use_instrument_vol_target=False,
             use_strategy_vol_target=False,
@@ -1587,12 +1300,8 @@ def run_continuous_portfolio_research_lab(
         active_eq = np.sum(w_ev, axis=1) > 1e-4
         orders_wk = count_weekly_orders(w_ev, active_eq)
 
-        sh_r = (
-            (smooth_sh_5 if slippage_bps <= 12.0 else smooth_sh_20)
-            if shield_mode == "smooth_shield_full"
-            else (prod_sh_5 if slippage_bps <= 12.0 else prod_sh_20)
-        )
-        sh_cost = cfg.effective_shield_cost_bps if slippage_bps <= 12.0 else 20.0
+        sh_r = prod_sh_5 if slippage_bps <= 12.0 else prod_sh_20
+        sh_cost = cfg.effective_shield_cost_bps if slippage_bps <= 12.0 else max(cfg.effective_shield_cost_bps, slippage_bps)
         tot_r = overlay_idle_cash_with_etf(eq_r, eq_open_lev, sh_r, sh_cost, aligned_at_open=True)
         cash_r = overlay_idle_cash_with_etf(eq_r, eq_open_lev, zero_sh, 0.0, aligned_at_open=True)
 
@@ -1641,11 +1350,13 @@ def run_continuous_portfolio_research_lab(
             "trade_profile": trade_prof,
             "tot_r": tot_r,
             "eq_r": cash_r,
+            "eq_raw_r": eq_r,
+            "eq_open_lev": eq_open_lev,
             "yearly_shield": {int(k): float(v) for k, v in compute_yearly_returns(tot_s).items()},
             "yearly_cash": {int(k): float(v) for k, v in compute_yearly_returns(eq_s).items()},
         }
 
-    # 5. Controlled Ablation Ladder
+    # 4. Run 8-candidate refinement scorecard
     ablation_rows: list[dict[str, Any]] = []
     structure_rows: list[dict[str, Any]] = []
     trade_rows: list[dict[str, Any]] = []
@@ -1656,7 +1367,7 @@ def run_continuous_portfolio_research_lab(
     for spec in ABLATION_LADDER_SPECS:
         t_v = time.time()
         w_v = _build_weights_for_spec(spec)
-        ev = _simulate_variant(spec.name, w_v, shield_mode=spec.shield_mode, slippage_bps=8.0, compute_structure=True)
+        ev = _simulate_weights(spec.name, w_v, slippage_bps=8.0, compute_structure=True)
         row = {"stage": spec.stage, **ev["summary"]}
         ablation_rows.append(row)
         structure_rows.append(ev["structure"])
@@ -1665,100 +1376,136 @@ def run_continuous_portfolio_research_lab(
         variant_weights[spec.name] = w_v
         if verbose:
             print(
-                f"  [Ablation] {spec.name:34s} | OOS Sh={row['oos_sharpe']} CAGR={row['oos_cagr_pct']}% "
-                f"MDD={row['oos_mdd_pct']}% | EqOOS Sh={row['oos_eq_sharpe']} | TO={row['ann_turnover']} "
-                f"({time.time() - t_v:.1f}s)",
+                f"  [Refinement] {spec.name:32s} | Full={row['full_cagr_pct']}% Sh={row['full_sharpe']} "
+                f"| OOS={row['oos_cagr_pct']}% Sh={row['oos_sharpe']} MDD={row['oos_mdd_pct']}% "
+                f"| EqOOS Sh={row['oos_eq_sharpe']} | TO={row['ann_turnover']} ({time.time() - t_v:.1f}s)",
                 flush=True,
             )
 
-    # 6. Standalone Macro ETF Shield Comparison
-    sh_prod_s = pd.Series(prod_sh_5, index=eval_dates)
-    sh_smooth_s = pd.Series(smooth_sh_5, index=eval_dates)
-    shield_comparison = [
-        {
-            "shield": "prod_top2_macro_shield",
-            **compute_perf_summary(sh_prod_s, cfg.trading_days_per_year),
-            "OOS_Sharpe": compute_perf_summary(sh_prod_s.iloc[oos_slice], cfg.trading_days_per_year).get("Sharpe")
-            if np.any(oos_slice)
-            else None,
-            "OOS_CAGR%": compute_perf_summary(sh_prod_s.iloc[oos_slice], cfg.trading_days_per_year).get("CAGR%")
-            if np.any(oos_slice)
-            else None,
-            "Ann_TO": round(prod_sh_to, 2),
-        },
-        {
-            "shield": "smooth_full_sat_macro_shield",
-            **compute_perf_summary(sh_smooth_s, cfg.trading_days_per_year),
-            "OOS_Sharpe": compute_perf_summary(sh_smooth_s.iloc[oos_slice], cfg.trading_days_per_year).get("Sharpe")
-            if np.any(oos_slice)
-            else None,
-            "OOS_CAGR%": compute_perf_summary(sh_smooth_s.iloc[oos_slice], cfg.trading_days_per_year).get("CAGR%")
-            if np.any(oos_slice)
-            else None,
-            "Ann_TO": round(smooth_sh_to, 2),
-        },
-    ]
-
-    # 7. Strict IS-Selected Champion Blind OOS Stress Showdown (8 bps vs 20 bps)
-    is_champ_name = _select_is_champion(ablation_rows, exclude_names={"prod_baseline", "shield_smooth_full_only"})
+    # Strict IS-only champion selection
+    is_champ_name = _select_is_champion(ablation_rows, exclude_names={"prod_baseline"})
+    champ_spec = spec_map[is_champ_name]
     key_finalists = list(
         dict.fromkeys(
             [
                 "prod_baseline",
-                "opt_damped_asym_trend_hold",
-                "full_damped_soft_ramp_prod_sh",
-                "full_damped_soft_ramp_smooth_sh",
-                "full_damped_flat_top_smooth_sh",
+                "champ_b050_k105",
+                "champ_b065_k105",
+                "refine_pure_ramp2d",
+                "refine_dyn_gamma",
                 is_champ_name,
             ]
         )
     )
-    stress_rows: list[dict[str, Any]] = []
-    for nm in key_finalists:
-        sp = spec_map[nm]
-        for slip in (8.0, 20.0):
-            ev_s = (
-                variant_evals[nm]
-                if slip == 8.0
-                else _simulate_variant(nm, variant_weights[nm], shield_mode=sp.shield_mode, slippage_bps=slip, compute_structure=False)
-            )
-            stress_rows.append(
+
+    # 5. Macro ETF Shield De-Bubbling Audit (6 idle-cash regimes across prod, champ_b050, and IS champion)
+    debubble_targets = list(dict.fromkeys(["prod_baseline", "champ_b050_k105", is_champ_name]))
+    shield_order = (
+        ("actual_macro_shield", cfg.effective_shield_cost_bps),
+        ("smooth_full_sat_shield", cfg.effective_shield_cost_bps),
+        ("bond_only_no_gold_comm", 5.0),
+        ("money_market_only", 2.0),
+        ("zero_return_cash", 0.0),
+        ("bear_shield_neg5pct_yr", 0.0),
+    )
+    shield_debubble_rows: list[dict[str, Any]] = []
+    for nm in debubble_targets:
+        ev = variant_evals[nm]
+        for sh_key, sh_cost in shield_order:
+            sh_series = shields_dict["normal"][sh_key][eval_mask]
+            r_comb = overlay_idle_cash_with_etf(ev["eq_raw_r"], ev["eq_open_lev"], sh_series, sh_cost, aligned_at_open=True)
+            s_comb = pd.Series(r_comb, index=eval_dates)
+            mf = compute_perf_summary(s_comb, cfg.trading_days_per_year)
+            mi = compute_perf_summary(s_comb.iloc[is_slice], cfg.trading_days_per_year) if np.any(is_slice) else {}
+            mo = compute_perf_summary(s_comb.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+            shield_debubble_rows.append(
                 {
                     "variant": nm,
-                    "is_selected": nm == is_champ_name,
-                    "slippage_bps": int(slip),
-                    **{k: v for k, v in ev_s["summary"].items() if k != "variant"},
+                    "idle_cash_regime": sh_key,
+                    "full_cagr_pct": mf.get("CAGR%"),
+                    "full_sharpe": mf.get("Sharpe"),
+                    "full_mdd_pct": mf.get("MDD%"),
+                    "full_calmar": mf.get("Calmar"),
+                    "is_sharpe": mi.get("Sharpe"),
+                    "oos_cagr_pct": mo.get("CAGR%"),
+                    "oos_sharpe": mo.get("Sharpe"),
+                    "oos_mdd_pct": mo.get("MDD%"),
+                    "oos_calmar": mo.get("Calmar"),
                 }
             )
 
-    # 8. Parameter Neighborhood Plateau Audit around IS-Selected Champion
-    champ_spec = spec_map[is_champ_name]
-    plateau_specs: list[tuple[str, ContinuousPortfolioSpec]] = [("is_champion_center", champ_spec)]
-    if champ_spec.allocator_mode == "cov_l1_convex":
-        plateau_specs.extend(
-            [
-                ("gamma_1.2", replace(champ_spec, risk_aversion_base=1.2)),
-                ("gamma_2.2", replace(champ_spec, risk_aversion_base=2.2)),
-                ("kappa_80bps", replace(champ_spec, turnover_penalty=0.0080)),
-                ("kappa_150bps", replace(champ_spec, turnover_penalty=0.0150)),
-                ("vol_beta_0.25", replace(champ_spec, vol_damping_beta=0.25)),
-                ("vol_beta_0.75", replace(champ_spec, vol_damping_beta=0.75)),
-                ("max_w_6pct", replace(champ_spec, max_stock_weight=0.06)),
-                ("max_w_10pct", replace(champ_spec, max_stock_weight=0.10)),
-            ]
+    # 6. Institutional Capital Capacity (0.5M / 1M / 5M / 20M) x Slippage (8 / 15 / 20 / 30 bps) Stress Grid
+    cap_slip_rows: list[dict[str, Any]] = []
+    stress_grid = (
+        (1_000_000.0, 8.0),
+        (1_000_000.0, 15.0),
+        (1_000_000.0, 20.0),
+        (1_000_000.0, 30.0),
+        (500_000.0, 8.0),
+        (5_000_000.0, 8.0),
+        (20_000_000.0, 8.0),
+        (5_000_000.0, 20.0),
+    )
+    for nm in list(dict.fromkeys(["prod_baseline", is_champ_name])):
+        w_nm = variant_weights[nm]
+        for cap_val, slip_val in stress_grid:
+            ev_cs = (
+                variant_evals[nm]
+                if (cap_val == cfg.initial_capital and slip_val == 8.0)
+                else _simulate_weights(nm, w_nm, slippage_bps=slip_val, initial_capital=cap_val, compute_structure=False)
+            )
+            cap_slip_rows.append(
+                {
+                    "variant": nm,
+                    "capital_m_cny": round(cap_val / 1e6, 1),
+                    "slippage_bps": int(slip_val),
+                    **{k: v for k, v in ev_cs["summary"].items() if k != "variant"},
+                }
+            )
+
+    # 7. Per-Seed Stability (4 disjoint seeds) + Monthly Win-Rate & Max Underwater Recovery Audit
+    seed_stability_rows: list[dict[str, Any]] = []
+    prod_ref_s = pd.Series(variant_evals["prod_baseline"]["tot_r"], index=eval_dates)
+
+    # First append ensemble rows with monthly/underwater stats
+    for nm in key_finalists:
+        ev = variant_evals[nm]
+        m_prof = compute_monthly_and_underwater_profile(pd.Series(ev["tot_r"], index=eval_dates), ref_rets=prod_ref_s)
+        seed_stability_rows.append(
+            {
+                "group": "ensemble_4seed",
+                "label": nm,
+                "full_cagr_pct": ev["summary"]["full_cagr_pct"],
+                "full_sharpe": ev["summary"]["full_sharpe"],
+                "full_mdd_pct": ev["summary"]["full_mdd_pct"],
+                "oos_cagr_pct": ev["summary"]["oos_cagr_pct"],
+                "oos_sharpe": ev["summary"]["oos_sharpe"],
+                "oos_eq_sharpe": ev["summary"]["oos_eq_sharpe"],
+                **m_prof,
+            }
         )
 
-    plateau_rows: list[dict[str, Any]] = []
-    for p_label, p_spec in plateau_specs:
-        w_p = variant_weights[is_champ_name] if p_label == "is_champion_center" else _build_weights_for_spec(p_spec)
-        ev_p = (
-            variant_evals[is_champ_name]
-            if p_label == "is_champion_center"
-            else _simulate_variant(p_label, w_p, shield_mode=p_spec.shield_mode, slippage_bps=8.0, compute_structure=False)
-        )
-        plateau_rows.append({"perturbation": p_label, **{k: v for k, v in ev_p["summary"].items() if k != "variant"}})
+    # Compare 4 disjoint single seeds for prod_baseline vs IS-selected champion
+    for s_idx, s_sc in enumerate(seed_smooths):
+        for tag, sp in (("prod_baseline", spec_map["prod_baseline"]), (is_champ_name, champ_spec)):
+            w_sd = _build_weights_for_spec(sp, score_in=s_sc)
+            ev_sd = _simulate_weights(f"{tag}_s{s_idx}", w_sd, slippage_bps=8.0, compute_structure=False)
+            m_prof = compute_monthly_and_underwater_profile(pd.Series(ev_sd["tot_r"], index=eval_dates), ref_rets=prod_ref_s)
+            seed_stability_rows.append(
+                {
+                    "group": f"single_seed_{tag}",
+                    "label": f"{tag}__seed{s_idx}",
+                    "full_cagr_pct": ev_sd["summary"]["full_cagr_pct"],
+                    "full_sharpe": ev_sd["summary"]["full_sharpe"],
+                    "full_mdd_pct": ev_sd["summary"]["full_mdd_pct"],
+                    "oos_cagr_pct": ev_sd["summary"]["oos_cagr_pct"],
+                    "oos_sharpe": ev_sd["summary"]["oos_sharpe"],
+                    "oos_eq_sharpe": ev_sd["summary"]["oos_eq_sharpe"],
+                    **m_prof,
+                }
+            )
 
-    # 9. Crisis Windows & Calendar-Year Returns
+    # 8. Crisis windows & calendar-year returns
     crisis_map = {nm: variant_evals[nm]["tot_r"] for nm in key_finalists}
     crisis_rows = compute_window_metrics(eval_dates, crisis_map, windows=CRISIS_WINDOWS)
     yearly_shield = [{"variant": nm, **variant_evals[nm]["yearly_shield"]} for nm in key_finalists]
@@ -1767,15 +1514,16 @@ def run_continuous_portfolio_research_lab(
     elapsed = round(time.time() - t0, 1)
     if verbose:
         print(
-            f"[ContinuousLab] Round-8 completed in {elapsed:.1f}s. IS-selected champion: {is_champ_name}",
+            f"[ContinuousSignOff] Round-9 completed in {elapsed:.1f}s. IS-selected champion: {is_champ_name}",
             flush=True,
         )
 
     return {
         "meta": {
+            "round": 9,
             "is_selected_champion": is_champ_name,
             "n_ablation_variants": len(ablation_rows),
-            "n_plateau_checks": len(plateau_rows),
+            "n_plateau_checks": len(seed_stability_rows),
             "rt_seeds": rt_seeds,
             "def_seeds": 0,
             "elapsed_sec": elapsed,
@@ -1783,10 +1531,14 @@ def run_continuous_portfolio_research_lab(
         "ablation_ladder": ablation_rows,
         "portfolio_structure_audit": structure_rows,
         "trade_profit_profiles": trade_rows,
-        "shield_comparison": shield_comparison,
-        "stress_showdown": stress_rows,
-        "plateau_audit": plateau_rows,
+        "shield_debubble_audit": shield_debubble_rows,
+        "capacity_friction_grid": cap_slip_rows,
+        "seed_monthly_underwater_audit": seed_stability_rows,
         "crisis_window_audit": crisis_rows,
         "yearly_returns_with_shield": yearly_shield,
         "yearly_returns_zero_cash": yearly_cash,
+        # Keep backward-compatible keys populated for downstream CSV/JSON consumers
+        "shield_comparison": shield_debubble_rows,
+        "stress_showdown": cap_slip_rows,
+        "plateau_audit": seed_stability_rows,
     }
