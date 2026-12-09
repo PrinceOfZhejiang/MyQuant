@@ -2846,5 +2846,127 @@ class TestOfficialValuationAndTencentIndexUpgrade(unittest.TestCase):
         self.assertAlmostEqual(float(out_hetero["gdhs_neg_chg_2p"][5, 0]), 9.8111 + 2.0, places=3)
 
 
+class TestCovarianceL1ProductionUpgrade(unittest.TestCase):
+    def test_default_config_uses_cov_l1_convex_and_keeps_legacy_factories(self) -> None:
+        cfg = SmallCapMLConfig()
+        self.assertEqual(cfg.portfolio_allocator, "cov_l1_convex")
+        self.assertAlmostEqual(cfg.max_stock_weight, 0.08, places=6)
+        self.assertAlmostEqual(cfg.cov_vol_damping_beta, 0.50, places=6)
+        self.assertAlmostEqual(cfg.cov_risk_aversion, 1.60, places=6)
+        self.assertAlmostEqual(cfg.cov_turnover_penalty, 0.0105, places=6)
+        self.assertAlmostEqual(cfg.cov_shrinkage, 0.35, places=6)
+        self.assertEqual(cfg.cov_window, 60)
+        self.assertEqual(cfg.cov_candidate_pool_k, 65)
+        self.assertAlmostEqual(cfg.hold_mv_pct, 0.60, places=6)
+
+        cfg_tk = SmallCapMLConfig.buffered_topk_baseline()
+        self.assertEqual(cfg_tk.portfolio_allocator, "buffered_topk")
+        self.assertEqual(cfg_tk.model_architecture, "right_tail_extratrees")
+
+        cfg_leg = SmallCapMLConfig.legacy_lowvol_baseline()
+        self.assertEqual(cfg_leg.portfolio_allocator, "buffered_topk")
+        self.assertEqual(cfg_leg.model_architecture, "legacy_lowvol_three_tree")
+
+    def test_backtest_vs_live_single_step_covariance_l1_bit_for_bit_parity(self) -> None:
+        from myquant.equities.portfolio_optimizer import (
+            build_covariance_l1_weights,
+            solve_covariance_l1_from_real_holdings,
+        )
+
+        rng = np.random.default_rng(77)
+        n_t, n_s = 80, 45
+        symbols = [f"{600000 + i:06d}.SH" for i in range(n_s)]
+        sw_l1 = np.array([f"IND_{i % 7}" for i in range(n_s)])
+        ret = rng.normal(0.0005, 0.022, size=(n_t, n_s))
+        traded = np.ones((n_t, n_s), dtype=bool)
+        entry_mask = np.ones((n_t, n_s), dtype=bool)
+        entry_mask[-1, 0] = False  # Stock 0 is hold-only on last day (e.g. limit-up)
+        hold_mask = np.ones((n_t, n_s), dtype=bool)
+        score = rng.normal(0.0, 1.0, size=(n_t, n_s))
+        budget = np.ones(n_t, dtype=np.float64)
+        budget[25:30] = 0.0
+
+        w_hist = build_covariance_l1_weights(
+            score,
+            ret,
+            traded,
+            entry_mask,
+            hold_mask,
+            sw_l1,
+            risk_budget=budget,
+            max_stock_weight=0.08,
+            max_ind_weight=0.25,
+            risk_aversion=1.60,
+            turnover_penalty=0.0105,
+            vol_damping_beta=0.50,
+            cov_window=60,
+            cov_shrinkage=0.35,
+            candidate_pool_k=30,
+        )
+        prev_dict = {symbols[i]: float(w_hist[-2, i]) for i in np.flatnonzero(w_hist[-2] > 1e-6)}
+        w_live = solve_covariance_l1_from_real_holdings(
+            score[-1],
+            ret,
+            traded,
+            entry_mask[-1],
+            hold_mask[-1],
+            symbols,
+            sw_l1,
+            prev_dict,
+            budget_cap=float(budget[-1]),
+            max_stock_weight=0.08,
+            max_ind_weight=0.25,
+            risk_aversion=1.60,
+            turnover_penalty=0.0105,
+            vol_damping_beta=0.50,
+            cov_window=60,
+            cov_shrinkage=0.35,
+            candidate_pool_k=30,
+        )
+        np.testing.assert_allclose(w_live, w_hist[-1], atol=1e-12)
+        self.assertLessEqual(float(w_live[0]), float(w_hist[-2, 0]) + 1e-12)
+        self.assertLessEqual(float(np.max(w_live)), 0.08 + 1e-6)
+        self.assertLessEqual(float(np.sum(w_live)), 1.0 + 1e-6)
+
+    def test_account_state_csv_parses_current_weights_and_goldminer_registry(self) -> None:
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+
+        sig_spec = importlib.util.spec_from_file_location(
+            "gen_sig_prod_test",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "generate_daily_signals.py",
+        )
+        sig_mod = importlib.util.module_from_spec(sig_spec)
+        assert sig_spec is not None and sig_spec.loader is not None
+        sig_spec.loader.exec_module(sig_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "current_account_state.csv"
+            p.write_text(
+                "as_of_date,portfolio_value,available_cash,symbol,amount,market_value,current_weight,hold_days\n"
+                "2026-12-08,1000000,200000,000001.SZ,5000,75000,0.075,4\n"
+                "2026-12-08,1000000,200000,600000.SH,4000,50000,,2\n",
+                encoding="utf-8",
+            )
+            st = sig_mod.load_account_state_csv(p)
+            self.assertAlmostEqual(st["current_weights"]["000001.SZ"], 0.075, places=6)
+            self.assertAlmostEqual(st["current_weights"]["600000.SH"], 0.050, places=6)
+
+        gm_spec = importlib.util.spec_from_file_location(
+            "gm_exp_prod_test",
+            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "export_goldminer_backtest.py",
+        )
+        gm_mod = importlib.util.module_from_spec(gm_spec)
+        assert gm_spec is not None and gm_spec.loader is not None
+        gm_spec.loader.exec_module(gm_mod)
+        args = gm_mod.parse_args([])
+        self.assertEqual(args.strategy, "smallcap_ml")
+        self.assertEqual(args.allocator, "cov_l1_convex")
+        self.assertIn("smallcap_ml_topk", gm_mod.STRATEGY_REGISTRY)
+        self.assertIn("smallcap_ml_legacy", gm_mod.STRATEGY_REGISTRY)
+
+
 if __name__ == "__main__":
     unittest.main()
+

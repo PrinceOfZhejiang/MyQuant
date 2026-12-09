@@ -32,6 +32,7 @@ from myquant.equities.models import (
     build_training_targets,
     train_smallcap_ml_ensemble,
 )
+from myquant.equities.portfolio_optimizer import build_covariance_l1_weights
 from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_universe
 
 
@@ -316,8 +317,8 @@ def run_smallcap_ml_backtest(
 
     if verbose:
         print(
-            f"Starting small-cap ML backtest (arch={cfg.model_architecture}, target={cfg.target_mode}, "
-            f"horizons={cfg.horizons}, features={cfg.feature_set}, "
+            f"Starting small-cap ML backtest (arch={cfg.model_architecture}, allocator={cfg.portfolio_allocator}, "
+            f"target={cfg.target_mode}, horizons={cfg.horizons}, features={cfg.feature_set}, "
             f"liquidity={cfg.liquidity_regime_mode}, shield={cfg.shield_pool}/{cfg.shield_weighting}, "
             f"exec={cfg.shield_exec}, eval={cfg.eval_start}..{cfg.eval_end or 'latest'}, "
             f"n_seeds={cfg.n_seeds})...",
@@ -457,19 +458,9 @@ def run_smallcap_ml_backtest(
     oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
     model_ic_df = _summarize_model_ics(scores, univ.smallcap_pool, tgt_o10, ind_o10, eval_mask, is_slice, oos_slice)
 
-    # 5. Daily buffered top-K portfolio + bear regime + April shield + causal liquidity regime
+    # 5. Bear regime + April shield + causal liquidity state machine + portfolio construction
     sc_ensemble = scores["probit_ensemble"]
     sc_smooth = rolling_mean(sc_ensemble, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sc_ensemble
-    w_topk = build_buffered_topk_weights(
-        sc_smooth,
-        univ.tradable_universe,
-        sw_l1,
-        top_k=cfg.top_k,
-        sell_buffer_k=cfg.sell_buffer_k,
-        max_ind_weight=cfg.max_ind_weight,
-        min_hold_days=cfg.min_hold_days,
-        check_every=cfg.check_every,
-    )
 
     in_bear = compute_bear_regime(
         close_p,
@@ -505,15 +496,53 @@ def run_smallcap_ml_backtest(
         & ((~is_april) | (cfg.april_scale > 0.0))
         & ((~frozen_liq) | (cfg.liquidity_frozen_scale > 0.0))
     )
-    w_final = apply_regime_state_machine(
-        w_topk,
-        in_bear,
-        april_mask=is_april,
-        april_scale=cfg.april_scale,
-        bear_fast_exit=bear_fast_exit,
-        frozen_liquidity=frozen_liq,
-        frozen_scale=cfg.liquidity_frozen_scale,
-    )
+
+    if cfg.portfolio_allocator == "cov_l1_convex":
+        regime_budget = np.ones(len(all_dates), dtype=np.float64)
+        regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
+        regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
+        regime_budget = np.where(effective_bear, 0.0, regime_budget)
+
+        hold_mask = univ.base_liquid & (univ.mv_rank <= cfg.hold_mv_pct)
+        if cfg.exclude_yjyg_landmine:
+            hold_mask = hold_mask & (~univ.yjyg_landmine)
+        w_final = build_covariance_l1_weights(
+            sc_smooth,
+            ret,
+            traded,
+            univ.tradable_universe,
+            hold_mask,
+            sw_l1,
+            risk_budget=regime_budget,
+            max_stock_weight=cfg.max_stock_weight,
+            max_ind_weight=cfg.max_ind_weight,
+            risk_aversion=cfg.cov_risk_aversion,
+            turnover_penalty=cfg.cov_turnover_penalty,
+            vol_damping_beta=cfg.cov_vol_damping_beta,
+            cov_window=cfg.cov_window,
+            cov_shrinkage=cfg.cov_shrinkage,
+            candidate_pool_k=cfg.cov_candidate_pool_k,
+        )
+    else:
+        w_topk = build_buffered_topk_weights(
+            sc_smooth,
+            univ.tradable_universe,
+            sw_l1,
+            top_k=cfg.top_k,
+            sell_buffer_k=cfg.sell_buffer_k,
+            max_ind_weight=cfg.max_ind_weight,
+            min_hold_days=cfg.min_hold_days,
+            check_every=cfg.check_every,
+        )
+        w_final = apply_regime_state_machine(
+            w_topk,
+            in_bear,
+            april_mask=is_april,
+            april_scale=cfg.april_scale,
+            bear_fast_exit=bear_fast_exit,
+            frozen_liquidity=frozen_liq,
+            frozen_scale=cfg.liquidity_frozen_scale,
+        )
 
     # 6. Realistic A-share equity simulation (next_open, 100-share lots, ADV cap, causal limits)
     bench_1000 = panel_data["bench_000852_SH"][eval_mask] if "bench_000852_SH" in panel_data else None
@@ -545,7 +574,9 @@ def run_smallcap_ml_backtest(
         stamp_duty_bps=cfg.stamp_duty_bps,
         trading_days_per_year=cfg.trading_days_per_year,
     )
-    eq_res = simulate_exposures(panel_eval, w_final[eval_mask], sim_cfg, name="smallcap_ml_buffered_topk")
+    eq_res = simulate_exposures(
+        panel_eval, w_final[eval_mask], sim_cfg, name=f"smallcap_ml_{cfg.portfolio_allocator}"
+    )
     eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
     eq_lev = eq_res.portfolio["leverage"].to_numpy(dtype=np.float64)
     eq_open_lev = eq_res.portfolio["open_leverage"].to_numpy(dtype=np.float64)

@@ -36,6 +36,10 @@ from myquant.equities.models import (
     build_training_targets,
     train_smallcap_ml_ensemble,
 )
+from myquant.equities.portfolio_optimizer import (
+    build_covariance_l1_weights,
+    solve_covariance_l1_from_real_holdings,
+)
 from myquant.equities.strategy import (
     apply_regime_state_machine,
     build_buffered_topk_weights,
@@ -100,6 +104,7 @@ def load_account_state_csv(path: Path) -> dict[str, Any]:
             available_cash = float(cash_vals.iloc[0])
 
     hold_days: dict[str, int] = {}
+    current_weights: dict[str, float] = {}
     held_symbols: set[str] = set()
     for _, row in df.iterrows():
         sym = str(row["symbol"]).strip()
@@ -107,13 +112,17 @@ def load_account_state_csv(path: Path) -> dict[str, Any]:
             continue
         amt = float(pd.to_numeric(row.get("amount", 1.0), errors="coerce"))
         mv = float(pd.to_numeric(row.get("market_value", 1.0), errors="coerce"))
-        w = float(pd.to_numeric(row.get("current_weight", 1.0), errors="coerce"))
+        w = float(pd.to_numeric(row.get("current_weight", np.nan), errors="coerce"))
         if (np.isfinite(amt) and amt <= 0.0) and (np.isfinite(mv) and mv <= 0.0) and (np.isfinite(w) and w <= 1e-6):
             continue
         hd_raw = pd.to_numeric(row.get("hold_days", 1), errors="coerce")
         hd = max(1, int(round(float(hd_raw)))) if pd.notna(hd_raw) else 1
         hold_days[sym] = hd
         held_symbols.add(sym)
+        if np.isfinite(w) and w > 0.0:
+            current_weights[sym] = float(w)
+        elif np.isfinite(mv) and mv > 0.0 and np.isfinite(portfolio_value) and portfolio_value > 0.0:
+            current_weights[sym] = float(mv / portfolio_value)
 
     return {
         "path": str(path),
@@ -121,6 +130,7 @@ def load_account_state_csv(path: Path) -> dict[str, Any]:
         "portfolio_value": portfolio_value,
         "available_cash": available_cash,
         "hold_days": hold_days,
+        "current_weights": current_weights,
         "held_symbols": held_symbols,
         "is_cash_only": len(held_symbols) == 0,
     }
@@ -379,63 +389,127 @@ def generate_live_signals(
     live_st_excluded = 0
     live_st_arr = panel_data.get("is_st")
     tradable_last = univ.tradable_universe[-1].copy()
+    hold_mask_all = univ.base_liquid & (univ.mv_rank <= cfg.hold_mv_pct)
+    if cfg.exclude_yjyg_landmine:
+        hold_mask_all = hold_mask_all & (~univ.yjyg_landmine)
+    hold_last = hold_mask_all[-1].copy()
     if live_st_arr is not None and len(live_st_arr) == len(symbols):
         live_st_mask = np.asarray(live_st_arr, dtype=bool)
         live_st_excluded = int(np.sum(tradable_last & live_st_mask))
         tradable_last = tradable_last & (~live_st_mask)
+        hold_last = hold_last & (~live_st_mask)
         if verbose and live_st_excluded > 0:
             print(
                 f"[LIVE ST GUARD] Excluded {live_st_excluded} live ST/delisting symbol(s) from {dates[-1].date()} candidates.",
                 flush=True,
             )
 
+    effective_bear = in_bear & (~bear_fast_exit)
+    regime_budget = np.ones(n_t, dtype=np.float64)
+    regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
+    regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
+    regime_budget = np.where(effective_bear, 0.0, regime_budget)
+
     if acct_state is not None:
         selection_mode = "real_account_state"
-        w_last_raw = select_single_step_from_holdings(
-            score_smooth[-1],
-            tradable_last,
-            symbols,
-            sw_l1,
-            acct_state["hold_days"],
-            top_k=cfg.top_k,
-            sell_buffer_k=cfg.sell_buffer_k,
-            max_ind_weight=cfg.max_ind_weight,
-            min_hold_days=cfg.min_hold_days,
-        )
-        w_last_scaled = apply_regime_state_machine(
-            w_last_raw[np.newaxis, :],
-            in_bear[-1:],
-            april_mask=is_april[-1:],
-            april_scale=cfg.april_scale,
-            bear_fast_exit=bear_fast_exit[-1:],
-            frozen_liquidity=frozen_liq[-1:],
-            frozen_scale=cfg.liquidity_frozen_scale,
-        )
-        last_eq = w_last_scaled[0]
+        if cfg.portfolio_allocator == "cov_l1_convex":
+            last_eq = solve_covariance_l1_from_real_holdings(
+                score_smooth[-1],
+                ret,
+                traded,
+                tradable_last,
+                hold_last,
+                symbols,
+                sw_l1,
+                acct_state.get("current_weights", {}),
+                budget_cap=float(regime_budget[-1]),
+                max_stock_weight=cfg.max_stock_weight,
+                max_ind_weight=cfg.max_ind_weight,
+                risk_aversion=cfg.cov_risk_aversion,
+                turnover_penalty=cfg.cov_turnover_penalty,
+                vol_damping_beta=cfg.cov_vol_damping_beta,
+                cov_window=cfg.cov_window,
+                cov_shrinkage=cfg.cov_shrinkage,
+                candidate_pool_k=cfg.cov_candidate_pool_k,
+            )
+        else:
+            w_last_raw = select_single_step_from_holdings(
+                score_smooth[-1],
+                tradable_last,
+                symbols,
+                sw_l1,
+                acct_state["hold_days"],
+                top_k=cfg.top_k,
+                sell_buffer_k=cfg.sell_buffer_k,
+                max_ind_weight=cfg.max_ind_weight,
+                min_hold_days=cfg.min_hold_days,
+            )
+            w_last_scaled = apply_regime_state_machine(
+                w_last_raw[np.newaxis, :],
+                in_bear[-1:],
+                april_mask=is_april[-1:],
+                april_scale=cfg.april_scale,
+                bear_fast_exit=bear_fast_exit[-1:],
+                frozen_liquidity=frozen_liq[-1:],
+                frozen_scale=cfg.liquidity_frozen_scale,
+            )
+            last_eq = w_last_scaled[0]
     else:
         selection_mode = "replay_tail"
         tradable_tail = univ.tradable_universe[pred_start:].copy()
         tradable_tail[-1] = tradable_last
-        w_topk = build_buffered_topk_weights(
-            score_smooth[pred_start:],
-            tradable_tail,
-            sw_l1,
-            top_k=cfg.top_k,
-            sell_buffer_k=cfg.sell_buffer_k,
-            max_ind_weight=cfg.max_ind_weight,
-            min_hold_days=cfg.min_hold_days,
-            check_every=cfg.check_every,
-        )
-        w_tail = apply_regime_state_machine(
-            w_topk,
-            in_bear[pred_start:],
-            april_mask=is_april[pred_start:],
-            april_scale=cfg.april_scale,
-            bear_fast_exit=bear_fast_exit[pred_start:],
-            frozen_liquidity=frozen_liq[pred_start:],
-            frozen_scale=cfg.liquidity_frozen_scale,
-        )
-        last_eq = w_tail[-1]
+        if cfg.portfolio_allocator == "cov_l1_convex":
+            hold_tail = hold_mask_all[pred_start:].copy()
+            hold_tail[-1] = hold_last
+            # Pass full tail returns prefix so day pred_start has full trailing cov_window history
+            cov_pad = max(0, pred_start - cfg.cov_window)
+            score_pad = np.full((n_t - cov_pad, len(symbols)), np.nan, dtype=np.float64)
+            score_pad[pred_start - cov_pad :] = score_smooth[pred_start:]
+            entry_pad = np.zeros((n_t - cov_pad, len(symbols)), dtype=bool)
+            entry_pad[pred_start - cov_pad :] = tradable_tail
+            hold_pad = np.zeros((n_t - cov_pad, len(symbols)), dtype=bool)
+            hold_pad[pred_start - cov_pad :] = hold_tail
+            budget_pad = np.zeros(n_t - cov_pad, dtype=np.float64)
+            budget_pad[pred_start - cov_pad :] = regime_budget[pred_start:]
+            w_pad = build_covariance_l1_weights(
+                score_pad,
+                ret[cov_pad:],
+                traded[cov_pad:],
+                entry_pad,
+                hold_pad,
+                sw_l1,
+                risk_budget=budget_pad,
+                max_stock_weight=cfg.max_stock_weight,
+                max_ind_weight=cfg.max_ind_weight,
+                risk_aversion=cfg.cov_risk_aversion,
+                turnover_penalty=cfg.cov_turnover_penalty,
+                vol_damping_beta=cfg.cov_vol_damping_beta,
+                cov_window=cfg.cov_window,
+                cov_shrinkage=cfg.cov_shrinkage,
+                candidate_pool_k=cfg.cov_candidate_pool_k,
+            )
+            last_eq = w_pad[-1]
+        else:
+            w_topk = build_buffered_topk_weights(
+                score_smooth[pred_start:],
+                tradable_tail,
+                sw_l1,
+                top_k=cfg.top_k,
+                sell_buffer_k=cfg.sell_buffer_k,
+                max_ind_weight=cfg.max_ind_weight,
+                min_hold_days=cfg.min_hold_days,
+                check_every=cfg.check_every,
+            )
+            w_tail = apply_regime_state_machine(
+                w_topk,
+                in_bear[pred_start:],
+                april_mask=is_april[pred_start:],
+                april_scale=cfg.april_scale,
+                bear_fast_exit=bear_fast_exit[pred_start:],
+                frozen_liquidity=frozen_liq[pred_start:],
+                frozen_scale=cfg.liquidity_frozen_scale,
+            )
+            last_eq = w_tail[-1]
 
     _, sh_weights_all, _ = build_macro_shield(dates, cfg)
     last_sh = sh_weights_all.iloc[-1]
@@ -540,6 +614,7 @@ def generate_live_signals(
     summary = {
         "signal_date": sig_date_str,
         "regime": regime_label,
+        "portfolio_allocator": cfg.portfolio_allocator,
         "selection_mode": selection_mode,
         "effective_capital": round(effective_capital, 2),
         "requested_liquidity_mode": cfg.liquidity_regime_mode,
@@ -562,7 +637,8 @@ def generate_live_signals(
     if verbose:
         print("\n" + "=" * 96)
         print(
-            f"LIVE TARGET WEIGHTS | signal_date={sig_date_str} | regime={regime_label} | mode={selection_mode} | "
+            f"LIVE TARGET WEIGHTS | signal_date={sig_date_str} | regime={regime_label} | "
+            f"allocator={cfg.portfolio_allocator} | mode={selection_mode} | "
             f"capital={effective_capital:,.0f} | liq={effective_liq_mode} (margin_fresh={latest_margin_fresh}) | "
             f"{summary['elapsed_sec']}s"
         )
@@ -585,7 +661,9 @@ def generate_live_signals(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Fast daily live signal generator for the full 85f 3-tree A-share strategy.")
+    p = argparse.ArgumentParser(
+        description="Fast daily live signal generator for the 85f right-tail small-cap ML strategy."
+    )
     p.add_argument("--panel-path", type=Path, default=DEFAULT_PANEL_PATH)
     p.add_argument("--hetero-path", type=Path, default=DEFAULT_HETERO_PATH)
     p.add_argument("--extra-path", type=Path, default=DEFAULT_HETERO_EXTRA_PATH)
@@ -596,12 +674,18 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional `current_account_state.csv` exported by SuperMind `after_trading` for zero-drift sizing.",
     )
+    p.add_argument(
+        "--allocator",
+        choices=("cov_l1_convex", "buffered_topk"),
+        default="cov_l1_convex",
+        help="Portfolio allocator: cov_l1_convex (default champion) or buffered_topk (legacy equal-weight).",
+    )
     p.add_argument("--features", choices=("extended", "core"), default="extended")
     p.add_argument("--liquidity-mode", choices=("margin_open", "margin_lag1", "market_amount", "off"), default="margin_open")
     p.add_argument("--shield", choices=("domestic_plus_energy", "domestic_core", "bond_gold_trend"), default="domestic_plus_energy")
     p.add_argument("--shield-weighting", choices=("inv_vol", "ew"), default="inv_vol")
     p.add_argument("--tail-days", type=int, default=760, help="Recent trading days to load (default 760 ~ 3 yrs).")
-    p.add_argument("--score-days", type=int, default=65, help="Tail days to score for Top-K buffer continuity.")
+    p.add_argument("--score-days", type=int, default=65, help="Tail days to score for replay continuity.")
     p.add_argument("--n-seeds", type=int, default=4)
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--no-margin-fallback", action="store_true", help="Disable automatic fallback from margin_open to margin_lag1.")
@@ -617,6 +701,7 @@ def main() -> None:
         hetero_filename=args.hetero_path.name,
         hetero_extra_filename=args.extra_path.name,
         macro_etf_dir=args.etf_dir,
+        portfolio_allocator=args.allocator,
         feature_set=args.features,
         liquidity_regime_mode=args.liquidity_mode,
         shield_pool=args.shield,

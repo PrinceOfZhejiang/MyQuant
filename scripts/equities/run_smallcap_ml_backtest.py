@@ -55,6 +55,12 @@ def parse_args() -> argparse.Namespace:
         default="right_tail_extratrees",
         help="Model architecture (default: right_tail_extratrees 4-seed champion).",
     )
+    parser.add_argument(
+        "--allocator",
+        choices=("cov_l1_convex", "buffered_topk"),
+        default="cov_l1_convex",
+        help="Portfolio allocator (default: cov_l1_convex covariance-aware L1 convex QP).",
+    )
     parser.add_argument("--start", default="2018-01-01", help="Evaluation start date YYYY-MM-DD.")
     parser.add_argument("--end", default=None, help="Optional evaluation end date YYYY-MM-DD.")
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="Initial capital in RMB.")
@@ -97,7 +103,7 @@ def main() -> None:
     cfg = (
         SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
         if args.arch == "legacy_lowvol_three_tree"
-        else SmallCapMLConfig(**base_kwargs)
+        else SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
     )
     save_dir = None if args.no_save else args.save_dir
     res = run_smallcap_ml_backtest(cfg, save_dir=save_dir, verbose=True)

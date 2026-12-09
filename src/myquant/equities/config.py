@@ -11,6 +11,7 @@ from myquant.core.utils import PROJECT_ROOT
 FeatureSet = Literal["core", "extended"]
 ModelArchitecture = Literal["right_tail_extratrees", "legacy_lowvol_three_tree"]
 TargetMode = Literal["industry_residual", "beta_ind_residual"]
+PortfolioAllocator = Literal["cov_l1_convex", "buffered_topk"]
 LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
 ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend"]
 ShieldExecution = Literal["market_open", "tr_nav"]
@@ -81,7 +82,18 @@ class SmallCapMLConfig:
     et_lambda_l2: float = 300.0
     et_n_rounds: int = 110
 
-    # Daily buffered top-K portfolio construction
+    # Portfolio construction: default covariance-aware L1 convex QP (or legacy buffered equal-weight Top-K)
+    portfolio_allocator: PortfolioAllocator = "cov_l1_convex"
+    max_stock_weight: float = 0.08
+    cov_vol_damping_beta: float = 0.50
+    cov_risk_aversion: float = 1.60
+    cov_turnover_penalty: float = 0.0105
+    cov_shrinkage: float = 0.35
+    cov_window: int = 60
+    cov_candidate_pool_k: int = 65
+    hold_mv_pct: float = 0.60
+
+    # Legacy daily buffered top-K portfolio parameters (used when portfolio_allocator == "buffered_topk")
     top_k: int = 20
     sell_buffer_k: int = 120
     min_hold_days: int = 10
@@ -139,6 +151,20 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported model_architecture: {self.model_architecture}")
         if self.target_mode not in ("industry_residual", "beta_ind_residual"):
             raise ValueError(f"Unsupported target_mode: {self.target_mode}")
+        if self.portfolio_allocator not in ("cov_l1_convex", "buffered_topk"):
+            raise ValueError(f"Unsupported portfolio_allocator: {self.portfolio_allocator}")
+        if not (0.0 < self.max_stock_weight <= 1.0):
+            raise ValueError("max_stock_weight must lie in (0, 1]")
+        if not (0.0 <= self.cov_vol_damping_beta <= 1.0):
+            raise ValueError("cov_vol_damping_beta must lie in [0, 1]")
+        if self.cov_risk_aversion <= 0.0 or self.cov_turnover_penalty < 0.0:
+            raise ValueError("cov_risk_aversion must be > 0 and cov_turnover_penalty >= 0")
+        if not (0.0 <= self.cov_shrinkage <= 1.0):
+            raise ValueError("cov_shrinkage must lie in [0, 1]")
+        if self.cov_window < 10 or self.cov_candidate_pool_k < 5:
+            raise ValueError("cov_window must be >= 10 and cov_candidate_pool_k >= 5")
+        if not (self.smallcap_mv_pct <= self.hold_mv_pct <= 1.0):
+            raise ValueError("hold_mv_pct must lie in [smallcap_mv_pct, 1]")
         if self.target_clip_low >= self.target_clip_high:
             raise ValueError("target_clip_low must be strictly less than target_clip_high")
         if abs((self.right_tail_reg_weight + self.right_tail_cls_weight) - 1.0) > 1e-6:
@@ -187,11 +213,19 @@ class SmallCapMLConfig:
             raise ValueError("shield_rebal_weeks must be >= 1")
 
     @classmethod
+    def buffered_topk_baseline(cls, **overrides: object) -> SmallCapMLConfig:
+        """Construct the previous 4-seed right-tail ExtraTrees + buffered equal-weight Top-20 baseline."""
+        defaults: dict[str, object] = {"portfolio_allocator": "buffered_topk"}
+        defaults.update(overrides)
+        return cls(**defaults)  # type: ignore[arg-type]
+
+    @classmethod
     def legacy_lowvol_baseline(cls, **overrides: object) -> SmallCapMLConfig:
-        """Construct the previous 2-seed beta+industry-neutral 3-tree low-vol baseline config."""
+        """Construct the earlier 2-seed beta+industry-neutral 3-tree low-vol Top-20 baseline config."""
         defaults: dict[str, object] = {
             "model_architecture": "legacy_lowvol_three_tree",
             "target_mode": "beta_ind_residual",
+            "portfolio_allocator": "buffered_topk",
             "target_clip_low": -0.20,
             "target_clip_high": 0.30,
             "use_vol_scaled_target": True,

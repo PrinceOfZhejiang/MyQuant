@@ -46,11 +46,12 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         n_seeds=args.n_seeds,
         num_threads=args.num_threads,
     )
-    cfg = (
-        SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
-        if args.strategy == "smallcap_ml_legacy"
-        else SmallCapMLConfig(**base_kwargs)
-    )
+    if args.strategy == "smallcap_ml_legacy":
+        cfg = SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
+    elif args.strategy == "smallcap_ml_topk":
+        cfg = SmallCapMLConfig.buffered_topk_baseline(**base_kwargs)
+    else:
+        cfg = SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
     res = run_smallcap_ml_backtest(cfg, save_dir=None, verbose=True)
 
     weights_path = args.output_dir / f"{args.strategy}_goldminer_weights.csv"
@@ -74,6 +75,11 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         "strategy": args.strategy,
         "config": {
             "model_architecture": cfg.model_architecture,
+            "portfolio_allocator": cfg.portfolio_allocator,
+            "max_stock_weight": cfg.max_stock_weight,
+            "cov_vol_damping_beta": cfg.cov_vol_damping_beta,
+            "cov_risk_aversion": cfg.cov_risk_aversion,
+            "cov_turnover_penalty": cfg.cov_turnover_penalty,
             "target_mode": cfg.target_mode,
             "horizons": list(cfg.horizons),
             "eval_start": cfg.eval_start,
@@ -114,7 +120,10 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
     summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print("=" * 95)
-    print(f"GOLDMINER BACKTEST EXPORT COMPLETE | strategy={args.strategy} ({cfg.model_architecture})")
+    print(
+        f"GOLDMINER BACKTEST EXPORT COMPLETE | strategy={args.strategy} "
+        f"({cfg.model_architecture} / {cfg.portfolio_allocator})"
+    )
     print("=" * 95)
     print(f"Weights CSV  : {weights_path} ({len(weights_df):,} rows, {len(exec_dates)} trading days)")
     print(f"Nav CSV      : {nav_path}")
@@ -130,6 +139,7 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
 
 STRATEGY_REGISTRY: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
     "smallcap_ml": _run_smallcap_ml_export,
+    "smallcap_ml_topk": _run_smallcap_ml_export,
     "smallcap_ml_legacy": _run_smallcap_ml_export,
 }
 
@@ -143,6 +153,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=tuple(sorted(STRATEGY_REGISTRY.keys())),
         default="smallcap_ml",
         help="Registered strategy name to backtest and export.",
+    )
+    parser.add_argument(
+        "--allocator",
+        choices=("cov_l1_convex", "buffered_topk"),
+        default="cov_l1_convex",
+        help="Portfolio allocator for smallcap_ml (default: cov_l1_convex).",
     )
     parser.add_argument("--equity-data-dir", type=Path, default=DEFAULT_EQUITY_DATA_DIR)
     parser.add_argument("--macro-etf-dir", type=Path, default=DEFAULT_MACRO_ETF_DIR)
