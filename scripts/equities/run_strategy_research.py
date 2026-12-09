@@ -38,9 +38,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--suite",
-        choices=("diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"),
+        choices=(
+            "diagnostics",
+            "models",
+            "ablations",
+            "strategies",
+            "trinity",
+            "relay",
+            "profit_exit",
+            "upside_model",
+            "signoff",
+            "continuous_portfolio",
+            "full",
+        ),
         default="full",
-        help="Research suite to execute (default: full -> Round-6 Champion Sign-Off & Shield De-Bubbling Audit).",
+        help="Research suite to execute (default: full -> Round-7 Continuous Portfolio Control Lab).",
     )
     parser.add_argument(
         "--models",

@@ -81,7 +81,7 @@ class TestChampionSignOffResearchLab(unittest.TestCase):
                 n_seeds=1,
                 num_threads=2,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="signoff", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["champion_signoff_lab"])
             so = report["champion_signoff_lab"]
             self.assertEqual(len(so["champion_scorecard"]), 7)

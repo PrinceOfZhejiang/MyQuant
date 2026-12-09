@@ -75,6 +75,7 @@ from myquant.equities.alternative_strategies import (
     run_alternative_strategies_lab,
 )
 from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
+from myquant.equities.continuous_portfolio_research import run_continuous_portfolio_research_lab
 from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
@@ -82,7 +83,17 @@ from myquant.equities.universe import CausalUniverseMasks, build_causal_liquid_u
 from myquant.equities.upside_model_research import run_upside_model_research_lab
 
 ResearchSuite = Literal[
-    "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"
+    "diagnostics",
+    "models",
+    "ablations",
+    "strategies",
+    "trinity",
+    "relay",
+    "profit_exit",
+    "upside_model",
+    "signoff",
+    "continuous_portfolio",
+    "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
 
@@ -3155,6 +3166,51 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(signoff.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
+    cont = report.get("continuous_portfolio_lab")
+    if cont:
+        cm = cont.get("meta", {})
+        lines.append("## 1. Continuous Portfolio Control Ablation Ladder (IS <= 2022 | Blind OOS >= 2023)")
+        lines.append(
+            f"- is_selected_champion: `{cm.get('is_selected_champion')}` | "
+            f"variants: `{cm.get('n_ablation_variants')}` | "
+            f"rt_seeds: `{cm.get('rt_seeds')}` | def_seeds: `{cm.get('def_seeds')}` | "
+            f"plateau_checks: `{cm.get('n_plateau_checks')}`"
+        )
+        lines.append(_df_to_markdown_table(cont.get("ablation_ladder", [])))
+        lines.append("")
+
+        lines.append("## 2. Rigidity & Factor-Crowding Forensic Audit (Pairwise Corr, PC1 Share, Cliff Switches)")
+        lines.append(_df_to_markdown_table(cont.get("portfolio_structure_audit", [])))
+        lines.append("")
+
+        lines.append("## 3. Trade-Level Payoff Profile (Holding Days, Payoff Ratio, Big-Winner Capture)")
+        lines.append(_df_to_markdown_table(cont.get("trade_profit_profiles", [])))
+        lines.append("")
+
+        lines.append("## 4. Standalone Macro ETF Shield Comparison (Prod Top-2 vs Smooth Continuous)")
+        lines.append(_df_to_markdown_table(cont.get("shield_comparison", [])))
+        lines.append("")
+
+        lines.append("## 5. IS-Selected Champion Blind OOS Stress Showdown (8 bps vs 20 bps, Shield & 0% Cash)")
+        lines.append(_df_to_markdown_table(cont.get("stress_showdown", [])))
+        lines.append("")
+
+        lines.append("## 6. Parameter Neighborhood Plateau Audit (Around IS-Selected Champion)")
+        lines.append(_df_to_markdown_table(cont.get("plateau_audit", [])))
+        lines.append("")
+
+        lines.append("## 7. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% & Max Drawdown%)")
+        lines.append(_df_to_markdown_table(cont.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 8. Calendar-Year Returns Comparison (With Macro Shield)")
+        lines.append(_df_to_markdown_table(cont.get("yearly_returns_with_shield", [])))
+        lines.append("")
+
+        lines.append("## 9. Calendar-Year Returns Comparison (Pure Equity Leg Only, 0% Idle Cash)")
+        lines.append(_df_to_markdown_table(cont.get("yearly_returns_zero_cash", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3184,7 +3240,17 @@ def run_strategy_research(
 ) -> dict[str, Any]:
     """Run modular strategy exploration, diagnostics, and optimization; emit AI handoff bundle."""
     if suite not in (
-        "diagnostics", "models", "ablations", "strategies", "trinity", "relay", "profit_exit", "upside_model", "signoff", "full"
+        "diagnostics",
+        "models",
+        "ablations",
+        "strategies",
+        "trinity",
+        "relay",
+        "profit_exit",
+        "upside_model",
+        "signoff",
+        "continuous_portfolio",
+        "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
 
@@ -3196,9 +3262,80 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_signoff = (suite == "signoff") or (
+    run_continuous = (suite == "continuous_portfolio") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_continuous:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-7 Continuous Portfolio Control Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        cont_res = run_continuous_portfolio_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_cont: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "continuous_portfolio_lab": True,
+                "primary_model": "right_tail_extratrees_plus_lowvol_defense",
+                "primary_model_n_seeds": int(cont_res["meta"]["rt_seeds"]),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "continuous_portfolio_lab": cont_res,
+        }
+        pd.DataFrame(cont_res["ablation_ladder"]).to_csv(out_dir / "continuous_ablation_ladder.csv", index=False)
+        pd.DataFrame(cont_res["portfolio_structure_audit"]).to_csv(
+            out_dir / "continuous_portfolio_structure.csv", index=False
+        )
+        pd.DataFrame(cont_res["trade_profit_profiles"]).to_csv(out_dir / "continuous_trade_profiles.csv", index=False)
+        pd.DataFrame(cont_res["shield_comparison"]).to_csv(out_dir / "continuous_shield_comparison.csv", index=False)
+        pd.DataFrame(cont_res["stress_showdown"]).to_csv(out_dir / "continuous_stress_showdown.csv", index=False)
+        pd.DataFrame(cont_res["plateau_audit"]).to_csv(out_dir / "continuous_plateau_audit.csv", index=False)
+        pd.DataFrame(cont_res["crisis_window_audit"]).to_csv(out_dir / "continuous_crisis_windows.csv", index=False)
+        pd.DataFrame(cont_res["yearly_returns_with_shield"]).to_csv(
+            out_dir / "continuous_yearly_with_shield.csv", index=False
+        )
+        pd.DataFrame(cont_res["yearly_returns_zero_cash"]).to_csv(
+            out_dir / "continuous_yearly_zero_cash.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_cont, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_cont)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Continuous Portfolio Control Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_cont
+
+    run_signoff = suite == "signoff"
     if run_signoff:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
