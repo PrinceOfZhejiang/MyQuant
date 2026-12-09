@@ -51,10 +51,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "continuous_portfolio",
             "denoising",
             "hetero_signoff",
+            "capacity_scaling",
             "full",
         ),
         default="full",
-        help="Research suite to execute (default: full -> Round-11 Heterogeneous Denoising & Uncertainty Sign-Off Lab).",
+        help="Research suite to execute (default: full -> Round-12 Institutional Capacity & Nonlinear Impact Lab).",
     )
     parser.add_argument(
         "--models",

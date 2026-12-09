@@ -143,7 +143,7 @@ class TestHeteroDenoisingSignOffLab(unittest.TestCase):
                 lgbm_n_rounds=10,
                 lgbm_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="hetero_signoff", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["hetero_signoff_lab"])
             hs = report["hetero_signoff_lab"]
             self.assertEqual(hs["meta"]["round"], 11)

@@ -74,6 +74,7 @@ from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_MAP,
     run_alternative_strategies_lab,
 )
+from myquant.equities.capacity_scaling_research import run_capacity_scaling_research_lab
 from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
 from myquant.equities.continuous_portfolio_research import run_continuous_portfolio_research_lab
 from myquant.equities.denoising_research import run_denoising_research_lab
@@ -97,6 +98,7 @@ ResearchSuite = Literal[
     "continuous_portfolio",
     "denoising",
     "hetero_signoff",
+    "capacity_scaling",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3321,6 +3323,49 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(hs.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
+    cap = report.get("capacity_scaling_lab")
+    if cap:
+        cm = cap.get("meta", {})
+        lines.append("## 1. Scaling Tiers Overview (Model IC10 & Unconstrained 1M Baseline)")
+        lines.append(
+            f"- tiers: `{cm.get('n_tiers')}` | seeds_per_family: `{cm.get('seeds_per_family')}` | "
+            f"normal_impact: `{cm.get('normal_impact_model')}` | harsh_impact: `{cm.get('harsh_impact_model')}`"
+        )
+        lines.append(_df_to_markdown_table(cap.get("tier_overview", [])))
+        lines.append("")
+
+        lines.append("## 2. Best-Tier Capacity Roadmap by Fixed AUM (1M -> 500M CNY, Normal TWAP vs Harsh Stress)")
+        lines.append(_df_to_markdown_table(cap.get("best_tier_roadmap", [])))
+        lines.append("")
+
+        lines.append("## 3. Constant-AUM Capacity Curves (Normal Institutional TWAP: base=8bps + 0.40*vol*sqrt(part), 5% ADV cap)")
+        lines.append(_df_to_markdown_table(cap.get("constant_aum_normal_curves", [])))
+        lines.append("")
+
+        lines.append("## 4. Constant-AUM Harsh Crowded Stress Grid (base=12bps + 0.70*vol*sqrt(part), 5% ADV cap)")
+        lines.append(_df_to_markdown_table(cap.get("constant_aum_harsh_stress", [])))
+        lines.append("")
+
+        lines.append("## 5. Execution Timing Reality Check (Next-Open Auction vs Intraday VWAP Proxy)")
+        lines.append(_df_to_markdown_table(cap.get("execution_timing_open_vs_vwap", [])))
+        lines.append("")
+
+        lines.append("## 6. 9-Year Compounding Account Trajectories (2018 -> 2026 under Nonlinear Impact)")
+        lines.append(_df_to_markdown_table(cap.get("compounding_trajectories", [])))
+        lines.append("")
+
+        lines.append("## 7. Historical Crisis & Policy Surge Windows (Representative Capacity Pairings)")
+        lines.append(_df_to_markdown_table(cap.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 8. Calendar-Year Returns Comparison (With Macro Shield)")
+        lines.append(_df_to_markdown_table(cap.get("yearly_returns_with_shield", [])))
+        lines.append("")
+
+        lines.append("## 9. Calendar-Year Returns Comparison (Pure Equity Leg Only, 0% Idle Cash)")
+        lines.append(_df_to_markdown_table(cap.get("yearly_returns_zero_cash", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3362,6 +3407,7 @@ def run_strategy_research(
         "continuous_portfolio",
         "denoising",
         "hetero_signoff",
+        "capacity_scaling",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3374,9 +3420,82 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_hetero_signoff = (suite == "hetero_signoff") or (
+    run_capacity = (suite == "capacity_scaling") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_capacity:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-12 Institutional Capacity & Nonlinear Impact Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        cap_res = run_capacity_scaling_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_cap: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "capacity_scaling_lab": True,
+                "primary_model": "right_tail_hetero_tree_capacity_tiers",
+                "primary_model_n_seeds": int(cap_res["meta"]["seeds_per_family"]),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "capacity_scaling_lab": cap_res,
+        }
+        pd.DataFrame(cap_res["tier_overview"]).to_csv(out_dir / "capacity_tier_overview.csv", index=False)
+        pd.DataFrame(cap_res["best_tier_roadmap"]).to_csv(out_dir / "capacity_best_tier_roadmap.csv", index=False)
+        pd.DataFrame(cap_res["constant_aum_normal_curves"]).to_csv(out_dir / "capacity_normal_curves.csv", index=False)
+        pd.DataFrame(cap_res["constant_aum_harsh_stress"]).to_csv(out_dir / "capacity_harsh_stress.csv", index=False)
+        pd.DataFrame(cap_res["execution_timing_open_vs_vwap"]).to_csv(
+            out_dir / "capacity_open_vs_vwap.csv", index=False
+        )
+        pd.DataFrame(cap_res["compounding_trajectories"]).to_csv(
+            out_dir / "capacity_compounding_trajectories.csv", index=False
+        )
+        pd.DataFrame(cap_res["crisis_window_audit"]).to_csv(out_dir / "capacity_crisis_windows.csv", index=False)
+        pd.DataFrame(cap_res["yearly_returns_with_shield"]).to_csv(
+            out_dir / "capacity_yearly_with_shield.csv", index=False
+        )
+        pd.DataFrame(cap_res["yearly_returns_zero_cash"]).to_csv(
+            out_dir / "capacity_yearly_zero_cash.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_cap, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_cap)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Capacity Scaling Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_cap
+
+    run_hetero_signoff = suite == "hetero_signoff"
     if run_hetero_signoff:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
