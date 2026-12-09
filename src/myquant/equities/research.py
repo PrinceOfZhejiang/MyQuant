@@ -76,6 +76,7 @@ from myquant.equities.alternative_strategies import (
 )
 from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
 from myquant.equities.continuous_portfolio_research import run_continuous_portfolio_research_lab
+from myquant.equities.denoising_research import run_denoising_research_lab
 from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
@@ -93,6 +94,7 @@ ResearchSuite = Literal[
     "upside_model",
     "signoff",
     "continuous_portfolio",
+    "denoising",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3224,6 +3226,50 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(cont.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
+    den = report.get("denoising_lab")
+    if den:
+        dm = den.get("meta", {})
+        lines.append("## 1. Zero-Lag Structural Denoising Ablation Scorecard (IS <= 2022 | Blind OOS >= 2023)")
+        lines.append(
+            f"- is_selected_champion: `{dm.get('is_selected_champion')}` | "
+            f"variants: `{dm.get('n_variants')}` | "
+            f"rt_seeds: `{dm.get('rt_seeds')}` | aux_seeds: `{dm.get('aux_seeds')}`"
+        )
+        lines.append(_df_to_markdown_table(den.get("ablation_ladder", [])))
+        lines.append("")
+
+        lines.append("## 2. Losing-Trade Microstructure Forensics (Production Champion Entry Buckets)")
+        lines.append(_df_to_markdown_table(den.get("losing_trade_forensics", [])))
+        lines.append("")
+
+        lines.append("## 3. 85-Feature Signal-to-Noise Audit (Top-12 True Alpha vs Bottom-12 Noisy/Decayed)")
+        lines.append(_df_to_markdown_table(den.get("feature_snr_audit", [])))
+        lines.append("")
+
+        lines.append("## 4. Portfolio Diversification & Factor-Crowding Audit (RMT vs LW Shrinkage)")
+        lines.append(_df_to_markdown_table(den.get("portfolio_structure_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Trade-Level Payoff Profile (Holding Days, Win Rate, Payoff Ratio, Big Winners)")
+        lines.append(_df_to_markdown_table(den.get("trade_profit_profiles", [])))
+        lines.append("")
+
+        lines.append("## 6. IS-Selected Denoised Champion Blind OOS Stress Showdown (8 bps vs 20 bps)")
+        lines.append(_df_to_markdown_table(den.get("stress_showdown", [])))
+        lines.append("")
+
+        lines.append("## 7. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% & Max Drawdown%)")
+        lines.append(_df_to_markdown_table(den.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 8. Calendar-Year Returns Comparison (With Macro Shield)")
+        lines.append(_df_to_markdown_table(den.get("yearly_returns_with_shield", [])))
+        lines.append("")
+
+        lines.append("## 9. Calendar-Year Returns Comparison (Pure Equity Leg Only, 0% Idle Cash)")
+        lines.append(_df_to_markdown_table(den.get("yearly_returns_zero_cash", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3263,6 +3309,7 @@ def run_strategy_research(
         "upside_model",
         "signoff",
         "continuous_portfolio",
+        "denoising",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3275,9 +3322,80 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_continuous = (suite == "continuous_portfolio") or (
+    run_denoising = (suite == "denoising") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_denoising:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-10 Zero-Lag Structural Denoising & Forensics Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        den_res = run_denoising_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_den: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "denoising_lab": True,
+                "primary_model": "right_tail_extratrees_cov_l1_denoised",
+                "primary_model_n_seeds": int(den_res["meta"]["rt_seeds"]),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "denoising_lab": den_res,
+        }
+        pd.DataFrame(den_res["ablation_ladder"]).to_csv(out_dir / "denoising_ablation_ladder.csv", index=False)
+        pd.DataFrame(den_res["losing_trade_forensics"]).to_csv(out_dir / "denoising_losing_forensics.csv", index=False)
+        pd.DataFrame(den_res["feature_snr_audit"]).to_csv(out_dir / "denoising_feature_snr.csv", index=False)
+        pd.DataFrame(den_res["portfolio_structure_audit"]).to_csv(
+            out_dir / "denoising_portfolio_structure.csv", index=False
+        )
+        pd.DataFrame(den_res["trade_profit_profiles"]).to_csv(out_dir / "denoising_trade_profiles.csv", index=False)
+        pd.DataFrame(den_res["stress_showdown"]).to_csv(out_dir / "denoising_stress_showdown.csv", index=False)
+        pd.DataFrame(den_res["crisis_window_audit"]).to_csv(out_dir / "denoising_crisis_windows.csv", index=False)
+        pd.DataFrame(den_res["yearly_returns_with_shield"]).to_csv(
+            out_dir / "denoising_yearly_with_shield.csv", index=False
+        )
+        pd.DataFrame(den_res["yearly_returns_zero_cash"]).to_csv(
+            out_dir / "denoising_yearly_zero_cash.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_den, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_den)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Denoising Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_den
+
+    run_continuous = suite == "continuous_portfolio"
     if run_continuous:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
