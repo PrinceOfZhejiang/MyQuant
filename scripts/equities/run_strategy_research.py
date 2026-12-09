@@ -94,11 +94,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=DEFAULT_MACRO_ETF_DIR,
     )
-    parser.add_argument("--eval-start", default="2018-01-01", help="Evaluation start date YYYY-MM-DD.")
-    parser.add_argument("--eval-end", default=None, help="Optional evaluation end date YYYY-MM-DD.")
-    parser.add_argument("--is-end", default="2022-12-31", help="In-sample cutoff date YYYY-MM-DD.")
-    parser.add_argument("--n-seeds", type=int, default=1, help="Random seeds per LightGBM refit (default: 1).")
-    parser.add_argument("--num-threads", type=int, default=4, help="LightGBM CPU worker threads (default: 4).")
+    defaults = SmallCapMLConfig()
+    parser.add_argument(
+        "--eval-start",
+        default=defaults.eval_start,
+        help=f"Evaluation start date YYYY-MM-DD (default: {defaults.eval_start}).",
+    )
+    parser.add_argument("--eval-end", default=defaults.eval_end, help="Optional evaluation end date YYYY-MM-DD.")
+    parser.add_argument(
+        "--is-end",
+        default=defaults.is_end,
+        help=f"In-sample cutoff date YYYY-MM-DD (default: {defaults.is_end}).",
+    )
+    parser.add_argument(
+        "--n-seeds",
+        type=int,
+        default=defaults.n_seeds,
+        help=f"Random seeds per LightGBM refit (default: {defaults.n_seeds}, synced with SmallCapMLConfig).",
+    )
+    parser.add_argument(
+        "--num-threads",
+        type=int,
+        default=defaults.num_threads,
+        help=f"LightGBM CPU worker threads (default: {defaults.num_threads}).",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,

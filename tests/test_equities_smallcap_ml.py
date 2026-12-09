@@ -2966,6 +2966,50 @@ class TestCovarianceL1ProductionUpgrade(unittest.TestCase):
         self.assertIn("smallcap_ml_topk", gm_mod.STRATEGY_REGISTRY)
         self.assertIn("smallcap_ml_legacy", gm_mod.STRATEGY_REGISTRY)
 
+    def test_kaggle_notebooks_have_no_hardcoded_strategy_overrides(self) -> None:
+        import importlib.util
+        import json
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        res_spec = importlib.util.spec_from_file_location(
+            "run_strategy_research_cli_test",
+            root / "scripts" / "equities" / "run_strategy_research.py",
+        )
+        res_mod = importlib.util.module_from_spec(res_spec)
+        assert res_spec is not None and res_spec.loader is not None
+        res_spec.loader.exec_module(res_mod)
+        res_args = res_mod.parse_args([])
+        cfg_default = SmallCapMLConfig()
+        self.assertEqual(res_args.n_seeds, cfg_default.n_seeds)
+        self.assertEqual(res_args.eval_start, cfg_default.eval_start)
+        self.assertEqual(res_args.is_end, cfg_default.is_end)
+
+        forbidden_assignments = (
+            "N_SEEDS =",
+            "RUN_SUITE =",
+            "MODELS =",
+            "ABLATIONS =",
+            "EVAL_START =",
+            "IS_END =",
+            "SHIELD =",
+            "LIQUIDITY_MODE =",
+            "SLIPPAGE_BPS =",
+        )
+        for nb_name in (
+            "kaggle_strategy_research.ipynb",
+            "kaggle_goldminer_backtest_export.ipynb",
+            "kaggle_daily_full_pipeline.ipynb",
+        ):
+            nb_data = json.loads((root / "notebooks" / nb_name).read_text(encoding="utf-8"))
+            code_src = "\n".join(
+                "".join(c.get("source", []))
+                for c in nb_data.get("cells", [])
+                if c.get("cell_type") == "code"
+            )
+            for forbidden in forbidden_assignments:
+                self.assertNotIn(forbidden, code_src, f"{nb_name} must not hardcode `{forbidden}`")
+
 
 if __name__ == "__main__":
     unittest.main()
