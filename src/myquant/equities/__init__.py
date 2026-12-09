@@ -107,6 +107,7 @@ from myquant.equities.research import (
 )
 from myquant.equities.strategy import (
     SmallCapMLResult,
+    apply_entry_chase_guard,
     apply_regime_state_machine,
     build_buffered_topk_weights,
     cache_to_market_panel,
@@ -165,6 +166,7 @@ __all__ = [
     "SmallCapMLConfig",
     "SmallCapMLResult",
     "TargetMode",
+    "apply_entry_chase_guard",
     "apply_regime_state_machine",
     "build_a_share_catalog",
     "build_a_share_delisted",

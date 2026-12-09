@@ -1,9 +1,9 @@
-"""Fast live daily signal generator for the full 85-feature 3-tree A-share small-cap ML strategy.
+"""Fast live daily signal generator for the China A-share small-cap ML strategy.
 
-Uses the exact production feature pipeline, regularized 3-tree Probit ensemble, liquidity &
-2-day bear-exit state machine, Top-20 / 10d buffered portfolio, and weekly pure-domestic
-Inverse-Vol macro ETF shield on the recent ~3-year tail (`tail_days = 760`) so a full live
-run finishes in ~30-60s (<1.5 GB RAM) with exact parity vs the full-history backtest.
+Uses the exact production feature pipeline, right-tail heterogeneous tree ensemble
+(65% 4-seed ExtraTrees + 35% 2-seed Regularized LGBM), causal 5d chase-surge new-entry guard,
+covariance-aware L1 convex QP allocator, liquidity & 2-day bear-exit state machine, and weekly
+pure-domestic Inverse-Vol macro ETF shield on the recent ~3-year tail (`tail_days = 760`).
 
 Outputs `latest_target_weights.csv` for automated `gmtrade` execution or SuperMind upload.
 """
@@ -41,6 +41,7 @@ from myquant.equities.portfolio_optimizer import (
     solve_covariance_l1_from_real_holdings,
 )
 from myquant.equities.strategy import (
+    apply_entry_chase_guard,
     apply_regime_state_machine,
     build_buffered_topk_weights,
 )
@@ -389,6 +390,13 @@ def generate_live_signals(
     live_st_excluded = 0
     live_st_arr = panel_data.get("is_st")
     tradable_last = univ.tradable_universe[-1].copy()
+    entry_mask_all = (
+        apply_entry_chase_guard(univ.tradable_universe, close_p, traded, max_entry_ret5=cfg.max_entry_ret5)
+        if cfg.portfolio_allocator == "cov_l1_convex"
+        else univ.tradable_universe
+    )
+    chase_guard_excluded = int(np.sum(univ.tradable_universe[-1] & (~entry_mask_all[-1])))
+    entry_last = entry_mask_all[-1].copy()
     hold_mask_all = univ.base_liquid & (univ.mv_rank <= cfg.hold_mv_pct)
     if cfg.exclude_yjyg_landmine:
         hold_mask_all = hold_mask_all & (~univ.yjyg_landmine)
@@ -397,12 +405,19 @@ def generate_live_signals(
         live_st_mask = np.asarray(live_st_arr, dtype=bool)
         live_st_excluded = int(np.sum(tradable_last & live_st_mask))
         tradable_last = tradable_last & (~live_st_mask)
+        entry_last = entry_last & (~live_st_mask)
         hold_last = hold_last & (~live_st_mask)
         if verbose and live_st_excluded > 0:
             print(
                 f"[LIVE ST GUARD] Excluded {live_st_excluded} live ST/delisting symbol(s) from {dates[-1].date()} candidates.",
                 flush=True,
             )
+    if verbose and chase_guard_excluded > 0:
+        print(
+            f"[CHASE GUARD] Blocked {chase_guard_excluded} new-entry candidate(s) with 5d return > "
+            f"{cfg.max_entry_ret5:.0%} on {dates[-1].date()} (existing holdings unaffected).",
+            flush=True,
+        )
 
     effective_bear = in_bear & (~bear_fast_exit)
     regime_budget = np.ones(n_t, dtype=np.float64)
@@ -417,7 +432,7 @@ def generate_live_signals(
                 score_smooth[-1],
                 ret,
                 traded,
-                tradable_last,
+                entry_last,
                 hold_last,
                 symbols,
                 sw_l1,
@@ -459,6 +474,8 @@ def generate_live_signals(
         tradable_tail = univ.tradable_universe[pred_start:].copy()
         tradable_tail[-1] = tradable_last
         if cfg.portfolio_allocator == "cov_l1_convex":
+            entry_tail = entry_mask_all[pred_start:].copy()
+            entry_tail[-1] = entry_last
             hold_tail = hold_mask_all[pred_start:].copy()
             hold_tail[-1] = hold_last
             # Pass full tail returns prefix so day pred_start has full trailing cov_window history
@@ -466,7 +483,7 @@ def generate_live_signals(
             score_pad = np.full((n_t - cov_pad, len(symbols)), np.nan, dtype=np.float64)
             score_pad[pred_start - cov_pad :] = score_smooth[pred_start:]
             entry_pad = np.zeros((n_t - cov_pad, len(symbols)), dtype=bool)
-            entry_pad[pred_start - cov_pad :] = tradable_tail
+            entry_pad[pred_start - cov_pad :] = entry_tail
             hold_pad = np.zeros((n_t - cov_pad, len(symbols)), dtype=bool)
             hold_pad[pred_start - cov_pad :] = hold_tail
             budget_pad = np.zeros(n_t - cov_pad, dtype=np.float64)
@@ -614,6 +631,9 @@ def generate_live_signals(
     summary = {
         "signal_date": sig_date_str,
         "regime": regime_label,
+        "model_architecture": cfg.model_architecture,
+        "hetero_lgbm_weight": cfg.hetero_lgbm_weight if cfg.model_architecture == "right_tail_hetero_tree" else 0.0,
+        "max_entry_ret5": cfg.max_entry_ret5,
         "portfolio_allocator": cfg.portfolio_allocator,
         "selection_mode": selection_mode,
         "effective_capital": round(effective_capital, 2),
@@ -624,6 +644,7 @@ def generate_live_signals(
         "shield_weight_sum": round(idle_cash, 4),
         "n_positions": int(len(out_df)),
         "live_st_excluded": live_st_excluded,
+        "chase_guard_excluded": chase_guard_excluded,
         "liquidity_warnings": liq_warnings,
         "diff_vs_account": diff_vs_account,
         "diff_vs_prev_csv": diff_info,
@@ -638,7 +659,7 @@ def generate_live_signals(
         print("\n" + "=" * 96)
         print(
             f"LIVE TARGET WEIGHTS | signal_date={sig_date_str} | regime={regime_label} | "
-            f"allocator={cfg.portfolio_allocator} | mode={selection_mode} | "
+            f"arch={cfg.model_architecture} | allocator={cfg.portfolio_allocator} | mode={selection_mode} | "
             f"capital={effective_capital:,.0f} | liq={effective_liq_mode} (margin_fresh={latest_margin_fresh}) | "
             f"{summary['elapsed_sec']}s"
         )
@@ -660,9 +681,9 @@ def generate_live_signals(
     return out_df, summary
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Fast daily live signal generator for the 85f right-tail small-cap ML strategy."
+        description="Fast daily live signal generator for the 85f right-tail heterogeneous small-cap ML strategy."
     )
     p.add_argument("--panel-path", type=Path, default=DEFAULT_PANEL_PATH)
     p.add_argument("--hetero-path", type=Path, default=DEFAULT_HETERO_PATH)
@@ -673,6 +694,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional `current_account_state.csv` exported by SuperMind `after_trading` for zero-drift sizing.",
+    )
+    p.add_argument(
+        "--arch",
+        choices=("right_tail_hetero_tree", "right_tail_extratrees", "legacy_lowvol_three_tree"),
+        default="right_tail_hetero_tree",
+        help="Model architecture (default: right_tail_hetero_tree 65% ET + 35% LGBM).",
     )
     p.add_argument(
         "--allocator",
@@ -690,18 +717,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--no-margin-fallback", action="store_true", help="Disable automatic fallback from margin_open to margin_lag1.")
     p.add_argument("--output-dir", type=Path, default=DEFAULT_EQUITY_OUTPUT_DIR)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main() -> None:
     args = parse_args()
-    cfg = SmallCapMLConfig(
+    base_kwargs = dict(
         equity_data_dir=args.panel_path.parent,
         panel_filename=args.panel_path.name,
         hetero_filename=args.hetero_path.name,
         hetero_extra_filename=args.extra_path.name,
         macro_etf_dir=args.etf_dir,
-        portfolio_allocator=args.allocator,
         feature_set=args.features,
         liquidity_regime_mode=args.liquidity_mode,
         shield_pool=args.shield,
@@ -709,6 +735,12 @@ def main() -> None:
         n_seeds=args.n_seeds,
         num_threads=args.num_threads,
     )
+    if args.arch == "legacy_lowvol_three_tree":
+        cfg = SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
+    elif args.arch == "right_tail_extratrees":
+        cfg = SmallCapMLConfig.single_extratrees_baseline(portfolio_allocator=args.allocator, **base_kwargs)
+    else:
+        cfg = SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
     generate_live_signals(
         cfg,
         output_dir=args.output_dir,

@@ -596,6 +596,7 @@ def run_walkforward_right_tail_extratrees(
     lambda_l2: float = 300.0,
     n_rounds: int = 110,
     n_seeds: int = 4,
+    extra_trees: bool = True,
     num_threads: int = 4,
     predict_start_idx: int = 0,
     min_train_end: int = 160,
@@ -605,10 +606,10 @@ def run_walkforward_right_tail_extratrees(
     tag: str = "right_tail_extratrees",
     verbose: bool = True,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Train walk-forward dual-head right-tail ExtraTrees (L2 regression + raw-return Top-15%/Bottom-20%).
+    """Train walk-forward dual-head right-tail GBDT/ExtraTrees (L2 regression + Top-15%/Bottom-20%).
 
     Shares a single constructed LightGBM Dataset per refit/horizon across regression and binary
-    heads, cutting memory overhead while matching Round-6 sign-off predictions bit-for-bit.
+    heads, cutting memory overhead while matching Round-6/10/11 sign-off predictions bit-for-bit.
     """
     n_t, n_s, _ = X_stack.shape
     horizons = tuple(targets.keys())
@@ -628,7 +629,7 @@ def run_walkforward_right_tail_extratrees(
         "lambda_l1": 2.0,
         "lambda_l2": lambda_l2,
         "max_bin": 63,
-        "extra_trees": True,
+        "extra_trees": bool(extra_trees),
         "num_threads": num_threads,
         "verbose": -1,
         "deterministic": True,
@@ -739,15 +740,17 @@ def train_smallcap_ml_ensemble(
     lgbm_ff = 0.45 if cfg.feature_set == "extended" else 0.50
     et_ff = 0.35 if cfg.feature_set == "extended" else 0.40
 
-    if cfg.model_architecture == "right_tail_extratrees":
+    if cfg.model_architecture in ("right_tail_hetero_tree", "right_tail_extratrees"):
+        is_hetero = (cfg.model_architecture == "right_tail_hetero_tree") and (cfg.hetero_lgbm_weight > 0.0)
+        total_steps = 2 if is_hetero else 1
         if verbose:
             print(
-                f"[1/1] Training right_tail_extratrees ({cfg.n_seeds} seeds, horizons={cfg.horizons}, "
+                f"[1/{total_steps}] Training right_tail_extratrees ({cfg.n_seeds} seeds, horizons={cfg.horizons}, "
                 f"target={cfg.target_mode}, clip=[{cfg.target_clip_low:.2f}, {cfg.target_clip_high:.2f}], "
                 f"w_bot={cfg.asym_bot_weight:.2f})...",
                 flush=True,
             )
-        p_reg, p_cls = run_walkforward_right_tail_extratrees(
+        p_reg_et, p_cls_et = run_walkforward_right_tail_extratrees(
             X_features,
             sc40_mask,
             sc40_mask,
@@ -767,31 +770,93 @@ def train_smallcap_ml_ensemble(
             lambda_l2=cfg.et_lambda_l2,
             n_rounds=cfg.et_n_rounds,
             n_seeds=cfg.n_seeds,
+            extra_trees=True,
             num_threads=cfg.num_threads,
             predict_start_idx=predict_start_idx,
+            seed_offset=907,
             tag="right_tail_extratrees",
             verbose=verbose,
         )
-        sc_et = combine_gbdt_horizons(
-            p_reg, sc40_mask, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights, objs=("l2_raw",)
+        sc_et_reg = combine_gbdt_horizons(
+            p_reg_et, sc40_mask, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights, objs=("l2_raw",)
         )
-        sc_cls = combine_asymmetric_classifier_horizons(
-            p_cls,
+        sc_et_cls = combine_asymmetric_classifier_horizons(
+            p_cls_et,
             sc40_mask,
             w_bot=cfg.asym_bot_weight,
             horizons=cfg.horizons,
             horizon_weights=cfg.horizon_weights,
         )
-        del p_reg, p_cls
+        del p_reg_et, p_cls_et
         gc.collect()
 
-        sc_ensemble = (
-            cfg.right_tail_reg_weight * probit_rank_score(sc_et, sc40_mask)
-            + cfg.right_tail_cls_weight * probit_rank_score(sc_cls, sc40_mask)
+        sc_et_probit = (
+            cfg.right_tail_reg_weight * probit_rank_score(sc_et_reg, sc40_mask)
+            + cfg.right_tail_cls_weight * probit_rank_score(sc_et_cls, sc40_mask)
         )
+        if not is_hetero:
+            return {
+                "extratrees_regression": sc_et_reg,
+                "extratrees_asymmetric_classifier": sc_et_cls,
+                "probit_ensemble": sc_et_probit,
+            }
+
+        eff_lgbm_seeds = min(int(cfg.n_seeds), int(cfg.hetero_lgbm_n_seeds))
+        if verbose:
+            print(
+                f"[2/2] Training same-target regularized right_tail_lgbm ({eff_lgbm_seeds} seeds, "
+                f"blend_w={cfg.hetero_lgbm_weight:.2f})...",
+                flush=True,
+            )
+        p_reg_lg, p_cls_lg = run_walkforward_right_tail_extratrees(
+            X_features,
+            sc40_mask,
+            sc40_mask,
+            targets,
+            vol20,
+            dates,
+            refit_months=cfg.refit_months,
+            train_window=cfg.train_window,
+            half_life=cfg.half_life,
+            clip_low=cfg.target_clip_low,
+            clip_high=cfg.target_clip_high,
+            use_vol_scaled_top=cfg.use_vol_scaled_target,
+            max_depth=cfg.lgbm_max_depth,
+            num_leaves=cfg.lgbm_num_leaves,
+            min_data_in_leaf=cfg.lgbm_min_data_in_leaf,
+            feature_fraction=0.45,
+            lambda_l2=cfg.lgbm_lambda_l2,
+            n_rounds=cfg.lgbm_n_rounds,
+            n_seeds=eff_lgbm_seeds,
+            extra_trees=False,
+            num_threads=cfg.num_threads,
+            predict_start_idx=predict_start_idx,
+            seed_offset=1301,
+            tag="right_tail_lgbm",
+            verbose=verbose,
+        )
+        sc_lg_reg = combine_gbdt_horizons(
+            p_reg_lg, sc40_mask, horizons=cfg.horizons, horizon_weights=cfg.horizon_weights, objs=("l2_raw",)
+        )
+        sc_lg_cls = combine_asymmetric_classifier_horizons(
+            p_cls_lg,
+            sc40_mask,
+            w_bot=cfg.asym_bot_weight,
+            horizons=cfg.horizons,
+            horizon_weights=cfg.horizon_weights,
+        )
+        del p_reg_lg, p_cls_lg
+        gc.collect()
+
+        sc_lg_probit = (
+            cfg.right_tail_reg_weight * probit_rank_score(sc_lg_reg, sc40_mask)
+            + cfg.right_tail_cls_weight * probit_rank_score(sc_lg_cls, sc40_mask)
+        )
+        w_lg = float(cfg.hetero_lgbm_weight)
+        sc_ensemble = (1.0 - w_lg) * sc_et_probit + w_lg * sc_lg_probit
         return {
-            "extratrees_regression": sc_et,
-            "extratrees_asymmetric_classifier": sc_cls,
+            "extratrees_right_tail": sc_et_probit,
+            "lgbm_right_tail": sc_lg_probit,
             "probit_ensemble": sc_ensemble,
         }
 
