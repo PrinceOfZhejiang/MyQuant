@@ -15,8 +15,13 @@ from myquant.equities.adaptive_capacity_research import (
     CONSTANT_AUM_GRID,
     COV_REFERENCE_AUMS,
     LIFECYCLE_INITIAL_CAPITALS,
+    POOL_CROSS_CAPITALS,
+    POOL_CROSS_VARIANT_NAMES,
+    POOL_MV_PCT_GRID,
     apply_a_share_board_execution_constraints,
+    build_asymmetric_entry_ramp_scale,
     build_default_adaptive_specs,
+    build_pool_expansion_specs,
     step_adaptive_portfolio_weights,
 )
 from myquant.equities.config import SmallCapMLConfig
@@ -152,7 +157,7 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 et_n_rounds=12,
                 et_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="adaptive_capacity", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["adaptive_capacity_lab"])
             lab = report["adaptive_capacity_lab"]
 
@@ -205,6 +210,131 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 "adaptive_crisis_windows.csv",
                 "adaptive_yearly_1m_lifecycle.csv",
                 "adaptive_yearly_50m_constant_aum.csv",
+            ):
+                self.assertTrue((out_dir / csv_name).exists(), f"Missing exported CSV: {csv_name}")
+
+    def test_per_stock_adv_gate_blocks_illiquid_names_while_keeping_equal_weight(self) -> None:
+        n_s = 120
+        score = np.linspace(3.0, -1.0, n_s)
+        entry = np.ones(n_s, dtype=bool)
+        close = np.full(n_s, 15.0, dtype=np.float64)
+        # Most stocks have 60M ADV20, but top-3 highest-scoring stocks are illiquid (20M ADV20)
+        adv20 = np.full(n_s, 60_000_000.0, dtype=np.float64)
+        adv20[:3] = 20_000_000.0
+        ind_codes = np.arange(n_s) % 15
+        is_star = np.zeros(n_s, dtype=bool)
+
+        # At 50M capital with min_k=30 (target_k ~ 33, slot ~ 1.5M), 3% ADV gate requires >= 50M ADV20
+        spec = AdaptiveAllocatorSpec(
+            name="test_gate",
+            family="dispersed_gate",
+            mode="adaptive_ew",
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            hold_adv_gate_relax=0.70,
+        )
+        st = AdaptiveAllocatorState.create(n_s, min_k=30)
+        w1, _ = step_adaptive_portfolio_weights(
+            spec,
+            st,
+            score,
+            entry,
+            close,
+            adv20,
+            ind_codes,
+            is_star,
+            capital_cny=50_000_000.0,
+            regime_scale=1.0,
+        )
+        # Top-3 illiquid 20M stocks must be blocked by per-stock gate
+        self.assertTrue(np.all(w1[:3] == 0.0))
+        self.assertGreaterEqual(st.adv_gate_skip_count, 3)
+        # Selected stocks must be strictly pure equal-weight
+        pos_w = w1[w1 > 0.0]
+        self.assertGreaterEqual(len(pos_w), 30)
+        np.testing.assert_allclose(pos_w, np.full(len(pos_w), 1.0 / len(pos_w)), atol=1e-8)
+
+        # Verify hold hysteresis: if held stock #3 drops from 60M to 40M (> 0.70 * 50M = 35M), keep it
+        held_idx = int(np.flatnonzero(w1 > 0.0)[0])
+        adv20_day2 = adv20.copy()
+        adv20_day2[held_idx] = 40_000_000.0
+        w2, _ = step_adaptive_portfolio_weights(
+            spec,
+            st,
+            score,
+            entry,
+            close,
+            adv20_day2,
+            ind_codes,
+            is_star,
+            capital_cny=50_000_000.0,
+            regime_scale=1.0,
+        )
+        self.assertGreater(w2[held_idx], 0.0)
+
+    def test_asymmetric_entry_ramp_stages_buys_and_exits_instantly(self) -> None:
+        raw = np.array([0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+        r1 = build_asymmetric_entry_ramp_scale(raw, entry_ramp_days=1)
+        np.testing.assert_allclose(r1, raw, atol=1e-8)
+
+        r2 = build_asymmetric_entry_ramp_scale(raw, entry_ramp_days=2)
+        np.testing.assert_allclose(r2, [0.0, 0.5, 1.0, 1.0, 1.0, 0.0, 0.0, 0.5, 1.0], atol=1e-6)
+
+        r3 = build_asymmetric_entry_ramp_scale(raw, entry_ramp_days=3)
+        np.testing.assert_allclose(
+            r3, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0], atol=1e-4
+        )
+
+    def test_end_to_end_default_full_suite_runs_pool_liquidity_expansion_lab(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eq_dir, etf_dir = _build_synthetic_archive(root, n_t=210, n_s=170, seed=419)
+            out_dir = root / "out"
+            cfg = SmallCapMLConfig(
+                equity_data_dir=eq_dir,
+                macro_etf_dir=etf_dir,
+                eval_start="2022-01-03",
+                is_end="2022-07-31",
+                train_window=160,
+                n_seeds=2,
+                num_threads=2,
+                et_n_rounds=10,
+                et_min_data_in_leaf=20,
+            )
+            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            self.assertTrue(report["meta"]["pool_liquidity_expansion_lab"])
+            lab = report["pool_liquidity_expansion_lab"]
+
+            self.assertEqual(lab["meta"]["pool_mv_pct_grid"], [40.0, 50.0, 60.0])
+            self.assertEqual(lab["meta"]["n_variants"], len(build_pool_expansion_specs()))
+            self.assertEqual(
+                len(lab["cross_pool_showdown"]),
+                len(POOL_MV_PCT_GRID) * len(POOL_CROSS_CAPITALS) * len(POOL_CROSS_VARIANT_NAMES),
+            )
+            # Wider 60% pool must contain strictly more tradable stocks than 40% pool
+            pstats = lab["meta"]["pool_stats"]
+            self.assertGreater(pstats["mv60"]["avg_tradable_stocks"], pstats["mv40"]["avg_tradable_stocks"])
+
+            md = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
+            self.assertIn("[AI_HANDOFF_BEGIN]", md)
+            self.assertIn("[AI_HANDOFF_END]", md)
+            self.assertIn("Multi-Pool Showdown: Bottom 40% vs 50% vs 60%", md)
+            self.assertIn("Staged Entry Ramp Impact Audit", md)
+            self.assertIn("aew_k30_gate30_r2d", md)
+
+            parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["pool_liquidity_expansion_lab"]["meta"]["pool_mv_pct_grid"], [40.0, 50.0, 60.0])
+
+            for csv_name in (
+                "pool_exp_core_mv40.csv",
+                "pool_exp_cross_pool.csv",
+                "pool_exp_entry_ramp.csv",
+                "pool_exp_seed_stability.csv",
+                "pool_exp_crisis_windows.csv",
+                "pool_exp_yearly_1m_lifecycle.csv",
+                "pool_exp_yearly_100m_aum.csv",
             ):
                 self.assertTrue((out_dir / csv_name).exists(), f"Missing exported CSV: {csv_name}")
 

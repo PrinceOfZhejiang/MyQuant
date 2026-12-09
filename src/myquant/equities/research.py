@@ -69,7 +69,10 @@ from myquant.equities.strategy import (
     compute_yearly_returns,
     count_weekly_orders,
 )
-from myquant.equities.adaptive_capacity_research import run_adaptive_capacity_research_lab
+from myquant.equities.adaptive_capacity_research import (
+    run_adaptive_capacity_research_lab,
+    run_pool_liquidity_expansion_lab,
+)
 from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_CATALOG,
     ALTERNATIVE_STRATEGY_MAP,
@@ -97,6 +100,7 @@ ResearchSuite = Literal[
     "continuous_portfolio",
     "portfolio_breadth",
     "adaptive_capacity",
+    "pool_liquidity_expansion",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3306,6 +3310,46 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(adapt.get("yearly_returns_50m_constant_aum", [])))
         lines.append("")
 
+    pool_lab = report.get("pool_liquidity_expansion_lab")
+    if pool_lab:
+        pm = pool_lab.get("meta", {})
+        lines.append(
+            "## 1. Baseline 40% Pool: Per-Stock ADV Gate x MinK (20/30/35/40) x Staged Entry Ramp (1d/2d/3d)"
+        )
+        lines.append(
+            f"- pools_mv_pct: `{pm.get('pool_mv_pct_grid')}` | "
+            f"variants: `{pm.get('n_variants')}` | "
+            f"n_seeds: `{pm.get('n_seeds')}` | "
+            f"impact_coeff: `{pm.get('impact_coeff')}` | "
+            f"star_200_lot: `{pm.get('enforce_star_200_lot')}`"
+        )
+        lines.append(_df_to_markdown_table(pool_lab.get("core_mv40_variants", [])))
+        lines.append("")
+
+        lines.append("## 2. Multi-Pool Showdown: Bottom 40% vs 50% vs 60% Market-Cap Pools (1M / 20M / 100M / 200M CNY)")
+        lines.append(_df_to_markdown_table(pool_lab.get("cross_pool_showdown", [])))
+        lines.append("")
+
+        lines.append("## 3. Staged Entry Ramp Impact Audit (1d vs 2d vs 3d Entry | Instant 1d Risk-Off Exit)")
+        lines.append(_df_to_markdown_table(pool_lab.get("entry_ramp_audit", [])))
+        lines.append("")
+
+        lines.append("## 4. Per-Seed Stability, Monthly Win-Rate & Max Underwater Recovery Across Pools (1M Life & 100M AUM)")
+        lines.append(_df_to_markdown_table(pool_lab.get("seed_stability_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% / Max Drawdown%)")
+        lines.append(_df_to_markdown_table(pool_lab.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 6. Calendar-Year Returns Comparison (1M CNY Compounding Lifecycle, With Macro Shield)")
+        lines.append(_df_to_markdown_table(pool_lab.get("yearly_returns_1m_lifecycle", [])))
+        lines.append("")
+
+        lines.append("## 7. Calendar-Year Returns Comparison (100M CNY Constant AUM, With Macro Shield)")
+        lines.append(_df_to_markdown_table(pool_lab.get("yearly_returns_100m_constant_aum", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3347,6 +3391,7 @@ def run_strategy_research(
         "continuous_portfolio",
         "portfolio_breadth",
         "adaptive_capacity",
+        "pool_liquidity_expansion",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3359,9 +3404,78 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_adaptive = (suite == "adaptive_capacity") or (
+    run_pool_exp = (suite == "pool_liquidity_expansion") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_pool_exp:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Multi-Pool (40%/50%/60%), Per-Stock ADV Gate & Staged Entry Ramp Lab "
+                f"(suite={suite}) on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        pool_res = run_pool_liquidity_expansion_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_pool: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "pool_liquidity_expansion_lab": True,
+                "primary_model": cfg.model_architecture,
+                "primary_model_n_seeds": int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "pool_liquidity_expansion_lab": pool_res,
+        }
+        pd.DataFrame(pool_res["core_mv40_variants"]).to_csv(out_dir / "pool_exp_core_mv40.csv", index=False)
+        pd.DataFrame(pool_res["cross_pool_showdown"]).to_csv(out_dir / "pool_exp_cross_pool.csv", index=False)
+        pd.DataFrame(pool_res["entry_ramp_audit"]).to_csv(out_dir / "pool_exp_entry_ramp.csv", index=False)
+        pd.DataFrame(pool_res["seed_stability_audit"]).to_csv(out_dir / "pool_exp_seed_stability.csv", index=False)
+        pd.DataFrame(pool_res["crisis_window_audit"]).to_csv(out_dir / "pool_exp_crisis_windows.csv", index=False)
+        pd.DataFrame(pool_res["yearly_returns_1m_lifecycle"]).to_csv(
+            out_dir / "pool_exp_yearly_1m_lifecycle.csv", index=False
+        )
+        pd.DataFrame(pool_res["yearly_returns_100m_constant_aum"]).to_csv(
+            out_dir / "pool_exp_yearly_100m_aum.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_pool, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_pool)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(
+                f"[Research] Pool & Liquidity Expansion Lab completed in {elapsed_total:.1f}s -> {md_path}",
+                flush=True,
+            )
+        return report_pool
+
+    run_adaptive = suite == "adaptive_capacity"
     if run_adaptive:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

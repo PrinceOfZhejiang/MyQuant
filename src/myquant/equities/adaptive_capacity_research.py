@@ -33,7 +33,7 @@ capital (`V_t`) and causal 20-day stock turnover (`ADV20_{i,t}`) from 1M to 200M
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gc
 import time
 from typing import Any, Literal
@@ -115,6 +115,9 @@ class AdaptiveAllocatorSpec:
     rebalance_buffer_mult: float = 0.40
     hold_adv_hysteresis: float = 1.15
     enforce_star_200_lot: bool = True
+    per_stock_adv_gate_pct: float | None = None
+    hold_adv_gate_relax: float = 0.70
+    entry_ramp_days: int = 1
     description: str = ""
 
 
@@ -131,6 +134,7 @@ class AdaptiveAllocatorState:
     current_k: int = 20
     initialized: bool = False
     star_lot_skip_count: int = 0
+    adv_gate_skip_count: int = 0
 
     @classmethod
     def create(cls, n_symbols: int, min_k: int = 20) -> AdaptiveAllocatorState:
@@ -144,6 +148,7 @@ class AdaptiveAllocatorState:
             current_k=int(min_k),
             initialized=False,
             star_lot_skip_count=0,
+            adv_gate_skip_count=0,
         )
 
 
@@ -323,6 +328,12 @@ def step_adaptive_portfolio_weights(
         sell_buf_k = max(target_k, int(spec.sell_buffer_mult * target_k))
         max_per_ind = max(1, int(np.floor(target_k * spec.max_ind_weight + 1e-9)))
         est_slot_w = 1.0 / float(max(target_k, 1))
+        slot_notional = cap_safe * est_slot_w
+
+        # Optional per-stock individual liquidity gate: ADV20_i >= (V_t / K_t) / phi_stock
+        use_adv_gate = spec.per_stock_adv_gate_pct is not None and float(spec.per_stock_adv_gate_pct) > 0.0
+        entry_adv_floor = (slot_notional / float(spec.per_stock_adv_gate_pct)) if use_adv_gate else 0.0
+        hold_adv_floor = entry_adv_floor * float(spec.hold_adv_gate_relax) if use_adv_gate else 0.0
 
         selected: list[int] = []
         ind_cnt: dict[int, int] = {}
@@ -330,7 +341,12 @@ def step_adaptive_portfolio_weights(
         kept = [
             i
             for i, age in state.held_age.items()
-            if i in rank_of and (rank_of[i] <= sell_buf_k or age < spec.min_hold_days)
+            if i in rank_of
+            and (rank_of[i] <= sell_buf_k or age < spec.min_hold_days)
+            and (
+                (not use_adv_gate)
+                or (np.isfinite(adv20_row[i]) and float(adv20_row[i]) >= hold_adv_floor)
+            )
         ]
         kept.sort(key=lambda i: rank_of[i])
         for i in kept:
@@ -346,6 +362,12 @@ def step_adaptive_portfolio_weights(
             i = int(idx)
             if i in sel_set:
                 continue
+            # Per-stock individual liquidity gate (keeps pure equal weight while avoiding illiquid names)
+            if use_adv_gate:
+                adv_i = float(adv20_row[i]) if np.isfinite(adv20_row[i]) else 0.0
+                if adv_i < entry_adv_floor:
+                    state.adv_gate_skip_count += 1
+                    continue
             # Pre-trade minimum legal lot affordability guard (including STAR 200-share rule)
             if min_lot_weight[i] > est_slot_w * 1.05:
                 if bool(is_star[i]):
@@ -358,20 +380,22 @@ def step_adaptive_portfolio_weights(
             sel_set.add(i)
             ind_cnt[g] = ind_cnt.get(g, 0) + 1
 
-        # Fallback if strict lot guard left portfolio under-filled
+        # Fallback if strict lot/liquidity gate left portfolio under-filled below min_k
         if len(selected) < target_k:
-            for idx in order:
-                if len(selected) >= target_k:
-                    break
-                i = int(idx)
-                if i in sel_set:
-                    continue
-                g = int(ind_codes[i])
-                if ind_cnt.get(g, 0) >= max_per_ind:
-                    continue
-                selected.append(i)
-                sel_set.add(i)
-                ind_cnt[g] = ind_cnt.get(g, 0) + 1
+            min_fill = target_k if not use_adv_gate else min(target_k, max(spec.min_k, int(round(0.75 * target_k))))
+            if len(selected) < min_fill:
+                for idx in order:
+                    if len(selected) >= min_fill:
+                        break
+                    i = int(idx)
+                    if i in sel_set:
+                        continue
+                    g = int(ind_codes[i])
+                    if ind_cnt.get(g, 0) >= max_per_ind:
+                        continue
+                    selected.append(i)
+                    sel_set.add(i)
+                    ind_cnt[g] = ind_cnt.get(g, 0) + 1
 
         state.held_age = {i: state.held_age.get(i, 0) for i in selected}
         w_unscaled = np.zeros(n_s, dtype=np.float64)
@@ -612,6 +636,41 @@ def apply_a_share_board_execution_constraints(
     return target, n_sig_orders, n_clipped
 
 
+def build_asymmetric_entry_ramp_scale(
+    regime_scale: np.ndarray,
+    *,
+    entry_ramp_days: int = 1,
+) -> np.ndarray:
+    """Apply smooth multi-day entry ramp while preserving instant 1-day risk-off exits.
+
+    When `entry_ramp_days == 1`, returns `regime_scale` unchanged.
+    When `entry_ramp_days >= 2`:
+    - Any downward risk cut (`tgt < prev`) executes immediately in 1 day (fast crash exit).
+    - Any upward entry (`tgt > prev`) scales up smoothly by `1 / entry_ramp_days` per day
+      (e.g., 2d: `0 -> 0.50 -> 1.00`, 3d: `0 -> 0.333 -> 0.667 -> 1.00`).
+    """
+    raw = np.asarray(regime_scale, dtype=np.float64)
+    days = max(1, int(entry_ramp_days))
+    if days <= 1 or len(raw) == 0:
+        return raw.copy()
+
+    step = 1.0 / float(days)
+    out = np.zeros_like(raw, dtype=np.float64)
+    curr = 0.0
+    for t in range(len(raw)):
+        tgt = float(np.clip(raw[t], 0.0, 1.0))
+        if tgt < curr - 1e-9:
+            curr = tgt
+        elif tgt > curr + 1e-9:
+            curr = min(tgt, curr + step)
+            if tgt - curr < 1e-4:
+                curr = tgt
+        else:
+            curr = tgt
+        out[t] = curr
+    return out
+
+
 def simulate_closed_loop_adaptive_portfolio(
     *,
     dates_eval: pd.DatetimeIndex,
@@ -648,6 +707,11 @@ def simulate_closed_loop_adaptive_portfolio(
     so cross-sectional capacity curves are not confounded by historical compounding.
     """
     n_t, n_s = close_eval.shape
+    eff_regime_eval = (
+        build_asymmetric_entry_ramp_scale(regime_scale_eval, entry_ramp_days=spec.entry_ramp_days)
+        if (spec is not None and spec.entry_ramp_days > 1)
+        else np.asarray(regime_scale_eval, dtype=np.float64)
+    )
     eq_ret = np.zeros(n_t, dtype=np.float64)
     tot_ret = np.zeros(n_t, dtype=np.float64)
     turnover_arr = np.zeros(n_t, dtype=np.float64)
@@ -672,6 +736,7 @@ def simulate_closed_loop_adaptive_portfolio(
     state = AdaptiveAllocatorState.create(n_s, min_k=spec.min_k if spec is not None else 20)
     pending_w = np.zeros(n_s, dtype=np.float64)
     pending_buf = float(cfg.rebalance_buffer if precomputed_rebalance_buffer is None else precomputed_rebalance_buffer)
+    prev_pending_lev = 0.0
 
     total_sig_orders = 0
     total_clipped_orders = 0
@@ -833,11 +898,13 @@ def simulate_closed_loop_adaptive_portfolio(
             pending_buf = float(
                 cfg.rebalance_buffer if precomputed_rebalance_buffer is None else precomputed_rebalance_buffer
             )
-            if float(np.sum(pending_w)) > 0.05:
+            cur_pending_lev = float(np.sum(pending_w))
+            if cur_pending_lev > 0.05:
                 target_holdings_active.append(int(np.sum(pending_w > 1e-4)))
+            prev_pending_lev = cur_pending_lev
         else:
             assert spec is not None
-            pending_w, pending_buf = step_adaptive_portfolio_weights(
+            pending_w, dyn_buf = step_adaptive_portfolio_weights(
                 spec,
                 state,
                 score_eval[t],
@@ -847,10 +914,14 @@ def simulate_closed_loop_adaptive_portfolio(
                 ind_codes,
                 is_star,
                 capital_cny=live_aum_for_signal,
-                regime_scale=float(regime_scale_eval[t]),
+                regime_scale=float(eff_regime_eval[t]),
             )
-            if float(np.sum(pending_w)) > 0.05:
+            cur_pending_lev = float(np.sum(pending_w))
+            # Release deadband on multi-day ramp transition days so staged buys are not blocked
+            pending_buf = 0.0 if abs(cur_pending_lev - prev_pending_lev) > 0.05 else dyn_buf
+            if cur_pending_lev > 0.05:
                 target_holdings_active.append(int(np.sum(pending_w > 1e-4)))
+            prev_pending_lev = cur_pending_lev
 
     # Smoothness & lifecycle trajectory statistics
     th_arr = np.asarray(target_holdings_active, dtype=np.float64)
@@ -894,6 +965,7 @@ def simulate_closed_loop_adaptive_portfolio(
         "eff_slip_bps": round(eff_slip_bps, 1),
         "p95_adv_pct": round(p95_adv, 2),
         "star_lot_skips": int(state.star_lot_skip_count),
+        "adv_gate_skips": int(state.adv_gate_skip_count),
     }
 
 
@@ -1523,3 +1595,613 @@ def run_adaptive_capacity_research_lab(
         "yearly_returns_1m_lifecycle": yearly_1m_rows,
         "yearly_returns_50m_constant_aum": yearly_50m_rows,
     }
+
+
+POOL_MV_PCT_GRID: tuple[float, ...] = (0.40, 0.50, 0.60)
+POOL_EXPANSION_CAPITALS_CORE: tuple[tuple[str, float, AumMode], ...] = (
+    ("1M_Life", 1_000_000.0, "compounding"),
+    ("10M_Life", 10_000_000.0, "compounding"),
+    ("50M_AUM", 50_000_000.0, "constant_aum"),
+    ("100M_AUM", 100_000_000.0, "constant_aum"),
+    ("200M_AUM", 200_000_000.0, "constant_aum"),
+)
+POOL_CROSS_CAPITALS: tuple[tuple[str, float, AumMode], ...] = (
+    ("1M_Life", 1_000_000.0, "compounding"),
+    ("20M_AUM", 20_000_000.0, "constant_aum"),
+    ("100M_AUM", 100_000_000.0, "constant_aum"),
+    ("200M_AUM", 200_000_000.0, "constant_aum"),
+)
+POOL_CROSS_VARIANT_NAMES: tuple[str, ...] = (
+    "aew_k20_nogate_r1d",
+    "aew_k30_gate30_r1d",
+    "aew_k30_gate30_r2d",
+    "aew_k40_gate30_r1d",
+    "aew_k40_gate30_r2d",
+)
+
+
+def build_pool_expansion_specs() -> list[AdaptiveAllocatorSpec]:
+    """Build 9 focused equal-weight variants crossing min_k (20..40), per-stock ADV gate, and entry ramp (1..3d)."""
+    return [
+        AdaptiveAllocatorSpec(
+            name="aew_k20_nogate_r1d",
+            family="baseline_aew",
+            mode="adaptive_ew",
+            min_k=20,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=None,
+            entry_ramp_days=1,
+            description="Prior champion adaptive_ew (min_k=20, max_k=180, no per-stock ADV gate, 1d entry)",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k20_gate30_r1d",
+            family="per_stock_gate",
+            mode="adaptive_ew",
+            min_k=20,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=1,
+            description="Adaptive equal-weight min_k=20 + per-stock 3.0% ADV20 entry gate, 1d entry",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k30_gate30_r1d",
+            family="dispersed_gate",
+            mode="adaptive_ew",
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=1,
+            description="Adaptive equal-weight min_k=30 + per-stock 3.0% ADV20 entry gate, 1d entry",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k30_gate25_r1d",
+            family="dispersed_gate",
+            mode="adaptive_ew",
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.025,
+            entry_ramp_days=1,
+            description="Adaptive equal-weight min_k=30 + stricter per-stock 2.5% ADV20 entry gate, 1d entry",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k35_gate30_r1d",
+            family="dispersed_gate",
+            mode="adaptive_ew",
+            min_k=35,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=1,
+            description="Adaptive equal-weight min_k=35 + per-stock 3.0% ADV20 entry gate, 1d entry",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k40_gate30_r1d",
+            family="dispersed_gate",
+            mode="adaptive_ew",
+            min_k=40,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=1,
+            description="Adaptive equal-weight min_k=40 + per-stock 3.0% ADV20 entry gate, 1d entry",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k30_gate30_r2d",
+            family="entry_ramp",
+            mode="adaptive_ew",
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=2,
+            description="Adaptive equal-weight min_k=30 + per-stock 3.0% ADV20 gate + 2-day staged entry (1d exit)",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k30_gate30_r3d",
+            family="entry_ramp",
+            mode="adaptive_ew",
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=3,
+            description="Adaptive equal-weight min_k=30 + per-stock 3.0% ADV20 gate + 3-day staged entry (1d exit)",
+        ),
+        AdaptiveAllocatorSpec(
+            name="aew_k40_gate30_r2d",
+            family="entry_ramp",
+            mode="adaptive_ew",
+            min_k=40,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            entry_ramp_days=2,
+            description="Adaptive equal-weight min_k=40 + per-stock 3.0% ADV20 gate + 2-day staged entry (1d exit)",
+        ),
+    ]
+
+
+def run_pool_liquidity_expansion_lab(
+    cfg: SmallCapMLConfig,
+    *,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Run read-only multi-pool (40%/50%/60%), per-stock ADV gate, higher min_k & staged entry ramp lab."""
+    t_start = time.time()
+    for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required equity research file not found: {p}")
+
+    needed_keys = set(ALT_PANEL_KEYS) | {
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "board",
+        "days_since_ipo",
+        "margin_balance",
+        "margin_buy",
+        "bench_000852_SH",
+        "bench_932000_CSI",
+    }
+    with np.load(cfg.panel_path, allow_pickle=False) as zp:
+        panel_data = {k: zp[k] for k in zp.files if k in needed_keys}
+
+    all_dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
+    sw_l1 = panel_data["sw_l1"]
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
+    board_arr = np.asarray(panel_data["board"], dtype=str)
+    is_star = board_arr == "star"
+
+    start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+    eval_mask = np.asarray(all_dates >= start_ts, dtype=bool)
+    if cfg.eval_end is not None:
+        eval_mask = eval_mask & np.asarray(all_dates <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool)
+    if not np.any(eval_mask):
+        raise ValueError(f"No trading dates match eval window [{cfg.eval_start}, {cfg.eval_end}]")
+
+    eval_dates = all_dates[eval_mask]
+    first_eval_idx = int(np.flatnonzero(eval_mask)[0])
+    predict_start_idx = 0 if start_ts <= pd.Timestamp("2018-01-01", tz="UTC") else max(0, first_eval_idx - 35)
+
+    is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))
+    is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
+    oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
+
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    ret = panel_data["returns"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+    amount = np.where(traded & np.isfinite(panel_data["amount"]), panel_data["amount"].astype(np.float64), np.nan)
+    adv_20d = rolling_mean(amount, 20, min_p=5)
+
+    sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
+    sh_ret_eval = sh_ret_all[eval_mask]
+
+    open_eval = np.ascontiguousarray(open_p[eval_mask], dtype=np.float64)
+    close_eval = np.ascontiguousarray(close_p[eval_mask], dtype=np.float64)
+    traded_eval = np.ascontiguousarray(traded[eval_mask], dtype=bool)
+    amount_eval = np.ascontiguousarray(panel_data["amount"][eval_mask], dtype=np.float64)
+    adv20_eval = np.ascontiguousarray(adv_20d[eval_mask], dtype=np.float64)
+
+    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+        len(all_dates),
+        mode=cfg.liquidity_regime_mode,
+        margin_balance=panel_data.get("margin_balance"),
+        margin_buy=panel_data.get("margin_buy"),
+        amount=panel_data.get("amount"),
+        traded=traded,
+        z_window=cfg.liquidity_z_window,
+        ignite_z=cfg.liquidity_ignite_z,
+        market_amount_ignite_z=cfg.market_amount_ignite_z,
+        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
+        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
+        frozen_z=cfg.liquidity_frozen_z,
+        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
+    )
+    is_april = np.asarray(all_dates.month == 4, dtype=bool)
+
+    is_full_history = len(all_dates) >= 600
+    min_tr_end = 160 if is_full_history else 100
+    min_obs = 60 if is_full_history else 20
+    min_grps = 12 if is_full_history else 5
+
+    specs = build_pool_expansion_specs()
+    spec_by_name = {s.name: s for s in specs}
+
+    core_40_rows: list[dict[str, Any]] = []
+    pool_compare_rows: list[dict[str, Any]] = []
+    ramp_audit_rows: list[dict[str, Any]] = []
+    seed_audit_rows: list[dict[str, Any]] = []
+    pool_stats_summary: dict[str, dict[str, float]] = {}
+
+    crisis_series_1m: dict[str, pd.Series] = {}
+    crisis_series_100m: dict[str, pd.Series] = {}
+    yearly_series_1m: dict[str, pd.Series] = {}
+    yearly_series_100m: dict[str, pd.Series] = {}
+
+    for pool_idx, mv_pct in enumerate(POOL_MV_PCT_GRID, start=1):
+        pool_tag = f"mv{int(round(mv_pct * 100))}"
+        cfg_pool = replace(
+            cfg,
+            smallcap_mv_pct=float(mv_pct),
+            hold_mv_pct=max(float(cfg.hold_mv_pct), float(mv_pct)),
+        )
+        if verbose:
+            print(
+                f"[PoolLab] [{pool_idx}/{len(POOL_MV_PCT_GRID)}] Building universe, 85 features & "
+                f"{cfg.n_seeds}-seed ExtraTrees for smallcap_mv_pct={mv_pct:.0%}...",
+                flush=True,
+            )
+
+        with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(
+            cfg.hetero_extra_path, allow_pickle=True
+        ) as zh2:
+            univ: CausalUniverseMasks = build_causal_liquid_universe(panel_data, zh1, zh2, all_dates, cfg_pool)
+            X_features = build_packed_smallcap_features(
+                panel_data,
+                zh1,
+                zh2,
+                univ.base_liquid,
+                univ.smallcap_pool,
+                univ.pv_mv,
+                feature_set=cfg.feature_set,
+            )
+
+        # Track pool size & median candidate liquidity strictly inside evaluation window
+        trad_eval = np.ascontiguousarray(univ.tradable_universe[eval_mask], dtype=bool)
+        avg_univ_cnt = round(float(np.mean(np.sum(trad_eval, axis=1))), 0)
+        pool_adv_vals = adv20_eval[trad_eval]
+        pool_adv_vals = pool_adv_vals[np.isfinite(pool_adv_vals) & (pool_adv_vals > 0.0)]
+        pool_med_adv_m = round(float(np.median(pool_adv_vals)) / 1e6, 1) if len(pool_adv_vals) > 0 else 0.0
+        pool_stats_summary[pool_tag] = {
+            "mv_pct": round(mv_pct * 100.0, 0),
+            "avg_tradable_stocks": avg_univ_cnt,
+            "pool_med_adv20_m": pool_med_adv_m,
+        }
+
+        _, train_tgts = build_training_targets(
+            open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg_pool
+        )
+        train_out = run_walkforward_seed_tracked_right_tail_extratrees(
+            X_features,
+            univ.smallcap_pool,
+            univ.smallcap_pool,
+            train_tgts,
+            univ.vol_20,
+            all_dates,
+            cfg_pool,
+            predict_start_idx=predict_start_idx,
+            min_train_end=min_tr_end,
+            min_daily_obs=min_obs,
+            min_groups=min_grps,
+            verbose=verbose,
+        )
+        del X_features, train_tgts
+        gc.collect()
+
+        prod_probit = train_out["prod_probit"]
+        seed_probits: list[np.ndarray] = train_out["seed_probits"]
+        sc_smooth = (
+            rolling_mean(prod_probit, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else prod_probit
+        )
+        seed_smooths = [
+            rolling_mean(sp, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sp
+            for sp in seed_probits
+        ]
+
+        # Same production bear state machine (computed on base_liquid & mv_rank)
+        in_bear = compute_bear_regime(
+            close_p,
+            ret,
+            traded,
+            univ.base_liquid,
+            univ.mv_rank,
+            univ.limit_down,
+            min_dwell=cfg.bear_min_dwell,
+            exit_ma20_mult=cfg.bear_exit_ma20_mult,
+            exit_breadth_min=cfg.bear_exit_breadth_min,
+            exit_confirm_days=cfg.bear_exit_confirm_days,
+        )
+        effective_bear = in_bear & (~bear_fast_exit)
+        regime_scale = np.ones(len(all_dates), dtype=np.float64)
+        regime_scale = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_scale)
+        regime_scale = np.where(is_april, float(cfg.april_scale), regime_scale)
+        regime_scale = np.where(effective_bear, 0.0, regime_scale)
+
+        score_eval = np.ascontiguousarray(sc_smooth[eval_mask], dtype=np.float64)
+        vol20_eval = np.ascontiguousarray(univ.vol_20[eval_mask], dtype=np.float64)
+        luo_eval = np.ascontiguousarray(univ.limit_up_open[eval_mask], dtype=bool)
+        ldo_eval = np.ascontiguousarray(univ.limit_down_open[eval_mask], dtype=bool)
+        regime_eval = np.ascontiguousarray(regime_scale[eval_mask], dtype=np.float64)
+
+        def _sim_pool(
+            spec: AdaptiveAllocatorSpec,
+            *,
+            sc_mat: np.ndarray = score_eval,
+            cap_cny: float = 1_000_000.0,
+            aum_mode: AumMode = "compounding",
+        ) -> dict[str, Any]:
+            return simulate_closed_loop_adaptive_portfolio(
+                dates_eval=eval_dates,
+                open_eval=open_eval,
+                close_eval=close_eval,
+                traded_eval=traded_eval,
+                amount_eval=amount_eval,
+                vol20_eval=vol20_eval,
+                limit_up_open_eval=luo_eval,
+                limit_down_open_eval=ldo_eval,
+                score_eval=sc_mat,
+                entry_eval=trad_eval,
+                adv20_eval=adv20_eval,
+                regime_scale_eval=regime_eval,
+                sh_ret_eval=sh_ret_eval,
+                ind_codes=ind_codes,
+                is_star=is_star,
+                cfg=cfg_pool,
+                spec=spec,
+                initial_capital=cap_cny,
+                aum_mode=aum_mode,
+                base_slippage_bps=8.0,
+                impact_coeff=IMPACT_COEFF_DEFAULT,
+                enforce_star_200_lot=True,
+            )
+
+        # Table 1: Detailed 9-variant comparison on baseline 40% small-cap pool
+        if abs(mv_pct - 0.40) < 1e-6:
+            for reg_label, cap_cny, a_mode in POOL_EXPANSION_CAPITALS_CORE:
+                for spec in specs:
+                    sim = _sim_pool(spec, cap_cny=cap_cny, aum_mode=a_mode)
+                    s_tot = sim["tot_ret"]
+                    mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+                    mi = (
+                        compute_perf_summary(s_tot.iloc[is_slice], cfg.trading_days_per_year)
+                        if np.any(is_slice)
+                        else {}
+                    )
+                    mo = (
+                        compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year)
+                        if np.any(oos_slice)
+                        else {}
+                    )
+                    core_40_rows.append(
+                        {
+                            "Regime": reg_label,
+                            "Variant": spec.name,
+                            "MinK": spec.min_k,
+                            "Gate%": round(spec.per_stock_adv_gate_pct * 100.0, 1)
+                            if spec.per_stock_adv_gate_pct is not None
+                            else 0.0,
+                            "RampD": spec.entry_ramp_days,
+                            "AvgHold": sim["avg_real_hold"],
+                            "EndNAV_M": sim["final_nav_m"] if a_mode == "compounding" else round(cap_cny / 1e6, 1),
+                            "Full_CAGR%": mf.get("CAGR%", 0.0),
+                            "Full_Sharpe": mf.get("Sharpe", 0.0),
+                            "Full_MDD%": mf.get("MDD%", 0.0),
+                            "IS_CAGR%": mi.get("CAGR%", 0.0),
+                            "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                            "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                            "OOS_MDD%": mo.get("MDD%", 0.0),
+                            "AnnTO": sim["ann_to"],
+                            "Fill%": sim["fill_ratio_pct"],
+                            "ADV_Clip%": sim["adv_clip_pct"],
+                            "EffSlip_bps": sim["eff_slip_bps"],
+                            "GateSkips": sim["adv_gate_skips"],
+                        }
+                    )
+
+            # Table 3: Staged entry ramp audit (1d vs 2d vs 3d on min_k=30 + per-stock 3.0% gate)
+            for cap_label, cap_cny, a_mode in (
+                ("1M_Life", 1_000_000.0, "compounding"),
+                ("20M_AUM", 20_000_000.0, "constant_aum"),
+                ("50M_AUM", 50_000_000.0, "constant_aum"),
+                ("100M_AUM", 100_000_000.0, "constant_aum"),
+                ("200M_AUM", 200_000_000.0, "constant_aum"),
+            ):
+                for r_name in ("aew_k30_gate30_r1d", "aew_k30_gate30_r2d", "aew_k30_gate30_r3d"):
+                    sp = spec_by_name[r_name]
+                    sim = _sim_pool(sp, cap_cny=cap_cny, aum_mode=a_mode)
+                    mf = compute_perf_summary(sim["tot_ret"], cfg.trading_days_per_year)
+                    mo = (
+                        compute_perf_summary(sim["tot_ret"].iloc[oos_slice], cfg.trading_days_per_year)
+                        if np.any(oos_slice)
+                        else {}
+                    )
+                    ramp_audit_rows.append(
+                        {
+                            "Regime": cap_label,
+                            "Variant": r_name,
+                            "RampDays": sp.entry_ramp_days,
+                            "Full_CAGR%": mf.get("CAGR%", 0.0),
+                            "Full_Sharpe": mf.get("Sharpe", 0.0),
+                            "Full_MDD%": mf.get("MDD%", 0.0),
+                            "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                            "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                            "OOS_MDD%": mo.get("MDD%", 0.0),
+                            "AnnTO": sim["ann_to"],
+                            "Fill%": sim["fill_ratio_pct"],
+                            "ADV_Clip%": sim["adv_clip_pct"],
+                            "EffSlip_bps": sim["eff_slip_bps"],
+                        }
+                    )
+
+        # Table 2: Cross-pool showdown (40% vs 50% vs 60%) on 5 key variants x 4 capitals
+        pool_ens_1m: dict[str, pd.Series] = {}
+        pool_ens_100m: dict[str, pd.Series] = {}
+        for reg_label, cap_cny, a_mode in POOL_CROSS_CAPITALS:
+            for v_name in POOL_CROSS_VARIANT_NAMES:
+                sp = spec_by_name[v_name]
+                sim = _sim_pool(sp, cap_cny=cap_cny, aum_mode=a_mode)
+                s_tot = sim["tot_ret"]
+                if reg_label == "1M_Life":
+                    pool_ens_1m[v_name] = s_tot
+                elif reg_label == "100M_AUM":
+                    pool_ens_100m[v_name] = s_tot
+
+                mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+                mo = (
+                    compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year)
+                    if np.any(oos_slice)
+                    else {}
+                )
+                pool_compare_rows.append(
+                    {
+                        "Pool": pool_tag,
+                        "AvgUniv": int(avg_univ_cnt),
+                        "PoolMedADV_M": pool_med_adv_m,
+                        "Regime": reg_label,
+                        "Variant": v_name,
+                        "AvgHold": sim["avg_real_hold"],
+                        "EffN": sim["eff_n"],
+                        "Full_CAGR%": mf.get("CAGR%", 0.0),
+                        "Full_Sharpe": mf.get("Sharpe", 0.0),
+                        "Full_MDD%": mf.get("MDD%", 0.0),
+                        "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                        "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                        "OOS_MDD%": mo.get("MDD%", 0.0),
+                        "AnnTO": sim["ann_to"],
+                        "Fill%": sim["fill_ratio_pct"],
+                        "ADV_Clip%": sim["adv_clip_pct"],
+                        "EffSlip_bps": sim["eff_slip_bps"],
+                        "GateSkips": sim["adv_gate_skips"],
+                    }
+                )
+
+        # Save key series for Crisis Windows & Yearly Returns comparisons
+        if pool_tag == "mv40":
+            crisis_series_1m["p40_k20_r1"] = pool_ens_1m["aew_k20_nogate_r1d"]
+            crisis_series_1m["p40_k30_r1"] = pool_ens_1m["aew_k30_gate30_r1d"]
+            crisis_series_1m["p40_k30_r2"] = pool_ens_1m["aew_k30_gate30_r2d"]
+            crisis_series_1m["p40_k40_r1"] = pool_ens_1m["aew_k40_gate30_r1d"]
+            crisis_series_100m["p40_k20_r1"] = pool_ens_100m["aew_k20_nogate_r1d"]
+            crisis_series_100m["p40_k30_r1"] = pool_ens_100m["aew_k30_gate30_r1d"]
+            crisis_series_100m["p40_k30_r2"] = pool_ens_100m["aew_k30_gate30_r2d"]
+            crisis_series_100m["p40_k40_r1"] = pool_ens_100m["aew_k40_gate30_r1d"]
+        elif pool_tag == "mv50":
+            crisis_series_1m["p50_k30_r1"] = pool_ens_1m["aew_k30_gate30_r1d"]
+            crisis_series_1m["p50_k40_r1"] = pool_ens_1m["aew_k40_gate30_r1d"]
+            crisis_series_100m["p50_k30_r1"] = pool_ens_100m["aew_k30_gate30_r1d"]
+            crisis_series_100m["p50_k40_r1"] = pool_ens_100m["aew_k40_gate30_r1d"]
+        elif pool_tag == "mv60":
+            crisis_series_1m["p60_k30_r1"] = pool_ens_1m["aew_k30_gate30_r1d"]
+            crisis_series_1m["p60_k40_r1"] = pool_ens_1m["aew_k40_gate30_r1d"]
+            crisis_series_100m["p60_k30_r1"] = pool_ens_100m["aew_k30_gate30_r1d"]
+            crisis_series_100m["p60_k40_r1"] = pool_ens_100m["aew_k40_gate30_r1d"]
+
+        yearly_series_1m = crisis_series_1m
+        yearly_series_100m = crisis_series_100m
+
+        # Table 4: Per-seed stability & monthly win-rate for core candidates in each pool
+        seed_check_names = (
+            ("aew_k20_nogate_r1d", "aew_k30_gate30_r1d", "aew_k30_gate30_r2d", "aew_k40_gate30_r1d")
+            if pool_tag == "mv40"
+            else ("aew_k30_gate30_r1d", "aew_k40_gate30_r1d")
+        )
+        ref_1m_pool = crisis_series_1m["p40_k20_r1"]
+        ref_100m_pool = crisis_series_100m["p40_k20_r1"]
+        for reg_tag, cap_cny, a_mode, ens_d, ref_s in (
+            ("1M_Life", 1_000_000.0, "compounding", pool_ens_1m, ref_1m_pool),
+            ("100M_AUM", 100_000_000.0, "constant_aum", pool_ens_100m, ref_100m_pool),
+        ):
+            for v_name in seed_check_names:
+                sp = spec_by_name[v_name]
+                uw = compute_monthly_and_underwater_profile(ens_d[v_name], ref_rets=ref_s)
+                sf_c: list[float] = []
+                so_c: list[float] = []
+                so_s: list[float] = []
+                for s_sc in seed_smooths:
+                    sim_s = _sim_pool(
+                        sp,
+                        sc_mat=np.ascontiguousarray(s_sc[eval_mask], dtype=np.float64),
+                        cap_cny=cap_cny,
+                        aum_mode=a_mode,  # type: ignore[arg-type]
+                    )
+                    mfs = compute_perf_summary(sim_s["tot_ret"], cfg.trading_days_per_year)
+                    mos = (
+                        compute_perf_summary(sim_s["tot_ret"].iloc[oos_slice], cfg.trading_days_per_year)
+                        if np.any(oos_slice)
+                        else {}
+                    )
+                    sf_c.append(float(mfs.get("CAGR%", 0.0)))
+                    so_c.append(float(mos.get("CAGR%", 0.0)))
+                    so_s.append(float(mos.get("Sharpe", 0.0)))
+                seed_audit_rows.append(
+                    {
+                        "Pool": pool_tag,
+                        "Regime": reg_tag,
+                        "Variant": v_name,
+                        "Seed_Full_Mean%": round(float(np.mean(sf_c)), 2) if sf_c else 0.0,
+                        "Seed_Full_Std%": round(float(np.std(sf_c, ddof=1)), 2) if len(sf_c) > 1 else 0.0,
+                        "Seed_OOS_Min%": round(float(np.min(so_c)), 2) if so_c else 0.0,
+                        "Seed_OOS_Max%": round(float(np.max(so_c)), 2) if so_c else 0.0,
+                        "Seed_OOS_Std%": round(float(np.std(so_c, ddof=1)), 2) if len(so_c) > 1 else 0.0,
+                        "Seed_OOS_Sh_Min": round(float(np.min(so_s)), 2) if so_s else 0.0,
+                        "Monthly_Win%": uw.get("win_month_pct", 0.0),
+                        "Worst_Month%": uw.get("worst_month_pct", 0.0),
+                        "Max_UW_Days": uw.get("max_underwater_days", 0),
+                        "Corr_vs_40k20": uw.get("daily_corr_vs_prod", 1.0),
+                    }
+                )
+
+        del univ, prod_probit, seed_probits, sc_smooth, seed_smooths, score_eval, trad_eval
+        gc.collect()
+
+    # Table 5: Crisis & Surge Windows across pools & ramps
+    col_order = list(crisis_series_1m.keys())
+    crisis_rows: list[dict[str, Any]] = []
+    for tag, smap in (("1M_Life", crisis_series_1m), ("100M_AUM", crisis_series_100m)):
+        rmap = {k: smap[k].to_numpy(dtype=np.float64) for k in col_order}
+        raw_c = compute_window_metrics(eval_dates, rmap, windows=CRISIS_WINDOWS)
+        for rr in raw_c:
+            row: dict[str, Any] = {"Regime": tag, "Window": rr["window"], "Days": rr["days"]}
+            for k in col_order:
+                row[f"{k}_Ret/MDD"] = f"{rr[f'{k}_ret']:+.1f}% / {rr[f'{k}_mdd']:.1f}%"
+            crisis_rows.append(row)
+
+    # Table 6 & 7: Calendar-Year Returns (1M Lifecycle & 100M Constant AUM)
+    all_years = sorted({int(y) for y in eval_dates.year})
+    yr_1m_map = {k: compute_yearly_returns(yearly_series_1m[k]) for k in col_order}
+    yr_100m_map = {k: compute_yearly_returns(yearly_series_100m[k]) for k in col_order}
+    yearly_1m_rows: list[dict[str, Any]] = []
+    yearly_100m_rows: list[dict[str, Any]] = []
+    for yr in all_years:
+        r1: dict[str, Any] = {"Year": yr}
+        r100: dict[str, Any] = {"Year": yr}
+        for k in col_order:
+            r1[k] = float(yr_1m_map[k].get(yr, np.nan))
+            r100[k] = float(yr_100m_map[k].get(yr, np.nan))
+        yearly_1m_rows.append(r1)
+        yearly_100m_rows.append(r100)
+
+    elapsed = round(time.time() - t_start, 1)
+    if verbose:
+        print(f"[PoolLab] Completed Multi-Pool, Per-Stock Gate & Entry Ramp Lab in {elapsed:.1f}s.", flush=True)
+
+    return {
+        "meta": {
+            "lab_name": "pool_liquidity_gate_and_staged_ramp",
+            "pool_mv_pct_grid": [round(p * 100.0, 0) for p in POOL_MV_PCT_GRID],
+            "pool_stats": pool_stats_summary,
+            "n_variants": len(specs),
+            "n_seeds": int(cfg.n_seeds),
+            "impact_coeff": IMPACT_COEFF_DEFAULT,
+            "enforce_star_200_lot": True,
+            "elapsed_sec": elapsed,
+        },
+        "core_mv40_variants": core_40_rows,
+        "cross_pool_showdown": pool_compare_rows,
+        "entry_ramp_audit": ramp_audit_rows,
+        "seed_stability_audit": seed_audit_rows,
+        "crisis_window_audit": crisis_rows,
+        "yearly_returns_1m_lifecycle": yearly_1m_rows,
+        "yearly_returns_100m_constant_aum": yearly_100m_rows,
+    }
+
