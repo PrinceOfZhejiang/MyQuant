@@ -9,7 +9,7 @@ from typing import Literal
 from myquant.core.utils import PROJECT_ROOT
 
 FeatureSet = Literal["core", "extended"]
-ModelArchitecture = Literal["right_tail_hetero_tree", "right_tail_extratrees", "legacy_lowvol_three_tree"]
+ModelArchitecture = Literal["right_tail_extratrees", "legacy_lowvol_three_tree"]
 TargetMode = Literal["industry_residual", "beta_ind_residual"]
 PortfolioAllocator = Literal["cov_l1_convex", "buffered_topk"]
 LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
@@ -51,11 +51,9 @@ class SmallCapMLConfig:
     feature_set: FeatureSet = "extended"
 
     # Walk-forward ML architecture & right-tail target configuration
-    # Default: 65% 4-seed right-tail ExtraTrees + 35% 2-seed regularized right-tail LGBM,
-    # both trained on identical 10/20/40d industry-residual targets (L2 + Top-15%/Bottom-20%).
-    model_architecture: ModelArchitecture = "right_tail_hetero_tree"
-    hetero_lgbm_weight: float = 0.35
-    hetero_lgbm_n_seeds: int = 2
+    # Default: 4-seed right-tail ExtraTrees dual-head (L2 regression + raw-return asymmetric classifier)
+    # on industry-residual 10/20/40d targets (preserving market beta and right-tail upside).
+    model_architecture: ModelArchitecture = "right_tail_extratrees"
     target_mode: TargetMode = "industry_residual"
     target_clip_low: float = -0.25
     target_clip_high: float = 0.60
@@ -94,8 +92,6 @@ class SmallCapMLConfig:
     cov_window: int = 60
     cov_candidate_pool_k: int = 65
     hold_mv_pct: float = 0.60
-    # Causal 5-trading-day chase-surge new-entry guard (blocks new buys with ret5 > threshold; keeps existing holds)
-    max_entry_ret5: float | None = 0.15
 
     # Legacy daily buffered top-K portfolio parameters (used when portfolio_allocator == "buffered_topk")
     top_k: int = 20
@@ -151,12 +147,8 @@ class SmallCapMLConfig:
             raise ValueError("smallcap_mv_pct must lie in (0, 1]")
         if self.feature_set not in ("core", "extended"):
             raise ValueError(f"Unsupported feature_set: {self.feature_set}")
-        if self.model_architecture not in ("right_tail_hetero_tree", "right_tail_extratrees", "legacy_lowvol_three_tree"):
+        if self.model_architecture not in ("right_tail_extratrees", "legacy_lowvol_three_tree"):
             raise ValueError(f"Unsupported model_architecture: {self.model_architecture}")
-        if not (0.0 <= self.hetero_lgbm_weight <= 1.0):
-            raise ValueError("hetero_lgbm_weight must lie in [0, 1]")
-        if self.hetero_lgbm_n_seeds < 1:
-            raise ValueError("hetero_lgbm_n_seeds must be >= 1")
         if self.target_mode not in ("industry_residual", "beta_ind_residual"):
             raise ValueError(f"Unsupported target_mode: {self.target_mode}")
         if self.portfolio_allocator not in ("cov_l1_convex", "buffered_topk"):
@@ -173,8 +165,6 @@ class SmallCapMLConfig:
             raise ValueError("cov_window must be >= 10 and cov_candidate_pool_k >= 5")
         if not (self.smallcap_mv_pct <= self.hold_mv_pct <= 1.0):
             raise ValueError("hold_mv_pct must lie in [smallcap_mv_pct, 1]")
-        if self.max_entry_ret5 is not None and self.max_entry_ret5 <= 0.0:
-            raise ValueError("max_entry_ret5 must be > 0 when set")
         if self.target_clip_low >= self.target_clip_high:
             raise ValueError("target_clip_low must be strictly less than target_clip_high")
         if abs((self.right_tail_reg_weight + self.right_tail_cls_weight) - 1.0) > 1e-6:
@@ -223,23 +213,9 @@ class SmallCapMLConfig:
             raise ValueError("shield_rebal_weeks must be >= 1")
 
     @classmethod
-    def single_extratrees_baseline(cls, **overrides: object) -> SmallCapMLConfig:
-        """Construct the previous 4-seed single-family right-tail ExtraTrees + cov_l1_convex baseline."""
-        defaults: dict[str, object] = {
-            "model_architecture": "right_tail_extratrees",
-            "max_entry_ret5": None,
-        }
-        defaults.update(overrides)
-        return cls(**defaults)  # type: ignore[arg-type]
-
-    @classmethod
     def buffered_topk_baseline(cls, **overrides: object) -> SmallCapMLConfig:
         """Construct the previous 4-seed right-tail ExtraTrees + buffered equal-weight Top-20 baseline."""
-        defaults: dict[str, object] = {
-            "model_architecture": "right_tail_extratrees",
-            "portfolio_allocator": "buffered_topk",
-            "max_entry_ret5": None,
-        }
+        defaults: dict[str, object] = {"portfolio_allocator": "buffered_topk"}
         defaults.update(overrides)
         return cls(**defaults)  # type: ignore[arg-type]
 
@@ -250,7 +226,6 @@ class SmallCapMLConfig:
             "model_architecture": "legacy_lowvol_three_tree",
             "target_mode": "beta_ind_residual",
             "portfolio_allocator": "buffered_topk",
-            "max_entry_ret5": None,
             "target_clip_low": -0.20,
             "target_clip_high": 0.30,
             "use_vol_scaled_target": True,

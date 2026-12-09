@@ -51,9 +51,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--arch",
-        choices=("right_tail_hetero_tree", "right_tail_extratrees", "legacy_lowvol_three_tree"),
-        default="right_tail_hetero_tree",
-        help="Model architecture (default: right_tail_hetero_tree 65% ET + 35% LGBM champion).",
+        choices=("right_tail_extratrees", "legacy_lowvol_three_tree"),
+        default="right_tail_extratrees",
+        help="Model architecture (default: right_tail_extratrees 4-seed champion).",
     )
     parser.add_argument(
         "--allocator",
@@ -100,12 +100,11 @@ def main() -> None:
         initial_capital=args.capital,
         slippage_bps=args.slippage_bps,
     )
-    if args.arch == "legacy_lowvol_three_tree":
-        cfg = SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
-    elif args.arch == "right_tail_extratrees":
-        cfg = SmallCapMLConfig.single_extratrees_baseline(portfolio_allocator=args.allocator, **base_kwargs)
-    else:
-        cfg = SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
+    cfg = (
+        SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
+        if args.arch == "legacy_lowvol_three_tree"
+        else SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
+    )
     save_dir = None if args.no_save else args.save_dir
     res = run_smallcap_ml_backtest(cfg, save_dir=save_dir, verbose=True)
 

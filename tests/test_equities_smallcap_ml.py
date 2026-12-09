@@ -2403,12 +2403,9 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
 
 
 class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
-    def test_default_config_matches_round11_hetero_champion_and_legacy_factories(self) -> None:
+    def test_default_config_matches_round6_4seed_champion_and_legacy_factory(self) -> None:
         cfg = SmallCapMLConfig()
-        self.assertEqual(cfg.model_architecture, "right_tail_hetero_tree")
-        self.assertAlmostEqual(cfg.hetero_lgbm_weight, 0.35, places=6)
-        self.assertEqual(cfg.hetero_lgbm_n_seeds, 2)
-        self.assertAlmostEqual(cfg.max_entry_ret5, 0.15, places=6)
+        self.assertEqual(cfg.model_architecture, "right_tail_extratrees")
         self.assertEqual(cfg.target_mode, "industry_residual")
         self.assertEqual(cfg.horizons, (10, 20, 40))
         self.assertEqual(cfg.horizon_weights, (0.25, 0.45, 0.30))
@@ -2418,14 +2415,8 @@ class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
         self.assertAlmostEqual(cfg.asym_bot_weight, 0.35)
         self.assertEqual(cfg.n_seeds, 4)
 
-        et_only = SmallCapMLConfig.single_extratrees_baseline()
-        self.assertEqual(et_only.model_architecture, "right_tail_extratrees")
-        self.assertIsNone(et_only.max_entry_ret5)
-        self.assertEqual(et_only.portfolio_allocator, "cov_l1_convex")
-
         leg = SmallCapMLConfig.legacy_lowvol_baseline()
         self.assertEqual(leg.model_architecture, "legacy_lowvol_three_tree")
-        self.assertIsNone(leg.max_entry_ret5)
         self.assertEqual(leg.target_mode, "beta_ind_residual")
         self.assertEqual(leg.horizons, (5, 10, 20))
         self.assertEqual(leg.horizon_weights, (0.30, 0.45, 0.25))
@@ -2444,7 +2435,7 @@ class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
         mask = np.ones((n_t, n_s), dtype=bool)
         vol20 = np.full((n_t, n_s), 0.025, dtype=np.float64)
         tgts = {h: rng.normal(0.0, 0.09, size=(n_t, n_s)) for h in (10, 20)}
-        cfg_et = SmallCapMLConfig.single_extratrees_baseline(
+        cfg = SmallCapMLConfig(
             horizons=(10, 20),
             horizon_weights=(0.45, 0.55),
             train_window=160,
@@ -2457,12 +2448,12 @@ class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
         # Bit-for-bit parity against Round-6 validated run_walkforward_flexible_horizons
         p_reg_prod, p_cls_prod = run_walkforward_right_tail_extratrees(
             X, mask, mask, tgts, vol20, dates,
-            train_window=cfg_et.train_window, n_seeds=2, num_threads=2,
-            n_rounds=cfg_et.et_n_rounds, min_data_in_leaf=cfg_et.et_min_data_in_leaf,
+            train_window=cfg.train_window, n_seeds=2, num_threads=2,
+            n_rounds=cfg.et_n_rounds, min_data_in_leaf=cfg.et_min_data_in_leaf,
             min_train_end=100, min_daily_obs=30, min_groups=5, verbose=False,
         )
         p_reg_ref, p_cls_ref = run_walkforward_flexible_horizons(
-            X, mask, mask, tgts, vol20, dates, cfg_et,
+            X, mask, mask, tgts, vol20, dates, cfg,
             FlexibleObjectiveConfig(
                 use_vol_scaling=False, clip_low=-0.25, clip_high=0.60, use_huber_blend=False,
                 w_bot=0.35, extra_trees=True, train_classifier=True, n_seeds=2, tag="ref",
@@ -2481,8 +2472,8 @@ class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
             tgts_p[h][cut:] = 0.55
         p_reg_p, p_cls_p = run_walkforward_right_tail_extratrees(
             X, mask, mask, tgts_p, vol20, dates,
-            train_window=cfg_et.train_window, n_seeds=2, num_threads=2,
-            n_rounds=cfg_et.et_n_rounds, min_data_in_leaf=cfg_et.et_min_data_in_leaf,
+            train_window=cfg.train_window, n_seeds=2, num_threads=2,
+            n_rounds=cfg.et_n_rounds, min_data_in_leaf=cfg.et_min_data_in_leaf,
             min_train_end=100, min_daily_obs=30, min_groups=5, verbose=False,
         )
         for k in p_reg_prod:
@@ -2490,27 +2481,11 @@ class TestRightTailExtraTreesProductionUpgrade(unittest.TestCase):
         for k in p_cls_prod:
             np.testing.assert_allclose(p_cls_prod[k][:cut], p_cls_p[k][:cut], equal_nan=True, atol=1e-10)
 
-        # Single-family ET, hetero default, and legacy architectures all execute cleanly via train_smallcap_ml_ensemble
-        ens_et = train_smallcap_ml_ensemble(X, mask, tgts, vol20, dates, cfg_et, verbose=False)
+        # Both production and legacy architectures execute cleanly via train_smallcap_ml_ensemble
+        ens_new = train_smallcap_ml_ensemble(X, mask, tgts, vol20, dates, cfg, verbose=False)
         self.assertEqual(
-            set(ens_et.keys()),
+            set(ens_new.keys()),
             {"extratrees_regression", "extratrees_asymmetric_classifier", "probit_ensemble"},
-        )
-        cfg_hetero = SmallCapMLConfig(
-            horizons=(10, 20),
-            horizon_weights=(0.45, 0.55),
-            train_window=160,
-            n_seeds=2,
-            num_threads=2,
-            et_n_rounds=10,
-            lgbm_n_rounds=10,
-            et_min_data_in_leaf=20,
-            lgbm_min_data_in_leaf=20,
-        )
-        ens_hetero = train_smallcap_ml_ensemble(X, mask, tgts, vol20, dates, cfg_hetero, verbose=False)
-        self.assertEqual(
-            set(ens_hetero.keys()),
-            {"extratrees_right_tail", "lgbm_right_tail", "probit_ensemble"},
         )
         cfg_leg = SmallCapMLConfig.legacy_lowvol_baseline(
             horizons=(10, 20), horizon_weights=(0.45, 0.55), train_window=160, n_seeds=1, num_threads=2,
@@ -2988,143 +2963,8 @@ class TestCovarianceL1ProductionUpgrade(unittest.TestCase):
         args = gm_mod.parse_args([])
         self.assertEqual(args.strategy, "smallcap_ml")
         self.assertEqual(args.allocator, "cov_l1_convex")
-        self.assertIn("smallcap_ml_single_et", gm_mod.STRATEGY_REGISTRY)
         self.assertIn("smallcap_ml_topk", gm_mod.STRATEGY_REGISTRY)
         self.assertIn("smallcap_ml_legacy", gm_mod.STRATEGY_REGISTRY)
-
-
-class TestHeteroRightTailAndChaseGuardUpgrade(unittest.TestCase):
-    def test_production_hetero_tree_matches_round11_lab_bit_for_bit_and_is_causal(self) -> None:
-        from myquant.equities.hetero_denoising_signoff_research import run_walkforward_seed_tracked_tree_family
-        from myquant.equities.models import train_smallcap_ml_ensemble
-
-        rng = np.random.default_rng(131)
-        n_t, n_s, n_f = 220, 80, 8
-        dates = pd.date_range("2022-01-03", periods=n_t, freq="B", tz="UTC")
-        X = rng.normal(0.0, 1.0, size=(n_t, n_s, n_f)).astype(np.float32)
-        mask = np.ones((n_t, n_s), dtype=bool)
-        vol20 = np.full((n_t, n_s), 0.025, dtype=np.float64)
-        tgts = {h: rng.normal(0.0, 0.09, size=(n_t, n_s)) for h in (10, 20, 40)}
-        cfg = SmallCapMLConfig(
-            train_window=160,
-            n_seeds=2,
-            hetero_lgbm_n_seeds=2,
-            hetero_lgbm_weight=0.35,
-            num_threads=2,
-            et_n_rounds=10,
-            lgbm_n_rounds=10,
-            et_min_data_in_leaf=20,
-            lgbm_min_data_in_leaf=20,
-        )
-
-        ens_prod = train_smallcap_ml_ensemble(X, mask, tgts, vol20, dates, cfg, verbose=False)
-        sc_et_ref, _, _ = run_walkforward_seed_tracked_tree_family(
-            X, mask, mask, tgts, dates, cfg,
-            extra_trees=True, embargo_extra=2, n_seeds=2,
-            min_train_end=160, min_daily_obs=60, min_groups=12,
-            seed_offset=907, track_disagreement=False, verbose=False,
-        )
-        sc_lg_ref, _, _ = run_walkforward_seed_tracked_tree_family(
-            X, mask, mask, tgts, dates, cfg,
-            extra_trees=False, embargo_extra=2, n_seeds=2,
-            min_train_end=160, min_daily_obs=60, min_groups=12,
-            seed_offset=1301, track_disagreement=False, verbose=False,
-        )
-        sc_ref = 0.65 * sc_et_ref + 0.35 * sc_lg_ref
-        np.testing.assert_allclose(ens_prod["extratrees_right_tail"], sc_et_ref, equal_nan=True, atol=1e-10)
-        np.testing.assert_allclose(ens_prod["lgbm_right_tail"], sc_lg_ref, equal_nan=True, atol=1e-10)
-        np.testing.assert_allclose(ens_prod["probit_ensemble"], sc_ref, equal_nan=True, atol=1e-10)
-
-        # Strict causality: future target perturbation after cut leaves pre-cut scores untouched
-        cut = 180
-        tgts_p = {h: v.copy() for h, v in tgts.items()}
-        for h in tgts_p:
-            tgts_p[h][cut:] = 0.55
-        ens_p = train_smallcap_ml_ensemble(X, mask, tgts_p, vol20, dates, cfg, verbose=False)
-        np.testing.assert_allclose(ens_prod["probit_ensemble"][:cut], ens_p["probit_ensemble"][:cut], equal_nan=True, atol=1e-10)
-
-    def test_entry_chase_guard_blocks_new_chasers_and_keeps_held_winners(self) -> None:
-        from myquant.equities.portfolio_optimizer import build_covariance_l1_weights
-        from myquant.equities.strategy import apply_entry_chase_guard
-
-        rng = np.random.default_rng(19)
-        n_t, n_s = 25, 30
-        close_p = np.ones((n_t, n_s), dtype=np.float64) * 10.0
-        # Stock 0 and Stock 2 both jump +22% at t=10
-        close_p[10:, 0] = 12.2
-        close_p[10:, 2] = 12.2
-        traded = np.ones((n_t, n_s), dtype=bool)
-        base_entry = np.ones((n_t, n_s), dtype=bool)
-
-        guarded = apply_entry_chase_guard(base_entry, close_p, traded, max_entry_ret5=0.15)
-        self.assertTrue(bool(guarded[9, 0]))
-        self.assertFalse(bool(guarded[10, 0]))
-        self.assertFalse(bool(guarded[10, 2]))
-        self.assertTrue(bool(guarded[10, 1]))
-        # Disabled when max_entry_ret5 is None
-        unguarded = apply_entry_chase_guard(base_entry, close_p, traded, max_entry_ret5=None)
-        np.testing.assert_array_equal(unguarded, base_entry)
-
-        # In cov_l1_convex: stock 0 already held before t=10 is NOT force-sold; non-held stock 2 is blocked at t=10
-        ret = rng.normal(0.0, 0.015, size=(n_t, n_s))
-        sw_l1 = np.array([f"IND_{i % 6}" for i in range(n_s)])
-        score = np.full((n_t, n_s), 0.1, dtype=np.float64)
-        score[:, 0] = 2.2
-        score[:, 3:22] = 1.7
-        score[10:, 2] = 2.2
-        w = build_covariance_l1_weights(
-            score, ret, traded, guarded, np.ones((n_t, n_s), dtype=bool), sw_l1,
-            risk_budget=np.ones(n_t, dtype=np.float64), max_stock_weight=0.08, candidate_pool_k=30,
-        )
-        self.assertGreater(float(w[10, 0]), 0.02)
-        self.assertAlmostEqual(float(w[10, 2]), 0.0, places=6)
-
-    def test_live_signal_generator_supports_hetero_tree_and_chase_guard_end_to_end(self) -> None:
-        import importlib.util
-        import tempfile
-        from pathlib import Path
-        try:
-            from tests.test_equities_alternative_strategies import _build_synthetic_archive
-        except ImportError:
-            from test_equities_alternative_strategies import _build_synthetic_archive
-
-        sig_spec = importlib.util.spec_from_file_location(
-            "gen_sig_hetero_e2e_test",
-            Path(__file__).resolve().parents[1] / "scripts" / "equities" / "generate_daily_signals.py",
-        )
-        sig_mod = importlib.util.module_from_spec(sig_spec)
-        assert sig_spec is not None and sig_spec.loader is not None
-        sig_spec.loader.exec_module(sig_mod)
-
-        args = sig_mod.parse_args([])
-        self.assertEqual(args.arch, "right_tail_hetero_tree")
-        self.assertEqual(args.allocator, "cov_l1_convex")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            eq_dir, etf_dir = _build_synthetic_archive(root, n_t=230, n_s=90, seed=173)
-            out_dir = root / "live_out"
-            cfg = SmallCapMLConfig(
-                equity_data_dir=eq_dir,
-                macro_etf_dir=etf_dir,
-                train_window=160,
-                n_seeds=2,
-                hetero_lgbm_n_seeds=2,
-                num_threads=2,
-                et_n_rounds=10,
-                lgbm_n_rounds=10,
-                et_min_data_in_leaf=20,
-                lgbm_min_data_in_leaf=20,
-            )
-            out_df, summary = sig_mod.generate_live_signals(
-                cfg, output_dir=out_dir, tail_days=230, score_days=20, verbose=False
-            )
-            self.assertEqual(summary["model_architecture"], "right_tail_hetero_tree")
-            self.assertAlmostEqual(summary["hetero_lgbm_weight"], 0.35, places=6)
-            self.assertAlmostEqual(summary["max_entry_ret5"], 0.15, places=6)
-            self.assertIn("chase_guard_excluded", summary)
-            self.assertGreater(len(out_df), 0)
-            self.assertTrue((out_dir / "latest_target_weights.csv").exists())
 
 
 if __name__ == "__main__":

@@ -50,8 +50,6 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         cfg = SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
     elif args.strategy == "smallcap_ml_topk":
         cfg = SmallCapMLConfig.buffered_topk_baseline(**base_kwargs)
-    elif args.strategy == "smallcap_ml_single_et":
-        cfg = SmallCapMLConfig.single_extratrees_baseline(portfolio_allocator=args.allocator, **base_kwargs)
     else:
         cfg = SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
     res = run_smallcap_ml_backtest(cfg, save_dir=None, verbose=True)
@@ -77,9 +75,6 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         "strategy": args.strategy,
         "config": {
             "model_architecture": cfg.model_architecture,
-            "hetero_lgbm_weight": cfg.hetero_lgbm_weight if cfg.model_architecture == "right_tail_hetero_tree" else 0.0,
-            "hetero_lgbm_n_seeds": cfg.hetero_lgbm_n_seeds if cfg.model_architecture == "right_tail_hetero_tree" else 0,
-            "max_entry_ret5": cfg.max_entry_ret5,
             "portfolio_allocator": cfg.portfolio_allocator,
             "max_stock_weight": cfg.max_stock_weight,
             "cov_vol_damping_beta": cfg.cov_vol_damping_beta,
@@ -144,7 +139,6 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
 
 STRATEGY_REGISTRY: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
     "smallcap_ml": _run_smallcap_ml_export,
-    "smallcap_ml_single_et": _run_smallcap_ml_export,
     "smallcap_ml_topk": _run_smallcap_ml_export,
     "smallcap_ml_legacy": _run_smallcap_ml_export,
 }

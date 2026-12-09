@@ -213,29 +213,6 @@ def apply_regime_state_machine(
     return equity_weights * scale[:, None]
 
 
-def apply_entry_chase_guard(
-    entry_mask: np.ndarray,
-    close_p: np.ndarray,
-    traded: np.ndarray,
-    *,
-    max_entry_ret5: float | None = 0.15,
-) -> np.ndarray:
-    """Exclude stocks with causal 5-trading-day close return > `max_entry_ret5` from new entries.
-
-    Applied strictly to `entry_mask` (never `hold_mask`), preventing short-term chase buying
-    while leaving existing winning holdings untouched.
-    """
-    mask_arr = np.asarray(entry_mask, dtype=bool)
-    if max_entry_ret5 is None:
-        return mask_arr
-    c = np.where(np.asarray(traded, dtype=bool) & np.isfinite(close_p) & (close_p > 0.0), close_p, np.nan)
-    prev_c5 = pd.DataFrame(c).ffill(limit=5).shift(5).to_numpy(dtype=np.float64)
-    ok = np.isfinite(c) & np.isfinite(prev_c5) & (prev_c5 > 0.0)
-    ret5 = np.where(ok, c / np.where(ok, prev_c5, 1.0) - 1.0, np.nan)
-    chase_flag = np.isfinite(ret5) & (ret5 > float(max_entry_ret5))
-    return mask_arr & (~chase_flag)
-
-
 def count_weekly_orders(weights: np.ndarray, active_mask: np.ndarray) -> float:
     """Approximate average weekly buy/sell order count (per 5 trading days)."""
     w = np.where(np.isfinite(weights), weights, 0.0)
@@ -529,14 +506,11 @@ def run_smallcap_ml_backtest(
         hold_mask = univ.base_liquid & (univ.mv_rank <= cfg.hold_mv_pct)
         if cfg.exclude_yjyg_landmine:
             hold_mask = hold_mask & (~univ.yjyg_landmine)
-        entry_mask = apply_entry_chase_guard(
-            univ.tradable_universe, close_p, traded, max_entry_ret5=cfg.max_entry_ret5
-        )
         w_final = build_covariance_l1_weights(
             sc_smooth,
             ret,
             traded,
-            entry_mask,
+            univ.tradable_universe,
             hold_mask,
             sw_l1,
             risk_budget=regime_budget,
