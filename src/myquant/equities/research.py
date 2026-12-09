@@ -77,6 +77,7 @@ from myquant.equities.alternative_strategies import (
 from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
 from myquant.equities.continuous_portfolio_research import run_continuous_portfolio_research_lab
 from myquant.equities.denoising_research import run_denoising_research_lab
+from myquant.equities.hetero_denoising_signoff_research import run_hetero_denoising_signoff_lab
 from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
 from myquant.equities.trinity_research import run_trinity_research_lab
@@ -95,6 +96,7 @@ ResearchSuite = Literal[
     "signoff",
     "continuous_portfolio",
     "denoising",
+    "hetero_signoff",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3270,6 +3272,55 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(den.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
+    hs = report.get("hetero_signoff_lab")
+    if hs:
+        hm = hs.get("meta", {})
+        lines.append("## 1. Heterogeneous Denoising & Uncertainty Control Scorecard (IS <= 2022 | Blind OOS >= 2023)")
+        lines.append(
+            f"- is_selected_champion: `{hm.get('is_selected_champion')}` "
+            f"(tier: `{hm.get('is_selected_tier')}`) | variants: `{hm.get('n_variants')}` | "
+            f"et_seeds: `{hm.get('et_seeds')}` | lgbm_seeds: `{hm.get('lgbm_seeds')}` | "
+            f"plateau_checks: `{hm.get('plateau_checks')}`"
+        )
+        lines.append(_df_to_markdown_table(hs.get("ablation_ladder", [])))
+        lines.append("")
+
+        lines.append("## 2. Portfolio Diversification & Trade-Level Payoff Profile")
+        lines.append(_df_to_markdown_table(hs.get("structure_and_trade_audit", [])))
+        lines.append("")
+
+        lines.append("## 3. Losing-Trade Forensics Before vs After (Finalists Entry Buckets)")
+        lines.append(_df_to_markdown_table(hs.get("losing_trade_forensics_comparison", [])))
+        lines.append("")
+
+        lines.append("## 4. Macro ETF Shield De-Bubbling Audit (6 Idle-Cash Regimes)")
+        lines.append(_df_to_markdown_table(hs.get("shield_debubbling_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Institutional Capital Capacity (0.5M-20M CNY) x Slippage (8-30 bps) Stress Grid")
+        lines.append(_df_to_markdown_table(hs.get("capacity_slippage_grid", [])))
+        lines.append("")
+
+        lines.append("## 6. Parameter Neighborhood Plateau Audit (Around IS-Selected Champion)")
+        lines.append(_df_to_markdown_table(hs.get("parameter_plateau_audit", [])))
+        lines.append("")
+
+        lines.append("## 7. Per-Seed Stability, Monthly Win-Rate & Max Underwater Recovery Audit")
+        lines.append(_df_to_markdown_table(hs.get("seed_and_monthly_stability", [])))
+        lines.append("")
+
+        lines.append("## 8. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% & Max Drawdown%)")
+        lines.append(_df_to_markdown_table(hs.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 9. Calendar-Year Returns Comparison (With Macro Shield)")
+        lines.append(_df_to_markdown_table(hs.get("yearly_returns_with_shield", [])))
+        lines.append("")
+
+        lines.append("## 10. Calendar-Year Returns Comparison (Pure Equity Leg Only, 0% Idle Cash)")
+        lines.append(_df_to_markdown_table(hs.get("yearly_returns_zero_cash", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3310,6 +3361,7 @@ def run_strategy_research(
         "signoff",
         "continuous_portfolio",
         "denoising",
+        "hetero_signoff",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3322,9 +3374,89 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_denoising = (suite == "denoising") or (
+    run_hetero_signoff = (suite == "hetero_signoff") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_hetero_signoff:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Round-11 Heterogeneous Denoising & Sign-Off Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        hs_res = run_hetero_denoising_signoff_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_hs: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "focused_signoff": True,
+                "hetero_signoff_lab": True,
+                "primary_model": "hetero_right_tail_et_lgbm_cov_l1",
+                "primary_model_n_seeds": int(hs_res["meta"]["et_seeds"]),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "hetero_signoff_lab": hs_res,
+        }
+        pd.DataFrame(hs_res["ablation_ladder"]).to_csv(out_dir / "hetero_signoff_ablation.csv", index=False)
+        pd.DataFrame(hs_res["structure_and_trade_audit"]).to_csv(
+            out_dir / "hetero_signoff_structure_trade.csv", index=False
+        )
+        pd.DataFrame(hs_res["losing_trade_forensics_comparison"]).to_csv(
+            out_dir / "hetero_signoff_forensics.csv", index=False
+        )
+        pd.DataFrame(hs_res["shield_debubbling_audit"]).to_csv(
+            out_dir / "hetero_signoff_shield_debubbling.csv", index=False
+        )
+        pd.DataFrame(hs_res["capacity_slippage_grid"]).to_csv(
+            out_dir / "hetero_signoff_capacity_slippage.csv", index=False
+        )
+        pd.DataFrame(hs_res["parameter_plateau_audit"]).to_csv(out_dir / "hetero_signoff_plateau.csv", index=False)
+        pd.DataFrame(hs_res["seed_and_monthly_stability"]).to_csv(
+            out_dir / "hetero_signoff_seed_stability.csv", index=False
+        )
+        pd.DataFrame(hs_res["crisis_window_audit"]).to_csv(out_dir / "hetero_signoff_crisis_windows.csv", index=False)
+        pd.DataFrame(hs_res["yearly_returns_with_shield"]).to_csv(
+            out_dir / "hetero_signoff_yearly_with_shield.csv", index=False
+        )
+        pd.DataFrame(hs_res["yearly_returns_zero_cash"]).to_csv(
+            out_dir / "hetero_signoff_yearly_zero_cash.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_hs, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_hs)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Hetero Sign-Off Lab completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_hs
+
+    run_denoising = suite == "denoising"
     if run_denoising:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

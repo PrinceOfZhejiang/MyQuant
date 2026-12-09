@@ -119,7 +119,7 @@ class TestDenoisingResearchLab(unittest.TestCase):
                 lgbm_n_rounds=12,
                 lgbm_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="denoising", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["denoising_lab"])
             den = report["denoising_lab"]
             self.assertEqual(den["meta"]["round"], 10)
