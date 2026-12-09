@@ -50,10 +50,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "signoff",
             "continuous_portfolio",
             "portfolio_breadth",
+            "adaptive_capacity",
             "full",
         ),
         default="full",
-        help="Research suite to execute (default: full -> 20-60 Stock Portfolio Breadth & Capacity Lab).",
+        help="Research suite to execute (default: full -> Lifecycle Liquidity-Adaptive Equal-Weight & Capacity Lab).",
     )
     parser.add_argument(
         "--models",

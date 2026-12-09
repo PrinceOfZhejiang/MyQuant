@@ -69,6 +69,7 @@ from myquant.equities.strategy import (
     compute_yearly_returns,
     count_weekly_orders,
 )
+from myquant.equities.adaptive_capacity_research import run_adaptive_capacity_research_lab
 from myquant.equities.alternative_strategies import (
     ALTERNATIVE_STRATEGY_CATALOG,
     ALTERNATIVE_STRATEGY_MAP,
@@ -95,6 +96,7 @@ ResearchSuite = Literal[
     "signoff",
     "continuous_portfolio",
     "portfolio_breadth",
+    "adaptive_capacity",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3263,6 +3265,47 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(breadth.get("yearly_returns_zero_cash", [])))
         lines.append("")
 
+    adapt = report.get("adaptive_capacity_lab")
+    if adapt:
+        am = adapt.get("meta", {})
+        lines.append("## 1. Closed-Loop Compounding Lifecycle Evolution (1M -> 100M CNY Start | Sqrt Impact + STAR 200-Share Lot)")
+        lines.append(
+            f"- variants: `{am.get('n_variants')}` | "
+            f"n_seeds: `{am.get('n_seeds')}` | "
+            f"impact_coeff: `{am.get('impact_coeff')}` | "
+            f"star_200_lot: `{am.get('enforce_star_200_lot')}` (STAR symbols: `{am.get('star_symbol_count')}`)"
+        )
+        lines.append(_df_to_markdown_table(adapt.get("lifecycle_compounding_audit", [])))
+        lines.append("")
+
+        lines.append("## 2. Stationary Constant-AUM Capacity Frontier (1M -> 200M CNY | Sqrt Impact + STAR 200-Share Lot)")
+        lines.append(_df_to_markdown_table(adapt.get("constant_aum_frontier", [])))
+        lines.append("")
+
+        lines.append("## 3. Slippage & Square-Root Market-Impact Sensitivity (Fixed 8bps vs Fixed 15bps vs Sqrt Impact)")
+        lines.append(_df_to_markdown_table(adapt.get("impact_sensitivity_audit", [])))
+        lines.append("")
+
+        lines.append("## 4. Lifecycle Breadth Smoothness, Diversification & STAR 200-Share Lot Audit")
+        lines.append(_df_to_markdown_table(adapt.get("smoothness_and_lot_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Per-Seed Stability, Monthly Win-Rate & Max Underwater Recovery (1M Lifecycle & 50M Constant AUM)")
+        lines.append(_df_to_markdown_table(adapt.get("seed_stability_audit", [])))
+        lines.append("")
+
+        lines.append("## 6. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% / Max Drawdown%)")
+        lines.append(_df_to_markdown_table(adapt.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 7. Calendar-Year Returns Comparison (1M CNY Compounding Lifecycle, With Macro Shield)")
+        lines.append(_df_to_markdown_table(adapt.get("yearly_returns_1m_lifecycle", [])))
+        lines.append("")
+
+        lines.append("## 8. Calendar-Year Returns Comparison (50M CNY Constant AUM, With Macro Shield)")
+        lines.append(_df_to_markdown_table(adapt.get("yearly_returns_50m_constant_aum", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3303,6 +3346,7 @@ def run_strategy_research(
         "signoff",
         "continuous_portfolio",
         "portfolio_breadth",
+        "adaptive_capacity",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3315,9 +3359,91 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_breadth = (suite == "portfolio_breadth") or (
+    run_adaptive = (suite == "adaptive_capacity") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_adaptive:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Lifecycle Liquidity-Adaptive Equal-Weight & Capacity Lab (suite={suite}) "
+                f"on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        adapt_res = run_adaptive_capacity_research_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_adapt: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "adaptive_capacity_lab": True,
+                "primary_model": cfg.model_architecture,
+                "primary_model_n_seeds": int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "adaptive_capacity_lab": adapt_res,
+        }
+        pd.DataFrame(adapt_res["lifecycle_compounding_audit"]).to_csv(
+            out_dir / "adaptive_lifecycle_compounding.csv", index=False
+        )
+        pd.DataFrame(adapt_res["constant_aum_frontier"]).to_csv(
+            out_dir / "adaptive_constant_aum_frontier.csv", index=False
+        )
+        pd.DataFrame(adapt_res["impact_sensitivity_audit"]).to_csv(
+            out_dir / "adaptive_impact_sensitivity.csv", index=False
+        )
+        pd.DataFrame(adapt_res["smoothness_and_lot_audit"]).to_csv(
+            out_dir / "adaptive_smoothness_and_lot.csv", index=False
+        )
+        pd.DataFrame(adapt_res["seed_stability_audit"]).to_csv(
+            out_dir / "adaptive_seed_stability.csv", index=False
+        )
+        pd.DataFrame(adapt_res["crisis_window_audit"]).to_csv(
+            out_dir / "adaptive_crisis_windows.csv", index=False
+        )
+        pd.DataFrame(adapt_res["yearly_returns_1m_lifecycle"]).to_csv(
+            out_dir / "adaptive_yearly_1m_lifecycle.csv", index=False
+        )
+        pd.DataFrame(adapt_res["yearly_returns_50m_constant_aum"]).to_csv(
+            out_dir / "adaptive_yearly_50m_constant_aum.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_adapt, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_adapt)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(
+                f"[Research] Lifecycle Liquidity-Adaptive Lab completed in {elapsed_total:.1f}s -> {md_path}",
+                flush=True,
+            )
+        return report_adapt
+
+    run_breadth = suite == "portfolio_breadth"
     if run_breadth:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

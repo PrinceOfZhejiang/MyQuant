@@ -82,7 +82,7 @@ class TestPortfolioBreadthResearchLab(unittest.TestCase):
                 et_n_rounds=12,
                 et_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="portfolio_breadth", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["portfolio_breadth_lab"])
             lab = report["portfolio_breadth_lab"]
             self.assertEqual(lab["meta"]["target_breadth_grid"], list(TARGET_BREADTH_GRID))

@@ -890,10 +890,10 @@ def run_portfolio_breadth_research_lab(
                 if len(seed_oos_cagrs) > 1
                 else 0.0,
                 "Seed_OOS_Sh_Min": round(float(np.min(seed_oos_sharpes)), 2) if seed_oos_sharpes else 0.0,
-                "Monthly_Win%": uw_prof.get("monthly_win_rate_pct", 0.0),
+                "Monthly_Win%": uw_prof.get("win_month_pct", 0.0),
                 "Worst_Month%": uw_prof.get("worst_month_pct", 0.0),
                 "Max_UW_Days": uw_prof.get("max_underwater_days", 0),
-                "Corr_vs_Base": uw_prof.get("corr_vs_baseline", 1.0),
+                "Corr_vs_Base": uw_prof.get("daily_corr_vs_prod", 1.0),
             }
         )
 
