@@ -10,6 +10,9 @@ import unittest
 import numpy as np
 
 from myquant.equities.adaptive_capacity_research import (
+    ADV_CAP_CONSTANT_AUMS,
+    ADV_CAP_KEY_VARIANTS,
+    ADV_CAP_LIFECYCLE_CAPITALS,
     AdaptiveAllocatorSpec,
     AdaptiveAllocatorState,
     CONSTANT_AUM_GRID,
@@ -19,6 +22,7 @@ from myquant.equities.adaptive_capacity_research import (
     POOL_CROSS_VARIANT_NAMES,
     POOL_MV_PCT_GRID,
     apply_a_share_board_execution_constraints,
+    build_adv_cap_sensitivity_specs,
     build_asymmetric_entry_ramp_scale,
     build_default_adaptive_specs,
     build_pool_expansion_specs,
@@ -303,7 +307,7 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 et_n_rounds=10,
                 et_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="pool_liquidity_expansion", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["pool_liquidity_expansion_lab"])
             lab = report["pool_liquidity_expansion_lab"]
 
@@ -335,6 +339,98 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 "pool_exp_crisis_windows.csv",
                 "pool_exp_yearly_1m_lifecycle.csv",
                 "pool_exp_yearly_100m_aum.csv",
+            ):
+                self.assertTrue((out_dir / csv_name).exists(), f"Missing exported CSV: {csv_name}")
+
+    def test_adv_cap_sensitivity_specs_and_tighter_cap_expands_earlier(self) -> None:
+        specs = build_adv_cap_sensitivity_specs()
+        self.assertEqual(len(specs), 10)
+        by_name = {s.name: s for s in specs}
+        self.assertAlmostEqual(by_name["aew_k30_cap05"].adv_cap_pct, 0.005, places=6)
+        self.assertAlmostEqual(by_name["aew_k30_cap25_prod"].adv_cap_pct, 0.025, places=6)
+        self.assertEqual(by_name["aew_k20_cap05"].min_k, 20)
+        for s in specs:
+            self.assertAlmostEqual(
+                float(s.per_stock_adv_gate_pct or 0.0),
+                round(1.20 * s.adv_cap_pct, 6),
+                places=6,
+            )
+
+        n_s = 160
+        score = np.linspace(4.0, -1.0, n_s)
+        entry = np.ones(n_s, dtype=bool)
+        close = np.full(n_s, 15.0, dtype=np.float64)
+        adv20 = np.full(n_s, 35_000_000.0, dtype=np.float64)
+        ind_codes = np.arange(n_s) % 20
+        is_star = np.zeros(n_s, dtype=bool)
+
+        held_counts: dict[str, int] = {}
+        for name in ("aew_k30_cap05", "aew_k30_cap10", "aew_k30_cap25_prod"):
+            sp = by_name[name]
+            st = AdaptiveAllocatorState.create(n_s, min_k=sp.min_k)
+            w, _ = step_adaptive_portfolio_weights(
+                sp,
+                st,
+                score,
+                entry,
+                close,
+                adv20,
+                ind_codes,
+                is_star,
+                capital_cny=25_000_000.0,
+                regime_scale=1.0,
+            )
+            held_counts[name] = int(np.sum(w > 1e-4))
+        self.assertGreater(held_counts["aew_k30_cap05"], held_counts["aew_k30_cap10"])
+        self.assertGreater(held_counts["aew_k30_cap10"], held_counts["aew_k30_cap25_prod"])
+
+    def test_end_to_end_default_full_suite_runs_adv_cap_sensitivity_lab(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eq_dir, etf_dir = _build_synthetic_archive(root, n_t=210, n_s=170, seed=523)
+            out_dir = root / "out"
+            cfg = SmallCapMLConfig(
+                equity_data_dir=eq_dir,
+                macro_etf_dir=etf_dir,
+                eval_start="2022-01-03",
+                is_end="2022-07-31",
+                train_window=160,
+                n_seeds=2,
+                num_threads=2,
+                et_n_rounds=10,
+                et_min_data_in_leaf=20,
+            )
+            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            self.assertTrue(report["meta"]["adv_cap_sensitivity_lab"])
+            lab = report["adv_cap_sensitivity_lab"]
+
+            n_specs = len(build_adv_cap_sensitivity_specs())
+            self.assertEqual(lab["meta"]["n_variants"], n_specs)
+            self.assertEqual(len(lab["lifecycle_compounding_audit"]), len(ADV_CAP_LIFECYCLE_CAPITALS) * n_specs)
+            self.assertEqual(len(lab["constant_aum_frontier"]), len(ADV_CAP_CONSTANT_AUMS) * n_specs)
+            self.assertEqual(len(lab["seed_stability_audit"]), 2 * len(ADV_CAP_KEY_VARIANTS))
+            self.assertTrue(lab["yearly_holdings_1m_lifecycle"])
+            self.assertIn("MaxHold", lab["lifecycle_compounding_audit"][0])
+            self.assertIn("EndNAV_M_prod25", lab["yearly_holdings_1m_lifecycle"][0])
+
+            md = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
+            self.assertIn("[AI_HANDOFF_BEGIN]", md)
+            self.assertIn("[AI_HANDOFF_END]", md)
+            self.assertIn("Year-by-Year Average Active Holdings Trajectory", md)
+            self.assertIn("aew_k30_cap05", md)
+            self.assertIn("aew_k30_cap25_prod", md)
+
+            parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["adv_cap_sensitivity_lab"]["meta"]["n_variants"], n_specs)
+
+            for csv_name in (
+                "adv_cap_lifecycle_compounding.csv",
+                "adv_cap_yearly_holdings_1m.csv",
+                "adv_cap_constant_aum_frontier.csv",
+                "adv_cap_seed_stability.csv",
+                "adv_cap_crisis_windows.csv",
+                "adv_cap_yearly_1m_lifecycle.csv",
+                "adv_cap_yearly_25m_aum.csv",
             ):
                 self.assertTrue((out_dir / csv_name).exists(), f"Missing exported CSV: {csv_name}")
 

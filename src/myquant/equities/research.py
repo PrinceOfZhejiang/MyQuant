@@ -71,6 +71,7 @@ from myquant.equities.strategy import (
 )
 from myquant.equities.adaptive_capacity_research import (
     run_adaptive_capacity_research_lab,
+    run_adv_cap_sensitivity_lab,
     run_pool_liquidity_expansion_lab,
 )
 from myquant.equities.alternative_strategies import (
@@ -101,6 +102,7 @@ ResearchSuite = Literal[
     "portfolio_breadth",
     "adaptive_capacity",
     "pool_liquidity_expansion",
+    "adv_cap_sensitivity",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3350,6 +3352,46 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(pool_lab.get("yearly_returns_100m_constant_aum", [])))
         lines.append("")
 
+    adv_lab = report.get("adv_cap_sensitivity_lab")
+    if adv_lab:
+        am = adv_lab.get("meta", {})
+        lines.append(
+            "## 1. Closed-Loop Compounding Lifecycle (1M -> 30M Start | ADV Cap 0.5% -> 2.5%, MinK 30 vs 20)"
+        )
+        lines.append(
+            f"- adv_cap_pct_grid: `{am.get('adv_cap_pct_grid')}` | "
+            f"variants: `{am.get('n_variants')}` | "
+            f"n_seeds: `{am.get('n_seeds')}` | "
+            f"impact_coeff: `{am.get('impact_coeff')}` | "
+            f"star_200_lot: `{am.get('enforce_star_200_lot')}`"
+        )
+        lines.append(_df_to_markdown_table(adv_lab.get("lifecycle_compounding_audit", [])))
+        lines.append("")
+
+        lines.append("## 2. Year-by-Year Average Active Holdings Trajectory (1M CNY Compounding Lifecycle)")
+        lines.append(_df_to_markdown_table(adv_lab.get("yearly_holdings_1m_lifecycle", [])))
+        lines.append("")
+
+        lines.append("## 3. Stationary Constant-AUM Capacity Frontier (1M -> 100M CNY | Sqrt Impact + STAR 200-Share Lot)")
+        lines.append(_df_to_markdown_table(adv_lab.get("constant_aum_frontier", [])))
+        lines.append("")
+
+        lines.append("## 4. Per-Seed Stability, Monthly Win-Rate & Max Underwater Recovery (1M Life & 25M ConstAUM)")
+        lines.append(_df_to_markdown_table(adv_lab.get("seed_stability_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Historical Crisis & Policy Surge Window Stress Audit (Cum Return% / Max Drawdown%)")
+        lines.append(_df_to_markdown_table(adv_lab.get("crisis_window_audit", [])))
+        lines.append("")
+
+        lines.append("## 6. Calendar-Year Returns Comparison (1M CNY Compounding Lifecycle, With Macro Shield)")
+        lines.append(_df_to_markdown_table(adv_lab.get("yearly_returns_1m_lifecycle", [])))
+        lines.append("")
+
+        lines.append("## 7. Calendar-Year Returns Comparison (25M CNY Constant AUM, With Macro Shield)")
+        lines.append(_df_to_markdown_table(adv_lab.get("yearly_returns_25m_constant_aum", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3392,6 +3434,7 @@ def run_strategy_research(
         "portfolio_breadth",
         "adaptive_capacity",
         "pool_liquidity_expansion",
+        "adv_cap_sensitivity",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3404,9 +3447,88 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_pool_exp = (suite == "pool_liquidity_expansion") or (
+    run_adv_cap = (suite == "adv_cap_sensitivity") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_adv_cap:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running Single-Pass ADV Cap Sensitivity Lab (0.5%-2.5%, min_k 30 vs 20) "
+                f"(suite={suite}) on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        adv_res = run_adv_cap_sensitivity_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_adv: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "adv_cap_sensitivity_lab": True,
+                "primary_model": cfg.model_architecture,
+                "primary_model_n_seeds": int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "adv_cap_sensitivity_lab": adv_res,
+        }
+        pd.DataFrame(adv_res["lifecycle_compounding_audit"]).to_csv(
+            out_dir / "adv_cap_lifecycle_compounding.csv", index=False
+        )
+        pd.DataFrame(adv_res["yearly_holdings_1m_lifecycle"]).to_csv(
+            out_dir / "adv_cap_yearly_holdings_1m.csv", index=False
+        )
+        pd.DataFrame(adv_res["constant_aum_frontier"]).to_csv(
+            out_dir / "adv_cap_constant_aum_frontier.csv", index=False
+        )
+        pd.DataFrame(adv_res["seed_stability_audit"]).to_csv(
+            out_dir / "adv_cap_seed_stability.csv", index=False
+        )
+        pd.DataFrame(adv_res["crisis_window_audit"]).to_csv(
+            out_dir / "adv_cap_crisis_windows.csv", index=False
+        )
+        pd.DataFrame(adv_res["yearly_returns_1m_lifecycle"]).to_csv(
+            out_dir / "adv_cap_yearly_1m_lifecycle.csv", index=False
+        )
+        pd.DataFrame(adv_res["yearly_returns_25m_constant_aum"]).to_csv(
+            out_dir / "adv_cap_yearly_25m_aum.csv", index=False
+        )
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_adv, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_adv)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(
+                f"[Research] ADV Cap Sensitivity Lab completed in {elapsed_total:.1f}s -> {md_path}",
+                flush=True,
+            )
+        return report_adv
+
+    run_pool_exp = suite == "pool_liquidity_expansion"
     if run_pool_exp:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

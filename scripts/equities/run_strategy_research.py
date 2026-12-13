@@ -52,10 +52,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "portfolio_breadth",
             "adaptive_capacity",
             "pool_liquidity_expansion",
+            "adv_cap_sensitivity",
             "full",
         ),
         default="full",
-        help="Research suite to execute (default: full -> Multi-Pool 40/50/60%, Per-Stock ADV Gate & Staged Entry Ramp Lab).",
+        help="Research suite to execute (default: full -> Single-Pass ADV Cap Sensitivity Lab 0.5%-2.5%).",
     )
     parser.add_argument(
         "--models",

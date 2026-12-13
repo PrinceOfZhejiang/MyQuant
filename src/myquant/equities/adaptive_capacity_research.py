@@ -722,6 +722,7 @@ def simulate_closed_loop_adaptive_portfolio(
     top10_w_active: list[float] = []
     ind_cnt_active: list[int] = []
     nav_track = np.full(n_t, float(initial_capital), dtype=np.float64)
+    target_k_series = np.full(n_t, np.nan, dtype=np.float64)
 
     prev_units = np.zeros(n_s, dtype=np.float64)
     prev_close = np.zeros(n_s, dtype=np.float64)
@@ -900,7 +901,9 @@ def simulate_closed_loop_adaptive_portfolio(
             )
             cur_pending_lev = float(np.sum(pending_w))
             if cur_pending_lev > 0.05:
-                target_holdings_active.append(int(np.sum(pending_w > 1e-4)))
+                k_now = int(np.sum(pending_w > 1e-4))
+                target_holdings_active.append(k_now)
+                target_k_series[t] = float(k_now)
             prev_pending_lev = cur_pending_lev
         else:
             assert spec is not None
@@ -920,7 +923,9 @@ def simulate_closed_loop_adaptive_portfolio(
             # Release deadband on multi-day ramp transition days so staged buys are not blocked
             pending_buf = 0.0 if abs(cur_pending_lev - prev_pending_lev) > 0.05 else dyn_buf
             if cur_pending_lev > 0.05:
-                target_holdings_active.append(int(np.sum(pending_w > 1e-4)))
+                k_now = int(np.sum(pending_w > 1e-4))
+                target_holdings_active.append(k_now)
+                target_k_series[t] = float(k_now)
             prev_pending_lev = cur_pending_lev
 
     # Smoothness & lifecycle trajectory statistics
@@ -948,10 +953,13 @@ def simulate_closed_loop_adaptive_portfolio(
     return {
         "tot_ret": pd.Series(tot_ret, index=dates_eval),
         "eq_ret": pd.Series(eq_ret, index=dates_eval),
+        "target_k_series": pd.Series(target_k_series, index=dates_eval),
+        "nav_series": pd.Series(nav_track, index=dates_eval),
         "final_nav_m": round(float(nav_track[-1]) / 1_000_000.0, 2) if n_t > 0 else 0.0,
         "ann_to": round(ann_to, 2),
         "orders_wk": round(orders_wk, 1),
         "avg_tgt_hold": round(float(np.mean(th_arr)), 1) if len(th_arr) > 0 else 0.0,
+        "max_tgt_hold": int(np.max(th_arr)) if len(th_arr) > 0 else 0,
         "avg_real_hold": round(float(np.mean(real_holdings_active)), 1) if real_holdings_active else 0.0,
         "start_hold": round(start_hold, 1),
         "mid_hold": round(mid_hold, 1),
@@ -2203,5 +2211,530 @@ def run_pool_liquidity_expansion_lab(
         "crisis_window_audit": crisis_rows,
         "yearly_returns_1m_lifecycle": yearly_1m_rows,
         "yearly_returns_100m_constant_aum": yearly_100m_rows,
+    }
+
+
+ADV_CAP_LIFECYCLE_CAPITALS: tuple[float, ...] = (
+    1_000_000.0,
+    5_000_000.0,
+    10_000_000.0,
+    30_000_000.0,
+)
+ADV_CAP_CONSTANT_AUMS: tuple[float, ...] = (
+    1_000_000.0,
+    10_000_000.0,
+    25_000_000.0,
+    50_000_000.0,
+    100_000_000.0,
+)
+ADV_CAP_KEY_VARIANTS: tuple[str, ...] = (
+    "aew_k30_cap05",
+    "aew_k30_cap08",
+    "aew_k30_cap10",
+    "aew_k30_cap15",
+    "aew_k30_cap25_prod",
+    "aew_k20_cap05",
+    "aew_k20_cap10",
+)
+
+
+def build_adv_cap_sensitivity_specs() -> list[AdaptiveAllocatorSpec]:
+    """Build 10 adaptive equal-weight specs sweeping adv_cap_pct from 0.5% to 2.5% (min_k 30 vs 20)."""
+    specs: list[AdaptiveAllocatorSpec] = []
+    for cap_pct, tag in (
+        (0.005, "05"),
+        (0.008, "08"),
+        (0.010, "10"),
+        (0.012, "12"),
+        (0.015, "15"),
+        (0.020, "20"),
+        (0.025, "25_prod"),
+    ):
+        gate_pct = round(1.20 * cap_pct, 6)
+        specs.append(
+            AdaptiveAllocatorSpec(
+                name=f"aew_k30_cap{tag}",
+                family="prod_baseline" if cap_pct == 0.025 else "k30_adv_cap_sweep",
+                mode="adaptive_ew",
+                min_k=30,
+                max_k=180,
+                adv_cap_pct=cap_pct,
+                sell_buffer_mult=6,
+                min_hold_days=10,
+                max_ind_weight=0.25,
+                ema_span=20,
+                max_daily_k_step=1,
+                rebalance_buffer_mult=0.40,
+                hold_adv_gate_relax=0.70,
+                enforce_star_200_lot=True,
+                per_stock_adv_gate_pct=gate_pct,
+                entry_ramp_days=1,
+                description=f"Adaptive EW (min_k=30, max_k=180, adv_cap={cap_pct*100:.1f}%, gate={gate_pct*100:.2f}%)",
+            )
+        )
+    for cap_pct, tag in ((0.005, "05"), (0.008, "08"), (0.010, "10")):
+        gate_pct = round(1.20 * cap_pct, 6)
+        specs.append(
+            AdaptiveAllocatorSpec(
+                name=f"aew_k20_cap{tag}",
+                family="k20_adv_cap_compare",
+                mode="adaptive_ew",
+                min_k=20,
+                max_k=180,
+                adv_cap_pct=cap_pct,
+                sell_buffer_mult=6,
+                min_hold_days=10,
+                max_ind_weight=0.25,
+                ema_span=20,
+                max_daily_k_step=1,
+                rebalance_buffer_mult=0.40,
+                hold_adv_gate_relax=0.70,
+                enforce_star_200_lot=True,
+                per_stock_adv_gate_pct=gate_pct,
+                entry_ramp_days=1,
+                description=f"Adaptive EW (min_k=20, max_k=180, adv_cap={cap_pct*100:.1f}%, gate={gate_pct*100:.2f}%)",
+            )
+        )
+    return specs
+
+
+def run_adv_cap_sensitivity_lab(
+    cfg: SmallCapMLConfig,
+    *,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Run read-only single-pass ADV cap sensitivity lab (0.5%-2.5%, min_k 30 vs 20) on bottom-40% pool."""
+    t_start = time.time()
+    for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required equity research file not found: {p}")
+
+    needed_keys = set(ALT_PANEL_KEYS) | {
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "board",
+        "days_since_ipo",
+        "margin_balance",
+        "margin_buy",
+        "bench_000852_SH",
+        "bench_932000_CSI",
+    }
+    with np.load(cfg.panel_path, allow_pickle=False) as zp:
+        panel_data = {k: zp[k] for k in zp.files if k in needed_keys}
+
+    all_dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
+    sw_l1 = panel_data["sw_l1"]
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
+    board_arr = np.asarray(panel_data["board"], dtype=str)
+    is_star = np.char.lower(board_arr) == "star"
+
+    start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+    eval_mask = np.asarray(all_dates >= start_ts, dtype=bool)
+    if cfg.eval_end is not None:
+        eval_mask = eval_mask & np.asarray(all_dates <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool)
+    if not np.any(eval_mask):
+        raise ValueError(f"No trading dates match eval window [{cfg.eval_start}, {cfg.eval_end}]")
+
+    eval_dates = all_dates[eval_mask]
+    first_eval_idx = int(np.flatnonzero(eval_mask)[0])
+    predict_start_idx = 0 if start_ts <= pd.Timestamp("2018-01-01", tz="UTC") else max(0, first_eval_idx - 35)
+
+    is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))
+    is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
+    oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
+
+    if verbose:
+        print(
+            f"[AdvCapLab] Loading causal universe & 85 features ({all_dates[0].date()}..{all_dates[-1].date()}, "
+            f"mv_pct={cfg.smallcap_mv_pct:.2f}, STAR={int(np.sum(is_star))})...",
+            flush=True,
+        )
+
+    with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(
+        cfg.hetero_extra_path, allow_pickle=True
+    ) as zh2:
+        univ: CausalUniverseMasks = build_causal_liquid_universe(panel_data, zh1, zh2, all_dates, cfg)
+        X_features = build_packed_smallcap_features(
+            panel_data,
+            zh1,
+            zh2,
+            univ.base_liquid,
+            univ.smallcap_pool,
+            univ.pv_mv,
+            feature_set=cfg.feature_set,
+        )
+
+    for unused_key in (
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "board",
+        "days_since_ipo",
+    ):
+        panel_data.pop(unused_key, None)
+    gc.collect()
+
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    ret = panel_data["returns"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+    amount = np.where(traded & np.isfinite(panel_data["amount"]), panel_data["amount"].astype(np.float64), np.nan)
+    adv_20d = rolling_mean(amount, 20, min_p=5)
+
+    _, train_tgts = build_training_targets(
+        open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
+    )
+
+    is_full_history = len(all_dates) >= 600
+    min_tr_end = 160 if is_full_history else 100
+    min_obs = 60 if is_full_history else 20
+    min_grps = 12 if is_full_history else 5
+
+    if verbose:
+        print(
+            f"[AdvCapLab] Single-pass training {cfg.n_seeds}-seed right-tail ExtraTrees ensemble...",
+            flush=True,
+        )
+    train_out = run_walkforward_seed_tracked_right_tail_extratrees(
+        X_features,
+        univ.smallcap_pool,
+        univ.smallcap_pool,
+        train_tgts,
+        univ.vol_20,
+        all_dates,
+        cfg,
+        predict_start_idx=predict_start_idx,
+        min_train_end=min_tr_end,
+        min_daily_obs=min_obs,
+        min_groups=min_grps,
+        verbose=verbose,
+    )
+    del X_features, train_tgts
+    gc.collect()
+
+    prod_probit = train_out["prod_probit"]
+    seed_probits: list[np.ndarray] = train_out["seed_probits"]
+    sc_smooth = rolling_mean(prod_probit, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else prod_probit
+    seed_smooths = [
+        rolling_mean(sp, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sp for sp in seed_probits
+    ]
+
+    in_bear = compute_bear_regime(
+        close_p,
+        ret,
+        traded,
+        univ.base_liquid,
+        univ.mv_rank,
+        univ.limit_down,
+        min_dwell=cfg.bear_min_dwell,
+        exit_ma20_mult=cfg.bear_exit_ma20_mult,
+        exit_breadth_min=cfg.bear_exit_breadth_min,
+        exit_confirm_days=cfg.bear_exit_confirm_days,
+    )
+    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+        len(all_dates),
+        mode=cfg.liquidity_regime_mode,
+        margin_balance=panel_data.get("margin_balance"),
+        margin_buy=panel_data.get("margin_buy"),
+        amount=panel_data.get("amount"),
+        traded=traded,
+        z_window=cfg.liquidity_z_window,
+        ignite_z=cfg.liquidity_ignite_z,
+        market_amount_ignite_z=cfg.market_amount_ignite_z,
+        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
+        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
+        frozen_z=cfg.liquidity_frozen_z,
+        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
+    )
+    is_april = np.asarray(all_dates.month == 4, dtype=bool)
+    effective_bear = in_bear & (~bear_fast_exit)
+    regime_scale = np.ones(len(all_dates), dtype=np.float64)
+    regime_scale = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_scale)
+    regime_scale = np.where(is_april, float(cfg.april_scale), regime_scale)
+    regime_scale = np.where(effective_bear, 0.0, regime_scale)
+
+    sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
+    sh_ret_eval = sh_ret_all[eval_mask]
+
+    open_eval = np.ascontiguousarray(open_p[eval_mask], dtype=np.float64)
+    close_eval = np.ascontiguousarray(close_p[eval_mask], dtype=np.float64)
+    traded_eval = np.ascontiguousarray(traded[eval_mask], dtype=bool)
+    amount_eval = np.ascontiguousarray(panel_data["amount"][eval_mask], dtype=np.float64)
+    vol20_eval = np.ascontiguousarray(univ.vol_20[eval_mask], dtype=np.float64)
+    luo_eval = np.ascontiguousarray(univ.limit_up_open[eval_mask], dtype=bool)
+    ldo_eval = np.ascontiguousarray(univ.limit_down_open[eval_mask], dtype=bool)
+    score_eval = np.ascontiguousarray(sc_smooth[eval_mask], dtype=np.float64)
+    entry_eval = np.ascontiguousarray(univ.tradable_universe[eval_mask], dtype=bool)
+    adv20_eval = np.ascontiguousarray(adv_20d[eval_mask], dtype=np.float64)
+    regime_eval = np.ascontiguousarray(regime_scale[eval_mask], dtype=np.float64)
+
+    del panel_data
+    gc.collect()
+
+    specs = build_adv_cap_sensitivity_specs()
+    spec_by_name = {s.name: s for s in specs}
+
+    def _run_sim(
+        spec: AdaptiveAllocatorSpec,
+        *,
+        score_mat: np.ndarray = score_eval,
+        capital_cny: float = 1_000_000.0,
+        aum_mode: AumMode = "compounding",
+    ) -> dict[str, Any]:
+        return simulate_closed_loop_adaptive_portfolio(
+            dates_eval=eval_dates,
+            open_eval=open_eval,
+            close_eval=close_eval,
+            traded_eval=traded_eval,
+            amount_eval=amount_eval,
+            vol20_eval=vol20_eval,
+            limit_up_open_eval=luo_eval,
+            limit_down_open_eval=ldo_eval,
+            score_eval=score_mat,
+            entry_eval=entry_eval,
+            adv20_eval=adv20_eval,
+            regime_scale_eval=regime_eval,
+            sh_ret_eval=sh_ret_eval,
+            ind_codes=ind_codes,
+            is_star=is_star,
+            cfg=cfg,
+            spec=spec,
+            initial_capital=capital_cny,
+            aum_mode=aum_mode,
+            base_slippage_bps=8.0,
+            impact_coeff=IMPACT_COEFF_DEFAULT,
+            enforce_star_200_lot=True,
+        )
+
+    # 1. Closed-Loop Compounding Lifecycle Evolution (1M / 5M / 10M / 30M Start)
+    if verbose:
+        print(
+            "[AdvCapLab] [1/5] Running Closed-Loop Compounding Lifecycle Evolution (1M -> 30M start x 10 tiers)...",
+            flush=True,
+        )
+    lifecycle_rows: list[dict[str, Any]] = []
+    lifecycle_tot_1m: dict[str, pd.Series] = {}
+    lifecycle_k_1m: dict[str, pd.Series] = {}
+    lifecycle_nav_1m_prod: pd.Series | None = None
+
+    for cap_cny in ADV_CAP_LIFECYCLE_CAPITALS:
+        cap_m = round(cap_cny / 1_000_000.0, 1)
+        for spec in specs:
+            sim = _run_sim(spec, capital_cny=cap_cny, aum_mode="compounding")
+            s_tot = sim["tot_ret"]
+            if cap_cny == 1_000_000.0:
+                lifecycle_tot_1m[spec.name] = s_tot
+                lifecycle_k_1m[spec.name] = sim["target_k_series"]
+                if spec.name == "aew_k30_cap25_prod":
+                    lifecycle_nav_1m_prod = sim["nav_series"]
+
+            mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+            mi = compute_perf_summary(s_tot.iloc[is_slice], cfg.trading_days_per_year) if np.any(is_slice) else {}
+            mo = compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+            lifecycle_rows.append(
+                {
+                    "InitCap_M": cap_m,
+                    "Variant": spec.name,
+                    "MinK": int(spec.min_k),
+                    "Cap%": round(spec.adv_cap_pct * 100.0, 2),
+                    "Gate%": round(float(spec.per_stock_adv_gate_pct or 0.0) * 100.0, 2),
+                    "EndNAV_M": sim["final_nav_m"],
+                    "Full_CAGR%": mf.get("CAGR%", 0.0),
+                    "Full_Sharpe": mf.get("Sharpe", 0.0),
+                    "Full_MDD%": mf.get("MDD%", 0.0),
+                    "IS_CAGR%": mi.get("CAGR%", 0.0),
+                    "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                    "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                    "OOS_MDD%": mo.get("MDD%", 0.0),
+                    "Hold_Start->End": f"{sim['start_hold']:.0f}->{sim['mid_hold']:.0f}->{sim['end_hold']:.0f}",
+                    "MaxHold": int(sim["max_tgt_hold"]),
+                    "AnnTO": sim["ann_to"],
+                    "Fill%": sim["fill_ratio_pct"],
+                    "ADV_Clip%": sim["adv_clip_pct"],
+                    "EffSlip_bps": sim["eff_slip_bps"],
+                    "P95_ADV%": sim["p95_adv_pct"],
+                    "OrdersWk": sim["orders_wk"],
+                }
+            )
+
+    # 2. Year-by-Year Holding Breadth Trajectory (1M CNY Compounding Lifecycle)
+    if verbose:
+        print("[AdvCapLab] [2/5] Summarizing Year-by-Year Holding Expansion Trajectory (1M Lifecycle)...", flush=True)
+    all_years = sorted({int(y) for y in eval_dates.year})
+    yearly_holdings_rows: list[dict[str, Any]] = []
+    for yr in all_years:
+        yr_mask = np.asarray(eval_dates.year == yr, dtype=bool)
+        nav_end_m = (
+            round(float(lifecycle_nav_1m_prod.to_numpy()[yr_mask][-1]) / 1_000_000.0, 2)
+            if (lifecycle_nav_1m_prod is not None and np.any(yr_mask))
+            else 0.0
+        )
+        row_h: dict[str, Any] = {"Year": yr, "EndNAV_M_prod25": nav_end_m}
+        for spec in specs:
+            k_vals = lifecycle_k_1m[spec.name].to_numpy()[yr_mask]
+            fin_k = k_vals[np.isfinite(k_vals)]
+            row_h[spec.name] = round(float(np.mean(fin_k)), 1) if len(fin_k) > 0 else 0.0
+        yearly_holdings_rows.append(row_h)
+
+    # 3. Stationary Constant-AUM Frontier (1M / 10M / 25M / 50M / 100M CNY)
+    if verbose:
+        print("[AdvCapLab] [3/5] Running Constant-AUM Capacity Frontier (1M -> 100M CNY)...", flush=True)
+    constant_rows: list[dict[str, Any]] = []
+    const_tot_25m: dict[str, pd.Series] = {}
+
+    for cap_cny in ADV_CAP_CONSTANT_AUMS:
+        cap_m = round(cap_cny / 1_000_000.0, 1)
+        for spec in specs:
+            sim = _run_sim(spec, capital_cny=cap_cny, aum_mode="constant_aum")
+            s_tot = sim["tot_ret"]
+            if cap_cny == 25_000_000.0:
+                const_tot_25m[spec.name] = s_tot
+            mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+            mo = compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+            constant_rows.append(
+                {
+                    "ConstAUM_M": cap_m,
+                    "Variant": spec.name,
+                    "MinK": int(spec.min_k),
+                    "Cap%": round(spec.adv_cap_pct * 100.0, 2),
+                    "AvgHold": sim["avg_tgt_hold"],
+                    "EffN": sim["eff_n"],
+                    "Full_CAGR%": mf.get("CAGR%", 0.0),
+                    "Full_Sharpe": mf.get("Sharpe", 0.0),
+                    "Full_MDD%": mf.get("MDD%", 0.0),
+                    "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                    "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                    "OOS_MDD%": mo.get("MDD%", 0.0),
+                    "AnnTO": sim["ann_to"],
+                    "OrdersWk": sim["orders_wk"],
+                    "Fill%": sim["fill_ratio_pct"],
+                    "ADV_Clip%": sim["adv_clip_pct"],
+                    "EffSlip_bps": sim["eff_slip_bps"],
+                    "P95_ADV%": sim["p95_adv_pct"],
+                }
+            )
+
+    # 4. Per-Seed Stability, Monthly Win-Rate & Max Underwater Recovery (1M Life & 25M ConstAUM)
+    if verbose:
+        print(f"[AdvCapLab] [4/5] Auditing {len(seed_smooths)}-seed stability on 1M Lifecycle & 25M AUM...", flush=True)
+    seed_rows: list[dict[str, Any]] = []
+    ref_1m = lifecycle_tot_1m["aew_k30_cap25_prod"]
+    ref_25m = const_tot_25m["aew_k30_cap25_prod"]
+
+    for reg_tag, cap_cny, a_mode, ref_s, ens_map in (
+        ("1M_Lifecycle", 1_000_000.0, "compounding", ref_1m, lifecycle_tot_1m),
+        ("25M_ConstAUM", 25_000_000.0, "constant_aum", ref_25m, const_tot_25m),
+    ):
+        for v_name in ADV_CAP_KEY_VARIANTS:
+            spec = spec_by_name[v_name]
+            uw = compute_monthly_and_underwater_profile(ens_map[v_name], ref_rets=ref_s)
+            sf_cagr: list[float] = []
+            so_cagr: list[float] = []
+            so_sh: list[float] = []
+            for s_sc in seed_smooths:
+                sim_s = _run_sim(
+                    spec,
+                    score_mat=np.ascontiguousarray(s_sc[eval_mask], dtype=np.float64),
+                    capital_cny=cap_cny,
+                    aum_mode=a_mode,  # type: ignore[arg-type]
+                )
+                mf_s = compute_perf_summary(sim_s["tot_ret"], cfg.trading_days_per_year)
+                mo_s = (
+                    compute_perf_summary(sim_s["tot_ret"].iloc[oos_slice], cfg.trading_days_per_year)
+                    if np.any(oos_slice)
+                    else {}
+                )
+                sf_cagr.append(float(mf_s.get("CAGR%", 0.0)))
+                so_cagr.append(float(mo_s.get("CAGR%", 0.0)))
+                so_sh.append(float(mo_s.get("Sharpe", 0.0)))
+
+            seed_rows.append(
+                {
+                    "Regime": reg_tag,
+                    "Variant": v_name,
+                    "Seed_Full_Mean%": round(float(np.mean(sf_cagr)), 2) if sf_cagr else 0.0,
+                    "Seed_Full_Std%": round(float(np.std(sf_cagr, ddof=1)), 2) if len(sf_cagr) > 1 else 0.0,
+                    "Seed_OOS_Min%": round(float(np.min(so_cagr)), 2) if so_cagr else 0.0,
+                    "Seed_OOS_Max%": round(float(np.max(so_cagr)), 2) if so_cagr else 0.0,
+                    "Seed_OOS_Std%": round(float(np.std(so_cagr, ddof=1)), 2) if len(so_cagr) > 1 else 0.0,
+                    "Seed_OOS_Sh_Min": round(float(np.min(so_sh)), 2) if so_sh else 0.0,
+                    "Monthly_Win%": uw.get("win_month_pct", 0.0),
+                    "Worst_Month%": uw.get("worst_month_pct", 0.0),
+                    "Max_UW_Days": uw.get("max_underwater_days", 0),
+                    "Corr_vs_Prod25": uw.get("daily_corr_vs_prod", 1.0),
+                }
+            )
+
+    # 5. Historical Crisis Windows & Calendar-Year Returns (1M Lifecycle + 25M Constant AUM)
+    if verbose:
+        print("[AdvCapLab] [5/5] Compiling Crisis Windows & Calendar-Year Returns...", flush=True)
+    short_labels = {
+        "aew_k30_cap05": "k30_c05",
+        "aew_k30_cap08": "k30_c08",
+        "aew_k30_cap10": "k30_c10",
+        "aew_k30_cap15": "k30_c15",
+        "aew_k30_cap25_prod": "k30_c25",
+        "aew_k20_cap05": "k20_c05",
+        "aew_k20_cap10": "k20_c10",
+    }
+
+    crisis_rows: list[dict[str, Any]] = []
+    for tag, smap in (("1M_Life", lifecycle_tot_1m), ("25M_AUM", const_tot_25m)):
+        rets_map = {short_labels[vn]: smap[vn].to_numpy(dtype=np.float64) for vn in ADV_CAP_KEY_VARIANTS}
+        raw_c = compute_window_metrics(eval_dates, rets_map, windows=CRISIS_WINDOWS)
+        for rr in raw_c:
+            row_c: dict[str, Any] = {"Regime": tag, "Window": rr["window"], "Days": rr["days"]}
+            for vn in ADV_CAP_KEY_VARIANTS:
+                lb = short_labels[vn]
+                row_c[f"{lb}_Ret/MDD"] = f"{rr[f'{lb}_ret']:+.1f}% / {rr[f'{lb}_mdd']:.1f}%"
+            crisis_rows.append(row_c)
+
+    yr_1m = {vn: compute_yearly_returns(lifecycle_tot_1m[vn]) for vn in ADV_CAP_KEY_VARIANTS}
+    yr_25m = {vn: compute_yearly_returns(const_tot_25m[vn]) for vn in ADV_CAP_KEY_VARIANTS}
+    yearly_1m_rows: list[dict[str, Any]] = []
+    yearly_25m_rows: list[dict[str, Any]] = []
+    for yr in all_years:
+        r1: dict[str, Any] = {"Year": yr}
+        r25: dict[str, Any] = {"Year": yr}
+        for vn in ADV_CAP_KEY_VARIANTS:
+            lb = short_labels[vn]
+            r1[lb] = float(yr_1m[vn].get(yr, np.nan))
+            r25[lb] = float(yr_25m[vn].get(yr, np.nan))
+        yearly_1m_rows.append(r1)
+        yearly_25m_rows.append(r25)
+
+    elapsed = round(time.time() - t_start, 1)
+    if verbose:
+        print(f"[AdvCapLab] Completed ADV Cap Sensitivity Lab (0.5%-2.5%) in {elapsed:.1f}s.", flush=True)
+
+    return {
+        "meta": {
+            "lab_name": "adv_cap_sensitivity",
+            "adv_cap_pct_grid": [round(s.adv_cap_pct * 100.0, 2) for s in specs],
+            "lifecycle_capitals_m": [round(c / 1_000_000.0, 1) for c in ADV_CAP_LIFECYCLE_CAPITALS],
+            "constant_aums_m": [round(c / 1_000_000.0, 1) for c in ADV_CAP_CONSTANT_AUMS],
+            "n_variants": len(specs),
+            "n_seeds": int(cfg.n_seeds),
+            "impact_coeff": IMPACT_COEFF_DEFAULT,
+            "enforce_star_200_lot": True,
+            "elapsed_sec": elapsed,
+        },
+        "lifecycle_compounding_audit": lifecycle_rows,
+        "yearly_holdings_1m_lifecycle": yearly_holdings_rows,
+        "constant_aum_frontier": constant_rows,
+        "seed_stability_audit": seed_rows,
+        "crisis_window_audit": crisis_rows,
+        "yearly_returns_1m_lifecycle": yearly_1m_rows,
+        "yearly_returns_25m_constant_aum": yearly_25m_rows,
     }
 
