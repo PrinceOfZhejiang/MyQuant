@@ -7,7 +7,8 @@ without requiring any desktop terminal:
    persistent `hold_days`, and write `current_account_state.csv` for `generate_daily_signals.py`.
 3. `--execute-csv <latest_target_weights.csv>`: Plan and execute sell-before-buy rebalance
    orders using live Tencent quotes, exact tick-size rounding (0.01 stock / 0.001 ETF),
-   100-share lot sizing, limit-up/limit-down protection, and 2.0% drift buffer.
+   100-share Main/ChiNext and 200-share STAR board lot sizing, limit-up/limit-down
+   protection, and dynamic drift buffer resolution.
 
 Note: PyPI `gmtrade 3.0.6` ships wheels for Python 3.6-3.10. Run on Python 3.13 hosts via:
   uv run --python 3.10 --with gmtrade --with pandas --with requests \
@@ -63,6 +64,51 @@ def is_etf_symbol(symbol: str) -> bool:
     """Return True for Shanghai/Shenzhen exchange-traded funds (0.001 RMB tick size)."""
     code = gm_to_canonical_symbol(symbol).split(".")[0]
     return code.startswith(("51", "56", "58", "15", "16"))
+
+
+def is_star_board_symbol(symbol: str) -> bool:
+    """Return True for SSE STAR Market stocks (`688xxx` / `689xxx`, 200-share minimum lot)."""
+    code = gm_to_canonical_symbol(symbol).split(".")[0]
+    return code.startswith(("688", "689"))
+
+
+def round_order_volume(
+    raw_shares: float,
+    symbol: str,
+    *,
+    is_full_exit: bool = False,
+) -> int:
+    """Round raw order shares using A-share Main/ChiNext (100x) and STAR (200+1x) rules."""
+    if not math.isfinite(raw_shares) or raw_shares <= 0.0:
+        return 0
+    if is_full_exit:
+        return max(0, int(round(raw_shares)))
+    if not is_etf_symbol(symbol) and is_star_board_symbol(symbol):
+        qty = int(math.floor(raw_shares + 1e-9))
+        return qty if qty >= 200 else 0
+    qty = int(math.floor((raw_shares + 1e-9) / 100.0)) * 100
+    return qty if qty >= 100 else 0
+
+
+def resolve_drift_buffer(
+    target_csv: Path,
+    explicit_buffer: float | None = None,
+    *,
+    default_buffer: float = 0.020,
+) -> float:
+    """Resolve rebalance drift buffer from override or sibling `latest_signal_summary.json`."""
+    if explicit_buffer is not None:
+        return float(explicit_buffer)
+    summary_path = target_csv.parent / "latest_signal_summary.json"
+    if summary_path.exists():
+        try:
+            payload = json.loads(summary_path.read_text(encoding="utf-8"))
+            val = payload.get("recommended_drift_buffer")
+            if val is not None and math.isfinite(float(val)) and float(val) >= 0.0:
+                return float(val)
+        except Exception:
+            pass
+    return float(default_buffer)
 
 
 def round_to_tick(price: float, symbol: str, *, mode: str = "nearest") -> float:
@@ -274,7 +320,14 @@ def plan_rebalance_orders(
             qty = sellable
         else:
             excess_val = max(0.0, mv - w_tgt * nav)
-            qty = min(sellable, int(math.floor(excess_val / base_px / 100.0)) * 100)
+            qty = min(sellable, round_order_volume(excess_val / base_px, sym, is_full_exit=False))
+            if (
+                not is_etf_symbol(sym)
+                and is_star_board_symbol(sym)
+                and 0 < qty < 200
+                and qty < sellable
+            ):
+                qty = 0
         if qty <= 0:
             continue
 
@@ -334,7 +387,8 @@ def plan_rebalance_orders(
             skipped.append(f"BUY {sym}: at limit-up ({base_px} >= {hi_lim})")
             continue
         delta_val = max(0.0, w_tgt * nav - mv)
-        if delta_val < base_px * 100.0:
+        min_shares = 200 if (not is_etf_symbol(sym) and is_star_board_symbol(sym)) else 100
+        if delta_val < base_px * float(min_shares):
             continue
         limit_px = round_to_tick(base_px * (1.0 + collar_pct), sym, mode="up")
         if math.isfinite(hi_lim) and hi_lim > 0.0:
@@ -359,8 +413,8 @@ def plan_rebalance_orders(
         alloc = min(rem_budget, item["delta_val"] * scale)
         # Use limit_px for affordability check so gmtrade never rejects with NoEnoughCash
         px_for_qty = max(item["base_px"], item["limit_px"]) * (1.0 + fee_buffer)
-        qty = int(math.floor(alloc / px_for_qty / 100.0)) * 100
-        if qty < 100:
+        qty = round_order_volume(alloc / px_for_qty, item["symbol"], is_full_exit=False)
+        if qty <= 0:
             continue
         est_cost = qty * px_for_qty
         rem_budget = max(0.0, rem_budget - est_cost)
@@ -609,7 +663,7 @@ def execute_target_weights(
     *,
     endpoint: str,
     order_type: str = "limit",
-    drift_buffer: float = 0.020,
+    drift_buffer: float | None = None,
     collar_pct: float = 0.008,
     sell_settle_sec: int = 8,
     wait_until: str = "",
@@ -622,6 +676,7 @@ def execute_target_weights(
     df = pd.read_csv(target_csv)
     if df.empty or "symbol" not in df.columns or "target_weight" not in df.columns:
         raise ValueError(f"Target CSV {target_csv} is empty or missing symbol/target_weight columns.")
+    eff_drift_buffer = resolve_drift_buffer(target_csv, drift_buffer)
     target_w = {
         gm_to_canonical_symbol(str(s)): float(w)
         for s, w in zip(df["symbol"], df["target_weight"])
@@ -639,6 +694,7 @@ def execute_target_weights(
             "blocked_by_market_hours": True,
             "block_reason": reason,
             "order_type": order_type,
+            "drift_buffer": round(eff_drift_buffer, 6),
             "account_before": {},
             "account_after": {},
             "sell_orders": [],
@@ -684,7 +740,7 @@ def execute_target_weights(
         cash_before["nav"],
         cash_before["available"],
         quotes,
-        drift_buffer=drift_buffer,
+        drift_buffer=eff_drift_buffer,
         collar_pct=collar_pct,
         order_type=order_type,
     )
@@ -697,7 +753,7 @@ def execute_target_weights(
     print(
         f"GMTRADE EXECUTION ({'DRY-RUN' if dry_run else 'LIVE-SIM'}) | "
         f"NAV={cash_before['nav']:,.2f} | Cash={cash_before['available']:,.2f} | "
-        f"Planned SELL={len(sell_plan)} | BUY={len(buy_plan)}"
+        f"DriftBuf={eff_drift_buffer:.4f} | Planned SELL={len(sell_plan)} | BUY={len(buy_plan)}"
     )
     print("=" * 90)
 
@@ -735,7 +791,7 @@ def execute_target_weights(
                 cash_mid["nav"],
                 cash_mid["available"],
                 quotes,
-                drift_buffer=drift_buffer,
+                drift_buffer=eff_drift_buffer,
                 collar_pct=collar_pct,
                 order_type=order_type,
             )
@@ -767,6 +823,7 @@ def execute_target_weights(
         "timestamp_bjt": datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S"),
         "dry_run": dry_run,
         "order_type": order_type,
+        "drift_buffer": round(eff_drift_buffer, 6),
         "account_before": cash_before,
         "account_after": cash_after,
         "sell_orders": submitted_sells,
@@ -781,7 +838,7 @@ def execute_target_weights(
     return report
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="GoldMiner (gmtrade) cloud sim account bridge for MyQuant.")
     p.add_argument("--token", default=os.environ.get("GMTRADE_TOKEN", ""))
     p.add_argument("--account-id", default=os.environ.get("GMTRADE_ACCOUNT_ID", ""))
@@ -796,7 +853,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--execute-csv", type=Path, default=None, help="Execute rebalance from latest_target_weights.csv.")
     p.add_argument("--order-type", choices=("limit", "market"), default="limit")
-    p.add_argument("--drift-buffer", type=float, default=0.020)
+    p.add_argument(
+        "--drift-buffer",
+        type=float,
+        default=None,
+        help="Override rebalance drift buffer (auto-resolved from latest_signal_summary.json or 0.020).",
+    )
     p.add_argument("--collar-pct", type=float, default=0.008)
     p.add_argument("--sell-settle-sec", type=int, default=8)
     p.add_argument("--wait-until", default="", help="Optional HH:MM BJT to wait before submitting (e.g. 09:20 or 09:30).")
@@ -807,7 +869,7 @@ def parse_args() -> argparse.Namespace:
         help="Override the A-share trading-hours safety lock (Mon-Fri 09:15-11:30, 13:00-14:57 BJT).",
     )
     p.add_argument("--report-out", type=Path, default=Path("outputs/equities/gmtrade_execution_report.json"))
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main() -> None:

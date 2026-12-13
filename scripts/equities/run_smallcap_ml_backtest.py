@@ -14,7 +14,7 @@ from myquant.equities import (
 )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run causal China A-share small-cap ML equity backtest with domestic macro ETF shield."
     )
@@ -57,9 +57,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--allocator",
-        choices=("cov_l1_convex", "buffered_topk"),
-        default="cov_l1_convex",
-        help="Portfolio allocator (default: cov_l1_convex covariance-aware L1 convex QP).",
+        choices=("adaptive_equal_weight", "cov_l1_convex", "buffered_topk"),
+        default="adaptive_equal_weight",
+        help=(
+            "Portfolio allocator (default: adaptive_equal_weight lifecycle liquidity-adaptive "
+            "pure equal-weight)."
+        ),
     )
     parser.add_argument("--start", default="2018-01-01", help="Evaluation start date YYYY-MM-DD.")
     parser.add_argument("--end", default=None, help="Optional evaluation end date YYYY-MM-DD.")
@@ -76,7 +79,7 @@ def parse_args() -> argparse.Namespace:
         help="Output directory for daily NAV, latest signals, and summary CSVs.",
     )
     parser.add_argument("--no-save", action="store_true", help="Do not write output CSV files.")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _fmt_metrics(label: str, stats: dict[str, float]) -> dict[str, float | str]:
@@ -130,10 +133,14 @@ def main() -> None:
     print("PORTFOLIO PERFORMANCE SUMMARY")
     print("=" * 110)
     print(pd.DataFrame(perf_rows).to_string(index=False))
+    target_k_note = ""
+    if "target_k" in res.daily.columns and bool(res.daily["active_equity"].any()):
+        avg_k = float(res.daily.loc[res.daily["active_equity"], "target_k"].mean())
+        target_k_note = f" | Avg Target K = {avg_k:.1f}"
     print(
         f"\nExecution profile: Annual Turnover = {res.annual_turnover:.2f}x | "
         f"Avg Weekly Orders = {res.orders_per_week:.1f}/wk | "
-        f"Active Equity Days = {res.daily['active_equity'].mean() * 100.0:.1f}%"
+        f"Active Equity Days = {res.daily['active_equity'].mean() * 100.0:.1f}%{target_k_note}"
     )
 
     print("\n" + "=" * 110)

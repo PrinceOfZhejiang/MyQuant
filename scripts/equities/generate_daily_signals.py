@@ -1,9 +1,11 @@
 """Fast live daily signal generator for the full 85-feature 3-tree A-share small-cap ML strategy.
 
 Uses the exact production feature pipeline, regularized 3-tree Probit ensemble, liquidity &
-2-day bear-exit state machine, Top-20 / 10d buffered portfolio, and weekly pure-domestic
-Inverse-Vol macro ETF shield on the recent ~3-year tail (`tail_days = 760`) so a full live
-run finishes in ~30-60s (<1.5 GB RAM) with exact parity vs the full-history backtest.
+2-day bear-exit state machine, lifecycle liquidity-adaptive pure equal-weight portfolio
+(`adaptive_equal_weight`, scaling K from 30 to 180 by strategy capital vs trailing 25th-pct
+ADV20), and weekly pure-domestic Inverse-Vol macro ETF shield on the recent ~3-year tail
+(`tail_days = 760`) so a full live run finishes in ~30-60s (<1.5 GB RAM) with exact parity
+vs the full-history backtest.
 
 Outputs `latest_target_weights.csv` for automated `gmtrade` execution or SuperMind upload.
 """
@@ -20,6 +22,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from myquant.equities.adaptive_allocator import (
+    build_adaptive_equal_weight_weights,
+    compute_causal_adv_p25_ema,
+    compute_dynamic_rebalance_buffer,
+    is_star_board_symbol,
+    round_a_share_order_shares,
+    select_single_step_adaptive_equal_weight,
+)
 from myquant.equities.config import (
     DEFAULT_EQUITY_DATA_DIR,
     DEFAULT_EQUITY_OUTPUT_DIR,
@@ -274,6 +284,13 @@ def generate_live_signals(
     panel_data = _load_tail_npz(cfg.panel_path, tail_days=tail_days, old_n_days=full_n_days)
     dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True))
     symbols = [str(s) for s in panel_data["symbols"]]
+    if "board" in panel_data:
+        board_arr = np.asarray(panel_data["board"], dtype=str)
+        is_star = (np.char.lower(board_arr) == "star") | np.asarray(
+            [is_star_board_symbol(s) for s in symbols], dtype=bool
+        )
+    else:
+        is_star = np.asarray([is_star_board_symbol(s) for s in symbols], dtype=bool)
     n_t = len(dates)
 
     # Auto-detect margin freshness on the newest session
@@ -331,8 +348,14 @@ def generate_live_signals(
         open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
     )
 
-    # With real account state we only need score smoothing window (~10d), else 65d replay window
-    min_score_window = max(cfg.score_smooth_days + 5, 15) if acct_state is not None else max(score_days, 40)
+    # With real account state we only need score smoothing (+ adaptive EMA seed under adaptive_equal_weight), else replay window
+    if acct_state is not None:
+        if cfg.portfolio_allocator == "adaptive_equal_weight":
+            min_score_window = max(cfg.adaptive_ema_span * 2, cfg.score_smooth_days + 5, 45)
+        else:
+            min_score_window = max(cfg.score_smooth_days + 5, 15)
+    else:
+        min_score_window = max(score_days, 40)
     pred_start = max(0, n_t - min_score_window)
     if verbose:
         print(
@@ -410,9 +433,61 @@ def generate_live_signals(
     regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
     regime_budget = np.where(effective_bear, 0.0, regime_budget)
 
+    effective_capital = (
+        float(acct_state["portfolio_value"])
+        if (acct_state is not None and np.isfinite(acct_state["portfolio_value"]) and acct_state["portfolio_value"] > 0.0)
+        else float(cfg.initial_capital)
+    )
+    amt_all = np.where(traded & np.isfinite(amount_p), amount_p, np.nan)
+    adv_20d_mat = rolling_mean(amt_all, 20, min_p=5)
+    adv_20d = adv_20d_mat[-1]
+
+    target_k_last: int = 0
     if acct_state is not None:
         selection_mode = "real_account_state"
-        if cfg.portfolio_allocator == "cov_l1_convex":
+        if cfg.portfolio_allocator == "adaptive_equal_weight":
+            sym_set = set(symbols)
+            held_eq_syms = [s for s in acct_state["held_symbols"] if s in sym_set]
+            prev_k_live: int | None = len(held_eq_syms) if held_eq_syms else None
+            prior_smoothed_adv: float | None = None
+            if (n_t - 1) > pred_start:
+                cand_adv_ema = compute_causal_adv_p25_ema(
+                    score_smooth[pred_start:-1],
+                    univ.tradable_universe[pred_start:-1],
+                    adv_20d_mat[pred_start:-1],
+                    min_k=cfg.adaptive_min_k,
+                    ema_span=cfg.adaptive_ema_span,
+                )
+                if np.isfinite(cand_adv_ema) and cand_adv_ema > 0.0:
+                    prior_smoothed_adv = float(cand_adv_ema)
+            last_eq, _, target_k_last = select_single_step_adaptive_equal_weight(
+                score_smooth[-1],
+                tradable_last,
+                close_p[-1],
+                adv_20d,
+                symbols,
+                sw_l1,
+                acct_state["hold_days"],
+                capital_cny=effective_capital,
+                regime_scale=float(regime_budget[-1]),
+                is_star=is_star,
+                prev_k=prev_k_live,
+                smoothed_adv_p25=prior_smoothed_adv,
+                smoothed_k=None,
+                min_k=cfg.adaptive_min_k,
+                max_k=cfg.adaptive_max_k,
+                adv_cap_pct=cfg.adaptive_adv_cap_pct,
+                stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
+                hold_adv_relax=cfg.adaptive_hold_adv_relax,
+                sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
+                min_hold_days=cfg.min_hold_days,
+                max_ind_weight=cfg.max_ind_weight,
+                ema_span=cfg.adaptive_ema_span,
+                max_daily_k_step=cfg.adaptive_max_daily_k_step,
+                rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
+                enforce_star_200_lot=cfg.enforce_star_200_lot,
+            )
+        elif cfg.portfolio_allocator == "cov_l1_convex":
             last_eq = solve_covariance_l1_from_real_holdings(
                 score_smooth[-1],
                 ret,
@@ -432,6 +507,7 @@ def generate_live_signals(
                 cov_shrinkage=cfg.cov_shrinkage,
                 candidate_pool_k=cfg.cov_candidate_pool_k,
             )
+            target_k_last = int(np.sum(last_eq > 1e-4))
         else:
             w_last_raw = select_single_step_from_holdings(
                 score_smooth[-1],
@@ -454,11 +530,37 @@ def generate_live_signals(
                 frozen_scale=cfg.liquidity_frozen_scale,
             )
             last_eq = w_last_scaled[0]
+            target_k_last = int(np.sum(last_eq > 1e-4))
     else:
         selection_mode = "replay_tail"
         tradable_tail = univ.tradable_universe[pred_start:].copy()
         tradable_tail[-1] = tradable_last
-        if cfg.portfolio_allocator == "cov_l1_convex":
+        if cfg.portfolio_allocator == "adaptive_equal_weight":
+            w_tail, k_tail, _ = build_adaptive_equal_weight_weights(
+                score_smooth[pred_start:],
+                tradable_tail,
+                close_p[pred_start:],
+                adv_20d_mat[pred_start:],
+                sw_l1,
+                is_star=is_star,
+                capital_cny=effective_capital,
+                risk_budget=regime_budget[pred_start:],
+                min_k=cfg.adaptive_min_k,
+                max_k=cfg.adaptive_max_k,
+                adv_cap_pct=cfg.adaptive_adv_cap_pct,
+                stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
+                hold_adv_relax=cfg.adaptive_hold_adv_relax,
+                sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
+                min_hold_days=cfg.min_hold_days,
+                max_ind_weight=cfg.max_ind_weight,
+                ema_span=cfg.adaptive_ema_span,
+                max_daily_k_step=cfg.adaptive_max_daily_k_step,
+                rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
+                enforce_star_200_lot=cfg.enforce_star_200_lot,
+            )
+            last_eq = w_tail[-1]
+            target_k_last = int(k_tail[-1])
+        elif cfg.portfolio_allocator == "cov_l1_convex":
             hold_tail = hold_mask_all[pred_start:].copy()
             hold_tail[-1] = hold_last
             # Pass full tail returns prefix so day pred_start has full trailing cov_window history
@@ -489,6 +591,7 @@ def generate_live_signals(
                 candidate_pool_k=cfg.cov_candidate_pool_k,
             )
             last_eq = w_pad[-1]
+            target_k_last = int(np.sum(last_eq > 1e-4))
         else:
             w_topk = build_buffered_topk_weights(
                 score_smooth[pred_start:],
@@ -510,6 +613,16 @@ def generate_live_signals(
                 frozen_scale=cfg.liquidity_frozen_scale,
             )
             last_eq = w_tail[-1]
+            target_k_last = int(np.sum(last_eq > 1e-4))
+
+    if cfg.portfolio_allocator == "adaptive_equal_weight":
+        recommended_drift_buffer = compute_dynamic_rebalance_buffer(
+            target_k_last,
+            buffer_mult=cfg.adaptive_rebalance_buffer_mult,
+            min_k=cfg.adaptive_min_k,
+        )
+    else:
+        recommended_drift_buffer = float(cfg.effective_rebalance_buffer)
 
     _, sh_weights_all, _ = build_macro_shield(dates, cfg)
     last_sh = sh_weights_all.iloc[-1]
@@ -526,15 +639,6 @@ def generate_live_signals(
     else:
         regime_label = "NORMAL_EQUITY"
 
-    effective_capital = (
-        float(acct_state["portfolio_value"])
-        if (acct_state is not None and np.isfinite(acct_state["portfolio_value"]) and acct_state["portfolio_value"] > 0.0)
-        else float(cfg.initial_capital)
-    )
-    amt_tail = np.where(amount_p[-20:] > 0.0, amount_p[-20:], np.nan)
-    amt_cnt = np.sum(np.isfinite(amt_tail), axis=0)
-    adv_20d = np.where(amt_cnt > 0, np.nansum(amt_tail, axis=0) / np.maximum(amt_cnt, 1), np.nan)
-
     etf_px = _latest_etf_prices(cfg.macro_etf_dir, [str(s) for s in last_sh.index])
 
     rows: list[dict[str, Any]] = []
@@ -546,7 +650,16 @@ def generate_live_signals(
         sym = symbols[int(idx)]
         px = float(close_p[-1, idx])
         target_notional = w_val * effective_capital
-        est_shares = int(np.floor(target_notional / px / 100.0) * 100) if (np.isfinite(px) and px > 0.0) else 0
+        est_shares = (
+            round_a_share_order_shares(
+                target_notional / px,
+                is_star=bool(is_star[idx]),
+                is_full_exit=False,
+                enforce_star_200_lot=cfg.enforce_star_200_lot,
+            )
+            if (np.isfinite(px) and px > 0.0)
+            else 0
+        )
         adv = float(adv_20d[idx])
         adv_pct = round(target_notional / adv * 100.0, 3) if (np.isfinite(adv) and adv > 0.0) else np.nan
         if np.isfinite(adv_pct) and adv_pct > 5.0:
@@ -584,7 +697,14 @@ def generate_live_signals(
                     }
                 )
 
-    out_df = pd.DataFrame(rows).sort_values(["asset_class", "target_weight"], ascending=[True, False]).reset_index(drop=True)
+    out_columns = ["signal_date", "symbol", "asset_class", "target_weight", "regime", "est_shares", "adv_pct"]
+    out_df = (
+        pd.DataFrame(rows, columns=out_columns)
+        .sort_values(["asset_class", "target_weight"], ascending=[True, False])
+        .reset_index(drop=True)
+        if rows
+        else pd.DataFrame(columns=out_columns)
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     csv_path = output_dir / "latest_target_weights.csv"
@@ -617,6 +737,8 @@ def generate_live_signals(
         "portfolio_allocator": cfg.portfolio_allocator,
         "selection_mode": selection_mode,
         "effective_capital": round(effective_capital, 2),
+        "target_k": int(target_k_last),
+        "recommended_drift_buffer": round(recommended_drift_buffer, 6),
         "requested_liquidity_mode": cfg.liquidity_regime_mode,
         "effective_liquidity_mode": effective_liq_mode,
         "latest_margin_fresh": latest_margin_fresh,
@@ -638,7 +760,8 @@ def generate_live_signals(
         print("\n" + "=" * 96)
         print(
             f"LIVE TARGET WEIGHTS | signal_date={sig_date_str} | regime={regime_label} | "
-            f"allocator={cfg.portfolio_allocator} | mode={selection_mode} | "
+            f"allocator={cfg.portfolio_allocator} | target_k={target_k_last} | "
+            f"drift_buf={recommended_drift_buffer:.4f} | mode={selection_mode} | "
             f"capital={effective_capital:,.0f} | liq={effective_liq_mode} (margin_fresh={latest_margin_fresh}) | "
             f"{summary['elapsed_sec']}s"
         )
@@ -660,7 +783,7 @@ def generate_live_signals(
     return out_df, summary
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Fast daily live signal generator for the 85f right-tail small-cap ML strategy."
     )
@@ -676,9 +799,12 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--allocator",
-        choices=("cov_l1_convex", "buffered_topk"),
-        default="cov_l1_convex",
-        help="Portfolio allocator: cov_l1_convex (default champion) or buffered_topk (legacy equal-weight).",
+        choices=("adaptive_equal_weight", "cov_l1_convex", "buffered_topk"),
+        default="adaptive_equal_weight",
+        help=(
+            "Portfolio allocator: adaptive_equal_weight (default lifecycle champion), "
+            "cov_l1_convex (QP baseline), or buffered_topk (legacy equal-weight)."
+        ),
     )
     p.add_argument("--features", choices=("extended", "core"), default="extended")
     p.add_argument("--liquidity-mode", choices=("margin_open", "margin_lag1", "market_amount", "off"), default="margin_open")
@@ -690,7 +816,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--no-margin-fallback", action="store_true", help="Disable automatic fallback from margin_open to margin_lag1.")
     p.add_argument("--output-dir", type=Path, default=DEFAULT_EQUITY_OUTPUT_DIR)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main() -> None:

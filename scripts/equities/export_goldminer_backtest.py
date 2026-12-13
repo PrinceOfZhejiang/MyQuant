@@ -50,6 +50,8 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         cfg = SmallCapMLConfig.legacy_lowvol_baseline(**base_kwargs)
     elif args.strategy == "smallcap_ml_topk":
         cfg = SmallCapMLConfig.buffered_topk_baseline(**base_kwargs)
+    elif args.strategy == "smallcap_ml_cov":
+        cfg = SmallCapMLConfig.cov_l1_convex_baseline(**base_kwargs)
     else:
         cfg = SmallCapMLConfig(portfolio_allocator=args.allocator, **base_kwargs)
     res = run_smallcap_ml_backtest(cfg, save_dir=None, verbose=True)
@@ -76,6 +78,12 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
         "config": {
             "model_architecture": cfg.model_architecture,
             "portfolio_allocator": cfg.portfolio_allocator,
+            "adaptive_min_k": cfg.adaptive_min_k,
+            "adaptive_max_k": cfg.adaptive_max_k,
+            "adaptive_adv_cap_pct": cfg.adaptive_adv_cap_pct,
+            "adaptive_stock_adv_gate_pct": cfg.adaptive_stock_adv_gate_pct,
+            "adaptive_rebalance_buffer_mult": cfg.adaptive_rebalance_buffer_mult,
+            "enforce_star_200_lot": cfg.enforce_star_200_lot,
             "max_stock_weight": cfg.max_stock_weight,
             "cov_vol_damping_beta": cfg.cov_vol_damping_beta,
             "cov_risk_aversion": cfg.cov_risk_aversion,
@@ -94,6 +102,7 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
             "stamp_duty_bps": cfg.stamp_duty_bps,
             "slippage_bps": cfg.slippage_bps,
             "rebalance_buffer": cfg.rebalance_buffer,
+            "effective_rebalance_buffer": round(cfg.effective_rebalance_buffer, 6),
             "n_seeds": cfg.n_seeds,
         },
         "goldminer_replay": {
@@ -139,6 +148,7 @@ def _run_smallcap_ml_export(args: argparse.Namespace) -> dict[str, Any]:
 
 STRATEGY_REGISTRY: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
     "smallcap_ml": _run_smallcap_ml_export,
+    "smallcap_ml_cov": _run_smallcap_ml_export,
     "smallcap_ml_topk": _run_smallcap_ml_export,
     "smallcap_ml_legacy": _run_smallcap_ml_export,
 }
@@ -156,9 +166,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--allocator",
-        choices=("cov_l1_convex", "buffered_topk"),
-        default="cov_l1_convex",
-        help="Portfolio allocator for smallcap_ml (default: cov_l1_convex).",
+        choices=("adaptive_equal_weight", "cov_l1_convex", "buffered_topk"),
+        default="adaptive_equal_weight",
+        help="Portfolio allocator for smallcap_ml (default: adaptive_equal_weight).",
     )
     parser.add_argument("--equity-data-dir", type=Path, default=DEFAULT_EQUITY_DATA_DIR)
     parser.add_argument("--macro-etf-dir", type=Path, default=DEFAULT_MACRO_ETF_DIR)

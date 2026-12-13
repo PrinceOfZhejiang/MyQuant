@@ -13,6 +13,10 @@ import pandas as pd
 from myquant.core.engine import SimConfig, simulate_exposures
 from myquant.core.panel import MarketPanel
 from myquant.core.utils import ensure_utc
+from myquant.equities.adaptive_allocator import (
+    is_star_board_symbol,
+    simulate_adaptive_equal_weight_backtest,
+)
 from myquant.equities.config import SmallCapMLConfig
 from myquant.equities.features import (
     build_packed_smallcap_features,
@@ -363,6 +367,13 @@ def run_smallcap_ml_backtest(
         panel_data = {k: zp[k] for k in zp.files if k in needed_panel_keys}
     all_dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
     symbols = [str(s) for s in panel_data["symbols"]]
+    if "board" in panel_data:
+        board_arr = np.asarray(panel_data["board"], dtype=str)
+        is_star = (np.char.lower(board_arr) == "star") | np.asarray(
+            [is_star_board_symbol(s) for s in symbols], dtype=bool
+        )
+    else:
+        is_star = np.asarray([is_star_board_symbol(s) for s in symbols], dtype=bool)
     sw_l1 = panel_data["sw_l1"]
     uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
     n_ind = len(uniq_ind)
@@ -497,102 +508,159 @@ def run_smallcap_ml_backtest(
         & ((~frozen_liq) | (cfg.liquidity_frozen_scale > 0.0))
     )
 
-    if cfg.portfolio_allocator == "cov_l1_convex":
-        regime_budget = np.ones(len(all_dates), dtype=np.float64)
-        regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
-        regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
-        regime_budget = np.where(effective_bear, 0.0, regime_budget)
+    regime_budget = np.ones(len(all_dates), dtype=np.float64)
+    regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
+    regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
+    regime_budget = np.where(effective_bear, 0.0, regime_budget)
 
-        hold_mask = univ.base_liquid & (univ.mv_rank <= cfg.hold_mv_pct)
-        if cfg.exclude_yjyg_landmine:
-            hold_mask = hold_mask & (~univ.yjyg_landmine)
-        w_final = build_covariance_l1_weights(
-            sc_smooth,
-            ret,
-            traded,
-            univ.tradable_universe,
-            hold_mask,
-            sw_l1,
-            risk_budget=regime_budget,
-            max_stock_weight=cfg.max_stock_weight,
-            max_ind_weight=cfg.max_ind_weight,
-            risk_aversion=cfg.cov_risk_aversion,
-            turnover_penalty=cfg.cov_turnover_penalty,
-            vol_damping_beta=cfg.cov_vol_damping_beta,
-            cov_window=cfg.cov_window,
-            cov_shrinkage=cfg.cov_shrinkage,
-            candidate_pool_k=cfg.cov_candidate_pool_k,
-        )
-    else:
-        w_topk = build_buffered_topk_weights(
-            sc_smooth,
-            univ.tradable_universe,
-            sw_l1,
-            top_k=cfg.top_k,
-            sell_buffer_k=cfg.sell_buffer_k,
-            max_ind_weight=cfg.max_ind_weight,
-            min_hold_days=cfg.min_hold_days,
-            check_every=cfg.check_every,
-        )
-        w_final = apply_regime_state_machine(
-            w_topk,
-            in_bear,
-            april_mask=is_april,
-            april_scale=cfg.april_scale,
-            bear_fast_exit=bear_fast_exit,
-            frozen_liquidity=frozen_liq,
-            frozen_scale=cfg.liquidity_frozen_scale,
-        )
-
-    # 6. Realistic A-share equity simulation (next_open, 100-share lots, ADV cap, causal limits)
+    # 6. Realistic A-share equity simulation + pure-domestic macro ETF shield overlay
     bench_1000 = panel_data["bench_000852_SH"][eval_mask] if "bench_000852_SH" in panel_data else None
     bench_2000 = panel_data["bench_932000_CSI"][eval_mask] if "bench_932000_CSI" in panel_data else None
-    panel_eval = cache_to_market_panel(
-        panel_data,
-        idx_slice=eval_mask,
-        causal_limits=(univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open),
-    )
-    del panel_data
-    gc.collect()
-
-    sim_cfg = SimConfig(
-        initial_capital=cfg.initial_capital,
-        target_vol=0.25,
-        use_instrument_vol_target=False,
-        use_strategy_vol_target=False,
-        max_leverage=1.0,
-        allow_short=False,
-        execution_price="next_open",
-        rebalance_freq="daily",
-        rebalance_buffer=cfg.rebalance_buffer,
-        lock_suspended=True,
-        enforce_price_limits=True,
-        lot_size=cfg.lot_size,
-        max_adv_pct=cfg.max_adv_pct,
-        commission_bps=cfg.commission_bps,
-        slippage_bps=cfg.slippage_bps,
-        stamp_duty_bps=cfg.stamp_duty_bps,
-        trading_days_per_year=cfg.trading_days_per_year,
-    )
-    eq_res = simulate_exposures(
-        panel_eval, w_final[eval_mask], sim_cfg, name=f"smallcap_ml_{cfg.portfolio_allocator}"
-    )
-    eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
-    eq_lev = eq_res.portfolio["leverage"].to_numpy(dtype=np.float64)
-    eq_open_lev = eq_res.portfolio["open_leverage"].to_numpy(dtype=np.float64)
-    ann_to = float(eq_res.portfolio["turnover"].mean() * float(cfg.trading_days_per_year))
-    orders_wk = count_weekly_orders(w_final[eval_mask], active_eq[eval_mask])
-
-    # 7. Pure-domestic macro ETF shield overlay on idle cash
     sh_ret_all, sh_weights_all, _ = build_macro_shield(all_dates, cfg)
     sh_ret_eval = sh_ret_all[eval_mask]
-    tot_ret = overlay_idle_cash_with_etf(
-        eq_ret,
-        eq_open_lev,
-        sh_ret_eval,
-        cfg.effective_shield_cost_bps,
-        aligned_at_open=True,
-    )
+
+    target_k_eval: np.ndarray | None = None
+    if cfg.portfolio_allocator == "adaptive_equal_weight":
+        amount_all = np.where(
+            traded & np.isfinite(panel_data["amount"]),
+            panel_data["amount"].astype(np.float64),
+            np.nan,
+        )
+        adv_20d = rolling_mean(amount_all, 20, min_p=5)
+        amount_eval = panel_data["amount"][eval_mask].astype(np.float64)
+        del panel_data
+        gc.collect()
+
+        sim_out = simulate_adaptive_equal_weight_backtest(
+            open_eval=open_p[eval_mask],
+            close_eval=close_p[eval_mask],
+            traded_eval=traded[eval_mask],
+            amount_eval=amount_eval,
+            vol20_eval=univ.vol_20[eval_mask],
+            limit_up_open_eval=univ.limit_up_open[eval_mask],
+            limit_down_open_eval=univ.limit_down_open[eval_mask],
+            score_eval=sc_smooth[eval_mask],
+            entry_eval=univ.tradable_universe[eval_mask],
+            adv20_eval=adv_20d[eval_mask],
+            regime_scale_eval=regime_budget[eval_mask],
+            sh_ret_eval=sh_ret_eval,
+            sw_l1=sw_l1,
+            is_star=is_star,
+            initial_capital=cfg.initial_capital,
+            min_k=cfg.adaptive_min_k,
+            max_k=cfg.adaptive_max_k,
+            adv_cap_pct=cfg.adaptive_adv_cap_pct,
+            stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
+            hold_adv_relax=cfg.adaptive_hold_adv_relax,
+            sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
+            min_hold_days=cfg.min_hold_days,
+            max_ind_weight=cfg.max_ind_weight,
+            ema_span=cfg.adaptive_ema_span,
+            max_daily_k_step=cfg.adaptive_max_daily_k_step,
+            rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
+            enforce_star_200_lot=cfg.enforce_star_200_lot,
+            max_adv_pct=cfg.max_adv_pct,
+            commission_bps=cfg.commission_bps,
+            slippage_bps=cfg.slippage_bps,
+            stamp_duty_bps=cfg.stamp_duty_bps,
+            shield_cost_bps=cfg.effective_shield_cost_bps,
+            impact_coeff=0.0,
+            trading_days_per_year=cfg.trading_days_per_year,
+        )
+        w_eval = sim_out["equity_weights"]
+        eq_ret = sim_out["eq_ret"]
+        eq_lev = sim_out["eq_lev"]
+        tot_ret = sim_out["tot_ret"]
+        ann_to = float(sim_out["ann_to"])
+        orders_wk = float(sim_out["orders_per_week"])
+        target_k_eval = sim_out["target_k"]
+    else:
+        if cfg.portfolio_allocator == "cov_l1_convex":
+            hold_mask = univ.base_liquid & (univ.mv_rank <= cfg.hold_mv_pct)
+            if cfg.exclude_yjyg_landmine:
+                hold_mask = hold_mask & (~univ.yjyg_landmine)
+            w_final = build_covariance_l1_weights(
+                sc_smooth,
+                ret,
+                traded,
+                univ.tradable_universe,
+                hold_mask,
+                sw_l1,
+                risk_budget=regime_budget,
+                max_stock_weight=cfg.max_stock_weight,
+                max_ind_weight=cfg.max_ind_weight,
+                risk_aversion=cfg.cov_risk_aversion,
+                turnover_penalty=cfg.cov_turnover_penalty,
+                vol_damping_beta=cfg.cov_vol_damping_beta,
+                cov_window=cfg.cov_window,
+                cov_shrinkage=cfg.cov_shrinkage,
+                candidate_pool_k=cfg.cov_candidate_pool_k,
+            )
+        else:
+            w_topk = build_buffered_topk_weights(
+                sc_smooth,
+                univ.tradable_universe,
+                sw_l1,
+                top_k=cfg.top_k,
+                sell_buffer_k=cfg.sell_buffer_k,
+                max_ind_weight=cfg.max_ind_weight,
+                min_hold_days=cfg.min_hold_days,
+                check_every=cfg.check_every,
+            )
+            w_final = apply_regime_state_machine(
+                w_topk,
+                in_bear,
+                april_mask=is_april,
+                april_scale=cfg.april_scale,
+                bear_fast_exit=bear_fast_exit,
+                frozen_liquidity=frozen_liq,
+                frozen_scale=cfg.liquidity_frozen_scale,
+            )
+
+        w_eval = w_final[eval_mask]
+        panel_eval = cache_to_market_panel(
+            panel_data,
+            idx_slice=eval_mask,
+            causal_limits=(univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open),
+        )
+        del panel_data
+        gc.collect()
+
+        sim_cfg = SimConfig(
+            initial_capital=cfg.initial_capital,
+            target_vol=0.25,
+            use_instrument_vol_target=False,
+            use_strategy_vol_target=False,
+            max_leverage=1.0,
+            allow_short=False,
+            execution_price="next_open",
+            rebalance_freq="daily",
+            rebalance_buffer=cfg.rebalance_buffer,
+            lock_suspended=True,
+            enforce_price_limits=True,
+            lot_size=cfg.lot_size,
+            max_adv_pct=cfg.max_adv_pct,
+            commission_bps=cfg.commission_bps,
+            slippage_bps=cfg.slippage_bps,
+            stamp_duty_bps=cfg.stamp_duty_bps,
+            trading_days_per_year=cfg.trading_days_per_year,
+        )
+        eq_res = simulate_exposures(
+            panel_eval, w_eval, sim_cfg, name=f"smallcap_ml_{cfg.portfolio_allocator}"
+        )
+        eq_ret = eq_res.portfolio["capital_return"].to_numpy(dtype=np.float64)
+        eq_lev = eq_res.portfolio["leverage"].to_numpy(dtype=np.float64)
+        eq_open_lev = eq_res.portfolio["open_leverage"].to_numpy(dtype=np.float64)
+        ann_to = float(eq_res.portfolio["turnover"].mean() * float(cfg.trading_days_per_year))
+        orders_wk = count_weekly_orders(w_eval, active_eq[eval_mask])
+
+        tot_ret = overlay_idle_cash_with_etf(
+            eq_ret,
+            eq_open_lev,
+            sh_ret_eval,
+            cfg.effective_shield_cost_bps,
+            aligned_at_open=True,
+        )
 
     daily = pd.DataFrame(
         {
@@ -611,6 +679,8 @@ def run_smallcap_ml_backtest(
         },
         index=eval_dates,
     )
+    if target_k_eval is not None:
+        daily["target_k"] = target_k_eval
     if bench_1000 is not None and len(bench_1000) > 0 and np.isfinite(bench_1000[0]) and bench_1000[0] > 0:
         daily["bench_csi1000_nav"] = bench_1000 / bench_1000[0]
     if bench_2000 is not None and len(bench_2000) > 0 and np.isfinite(bench_2000[0]) and bench_2000[0] > 0:
@@ -630,7 +700,7 @@ def run_smallcap_ml_backtest(
         dates=eval_dates,
         symbols=symbols,
         daily=daily,
-        equity_weights=w_final[eval_mask],
+        equity_weights=w_eval,
         shield_weights=sh_weights_eval,
         metrics_full=metrics_full,
         metrics_is=metrics_is,

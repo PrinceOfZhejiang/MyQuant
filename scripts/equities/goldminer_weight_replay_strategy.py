@@ -65,7 +65,9 @@ WEIGHTS_CSV_PATH = os.environ.get(
     r"D:\MyQuant\outputs\equities\goldminer_backtest\smallcap_ml_goldminer_weights.csv",
 )
 DATE_COLUMN = "execute_date"         # Execute T's post-close signal on T+1 at exact open price
-DRIFT_BUFFER = 0.020                 # Skip tiny trims/adds within +/- 2.0% weight drift
+DRIFT_BUFFER = 0.020                 # Baseline drift buffer when target breadth < ADAPTIVE_MIN_K
+REBALANCE_BUFFER_MULT = 0.40         # Dynamic adaptive buffer multiplier (`0.40 / n_eq`)
+ADAPTIVE_MIN_K = 30                  # Minimum adaptive equity breadth floor
 CASH_RESERVE_PCT = 0.003             # Small cash reserve for rounding & fee safety
 BACKTEST_START_TIME = "2018-01-02 09:00:00"
 BACKTEST_END_TIME = "2026-12-04 16:00:00"
@@ -78,6 +80,39 @@ BACKTEST_SLIPPAGE_RATIO = 0.0008
 def _is_etf_gm_symbol(gm_symbol: str) -> bool:
     code = str(gm_symbol).strip().upper().split(".")[-1]
     return code.startswith(("51", "56", "58", "15", "16"))
+
+
+def _is_star_gm_symbol(gm_symbol: str) -> bool:
+    code = str(gm_symbol).strip().upper().split(".")[-1]
+    return code.startswith(("688", "689"))
+
+
+def _round_lot_volume(raw_shares: float, gm_symbol: str) -> int:
+    if not (math.isfinite(raw_shares) and raw_shares > 0.0):
+        return 0
+    if not _is_etf_gm_symbol(gm_symbol) and _is_star_gm_symbol(gm_symbol):
+        qty = int(math.floor(raw_shares + 1e-9))
+        return qty if qty >= 200 else 0
+    qty = int(math.floor((raw_shares + 1e-9) / 100.0)) * 100
+    return qty if qty >= 100 else 0
+
+
+def resolve_day_drift_buffer(
+    target_weights: dict[str, float],
+    *,
+    base_buffer: float = DRIFT_BUFFER,
+    buffer_mult: float = REBALANCE_BUFFER_MULT,
+    min_k: int = ADAPTIVE_MIN_K,
+) -> float:
+    """Resolve daily rebalance drift buffer (`0.40 / K_t` for adaptive breadth >= min_k)."""
+    n_eq = sum(
+        1
+        for sym, w in target_weights.items()
+        if float(w) > 1e-4 and not _is_etf_gm_symbol(sym)
+    )
+    if n_eq >= int(min_k):
+        return float(buffer_mult) / float(n_eq)
+    return float(base_buffer)
 
 
 def _round_tick(price: float, gm_symbol: str) -> float:
@@ -153,8 +188,15 @@ def plan_replay_sells(
             sells.append((sym, vol, px))
         elif (w_now - w_tgt) > drift_buffer:
             excess_val = max(0.0, mv - w_tgt * nav)
-            qty = min(vol, int(math.floor(excess_val / px / 100.0)) * 100)
-            if qty >= 100:
+            qty = min(vol, _round_lot_volume(excess_val / px, sym))
+            if (
+                not _is_etf_gm_symbol(sym)
+                and _is_star_gm_symbol(sym)
+                and 0 < qty < 200
+                and qty < vol
+            ):
+                qty = 0
+            if qty > 0:
                 sells.append((sym, qty, px))
     return sells
 
@@ -199,7 +241,8 @@ def plan_replay_buys(
         if w_now > 1e-5 and (w_tgt - w_now) <= drift_buffer:
             continue
         delta_val = max(0.0, w_tgt * nav - mv)
-        if delta_val >= px * 100.0:
+        min_shares = 200.0 if (not _is_etf_gm_symbol(sym) and _is_star_gm_symbol(sym)) else 100.0
+        if delta_val >= px * min_shares:
             raw_buys.append((sym, px, delta_val))
 
     total_desired = sum(item[2] for item in raw_buys)
@@ -213,8 +256,8 @@ def plan_replay_buys(
 
     for sym, px, delta_val in raw_buys:
         alloc = min(rem_budget, delta_val * scale)
-        qty = int(math.floor(alloc / (px * eff_mult) / 100.0)) * 100
-        if qty < 100:
+        qty = _round_lot_volume(alloc / (px * eff_mult), sym)
+        if qty <= 0:
             continue
         rem_budget = max(0.0, rem_budget - qty * px * eff_mult)
         buys.append((sym, qty, px))
@@ -363,7 +406,8 @@ def rebalance_sells_at_open(context: Any) -> None:
         )
 
     target_w = context.weight_schedule[today]
-    if not _needs_rebalance_check(target_w, approx_w, DRIFT_BUFFER):
+    day_buf = resolve_day_drift_buffer(target_w)
+    if not _needs_rebalance_check(target_w, approx_w, day_buf):
         return
 
     all_syms = sorted(set(volumes.keys()) | set(target_w.keys()))
@@ -373,6 +417,7 @@ def rebalance_sells_at_open(context: Any) -> None:
     context._day_cache = {
         "date": today,
         "target_w": target_w,
+        "drift_buffer": day_buf,
         "open_prices": open_prices,
         "suspended": suspended,
         "upper_limits": upper_limits,
@@ -392,7 +437,7 @@ def rebalance_sells_at_open(context: Any) -> None:
         eff_nav,
         suspended_symbols=suspended,
         lower_limits=lower_limits,
-        drift_buffer=DRIFT_BUFFER,
+        drift_buffer=day_buf,
     )
     for sym, qty, px in sells:
         order_volume(
@@ -431,7 +476,7 @@ def rebalance_buys_at_open(context: Any) -> None:
         avail_after,
         suspended_symbols=cache["suspended"],
         upper_limits=cache["upper_limits"],
-        drift_buffer=DRIFT_BUFFER,
+        drift_buffer=float(cache.get("drift_buffer", DRIFT_BUFFER)),
         cash_reserve_pct=CASH_RESERVE_PCT,
     )
     for sym, qty, px in buys:

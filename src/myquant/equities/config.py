@@ -11,7 +11,7 @@ from myquant.core.utils import PROJECT_ROOT
 FeatureSet = Literal["core", "extended"]
 ModelArchitecture = Literal["right_tail_extratrees", "legacy_lowvol_three_tree"]
 TargetMode = Literal["industry_residual", "beta_ind_residual"]
-PortfolioAllocator = Literal["cov_l1_convex", "buffered_topk"]
+PortfolioAllocator = Literal["adaptive_equal_weight", "cov_l1_convex", "buffered_topk"]
 LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
 ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend"]
 ShieldExecution = Literal["market_open", "tr_nav"]
@@ -82,8 +82,20 @@ class SmallCapMLConfig:
     et_lambda_l2: float = 300.0
     et_n_rounds: int = 110
 
-    # Portfolio construction: default covariance-aware L1 convex QP (or legacy buffered equal-weight Top-K)
-    portfolio_allocator: PortfolioAllocator = "cov_l1_convex"
+    # Portfolio construction: default lifecycle liquidity-adaptive equal-weight (or cov_l1_convex / buffered_topk)
+    portfolio_allocator: PortfolioAllocator = "adaptive_equal_weight"
+    adaptive_min_k: int = 30
+    adaptive_max_k: int = 180
+    adaptive_adv_cap_pct: float = 0.025
+    adaptive_stock_adv_gate_pct: float = 0.030
+    adaptive_hold_adv_relax: float = 0.70
+    adaptive_sell_buffer_mult: int = 6
+    adaptive_ema_span: int = 20
+    adaptive_max_daily_k_step: int = 1
+    adaptive_rebalance_buffer_mult: float = 0.40
+    enforce_star_200_lot: bool = True
+
+    # Alternative covariance-aware L1 convex QP parameters (used when portfolio_allocator == "cov_l1_convex")
     max_stock_weight: float = 0.08
     cov_vol_damping_beta: float = 0.50
     cov_risk_aversion: float = 1.60
@@ -151,8 +163,20 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported model_architecture: {self.model_architecture}")
         if self.target_mode not in ("industry_residual", "beta_ind_residual"):
             raise ValueError(f"Unsupported target_mode: {self.target_mode}")
-        if self.portfolio_allocator not in ("cov_l1_convex", "buffered_topk"):
+        if self.portfolio_allocator not in ("adaptive_equal_weight", "cov_l1_convex", "buffered_topk"):
             raise ValueError(f"Unsupported portfolio_allocator: {self.portfolio_allocator}")
+        if self.adaptive_min_k < 1 or self.adaptive_max_k < self.adaptive_min_k:
+            raise ValueError("adaptive_max_k must be >= adaptive_min_k >= 1")
+        if not (0.0 < self.adaptive_adv_cap_pct <= 0.50):
+            raise ValueError("adaptive_adv_cap_pct must lie in (0, 0.5]")
+        if not (0.0 < self.adaptive_stock_adv_gate_pct <= 0.50):
+            raise ValueError("adaptive_stock_adv_gate_pct must lie in (0, 0.5]")
+        if not (0.0 < self.adaptive_hold_adv_relax <= 1.0):
+            raise ValueError("adaptive_hold_adv_relax must lie in (0, 1]")
+        if self.adaptive_sell_buffer_mult < 1 or self.adaptive_ema_span < 2 or self.adaptive_max_daily_k_step < 1:
+            raise ValueError("adaptive_sell_buffer_mult >= 1, adaptive_ema_span >= 2, adaptive_max_daily_k_step >= 1")
+        if self.adaptive_rebalance_buffer_mult < 0.0:
+            raise ValueError("adaptive_rebalance_buffer_mult must be non-negative")
         if not (0.0 < self.max_stock_weight <= 1.0):
             raise ValueError("max_stock_weight must lie in (0, 1]")
         if not (0.0 <= self.cov_vol_damping_beta <= 1.0):
@@ -213,6 +237,13 @@ class SmallCapMLConfig:
             raise ValueError("shield_rebal_weeks must be >= 1")
 
     @classmethod
+    def cov_l1_convex_baseline(cls, **overrides: object) -> SmallCapMLConfig:
+        """Construct the previous 4-seed right-tail ExtraTrees + covariance-aware L1 convex baseline."""
+        defaults: dict[str, object] = {"portfolio_allocator": "cov_l1_convex"}
+        defaults.update(overrides)
+        return cls(**defaults)  # type: ignore[arg-type]
+
+    @classmethod
     def buffered_topk_baseline(cls, **overrides: object) -> SmallCapMLConfig:
         """Construct the previous 4-seed right-tail ExtraTrees + buffered equal-weight Top-20 baseline."""
         defaults: dict[str, object] = {"portfolio_allocator": "buffered_topk"}
@@ -236,6 +267,13 @@ class SmallCapMLConfig:
         }
         defaults.update(overrides)
         return cls(**defaults)  # type: ignore[arg-type]
+
+    @property
+    def effective_rebalance_buffer(self) -> float:
+        """Return baseline no-trade drift deadband matching the selected portfolio allocator."""
+        if self.portfolio_allocator == "adaptive_equal_weight":
+            return round(float(self.adaptive_rebalance_buffer_mult) / float(self.adaptive_min_k), 6)
+        return float(self.rebalance_buffer)
 
     @property
     def effective_shield_cost_bps(self) -> float:

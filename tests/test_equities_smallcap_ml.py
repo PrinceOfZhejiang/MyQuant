@@ -2847,8 +2847,11 @@ class TestOfficialValuationAndTencentIndexUpgrade(unittest.TestCase):
 
 
 class TestCovarianceL1ProductionUpgrade(unittest.TestCase):
-    def test_default_config_uses_cov_l1_convex_and_keeps_legacy_factories(self) -> None:
-        cfg = SmallCapMLConfig()
+    def test_default_config_uses_adaptive_ew_and_keeps_baseline_factories(self) -> None:
+        cfg_default = SmallCapMLConfig()
+        self.assertEqual(cfg_default.portfolio_allocator, "adaptive_equal_weight")
+
+        cfg = SmallCapMLConfig.cov_l1_convex_baseline()
         self.assertEqual(cfg.portfolio_allocator, "cov_l1_convex")
         self.assertAlmostEqual(cfg.max_stock_weight, 0.08, places=6)
         self.assertAlmostEqual(cfg.cov_vol_damping_beta, 0.50, places=6)
@@ -2962,7 +2965,8 @@ class TestCovarianceL1ProductionUpgrade(unittest.TestCase):
         gm_spec.loader.exec_module(gm_mod)
         args = gm_mod.parse_args([])
         self.assertEqual(args.strategy, "smallcap_ml")
-        self.assertEqual(args.allocator, "cov_l1_convex")
+        self.assertEqual(args.allocator, "adaptive_equal_weight")
+        self.assertIn("smallcap_ml_cov", gm_mod.STRATEGY_REGISTRY)
         self.assertIn("smallcap_ml_topk", gm_mod.STRATEGY_REGISTRY)
         self.assertIn("smallcap_ml_legacy", gm_mod.STRATEGY_REGISTRY)
 
@@ -3009,6 +3013,508 @@ class TestCovarianceL1ProductionUpgrade(unittest.TestCase):
             )
             for forbidden in forbidden_assignments:
                 self.assertNotIn(forbidden, code_src, f"{nb_name} must not hardcode `{forbidden}`")
+
+
+class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
+    def test_default_config_adaptive_fields_and_validation_guards(self) -> None:
+        cfg = SmallCapMLConfig()
+        self.assertEqual(cfg.portfolio_allocator, "adaptive_equal_weight")
+        self.assertEqual(cfg.adaptive_min_k, 30)
+        self.assertEqual(cfg.adaptive_max_k, 180)
+        self.assertAlmostEqual(cfg.adaptive_adv_cap_pct, 0.025, places=6)
+        self.assertAlmostEqual(cfg.adaptive_stock_adv_gate_pct, 0.030, places=6)
+        self.assertAlmostEqual(cfg.adaptive_hold_adv_relax, 0.70, places=6)
+        self.assertEqual(cfg.adaptive_sell_buffer_mult, 6)
+        self.assertEqual(cfg.adaptive_ema_span, 20)
+        self.assertEqual(cfg.adaptive_max_daily_k_step, 1)
+        self.assertAlmostEqual(cfg.adaptive_rebalance_buffer_mult, 0.40, places=6)
+        self.assertTrue(cfg.enforce_star_200_lot)
+        self.assertAlmostEqual(cfg.effective_rebalance_buffer, round(0.40 / 30.0, 6), places=8)
+
+        self.assertAlmostEqual(
+            SmallCapMLConfig.cov_l1_convex_baseline().effective_rebalance_buffer,
+            0.020,
+            places=8,
+        )
+        self.assertAlmostEqual(
+            SmallCapMLConfig.buffered_topk_baseline().effective_rebalance_buffer,
+            0.020,
+            places=8,
+        )
+
+        invalid_kwargs = [
+            {"adaptive_min_k": 0},
+            {"adaptive_min_k": 40, "adaptive_max_k": 30},
+            {"adaptive_adv_cap_pct": 0.0},
+            {"adaptive_adv_cap_pct": 0.60},
+            {"adaptive_stock_adv_gate_pct": 0.0},
+            {"adaptive_stock_adv_gate_pct": 0.60},
+            {"adaptive_hold_adv_relax": 0.0},
+            {"adaptive_hold_adv_relax": 1.2},
+            {"adaptive_sell_buffer_mult": 0},
+            {"adaptive_ema_span": 1},
+            {"adaptive_max_daily_k_step": 0},
+            {"adaptive_rebalance_buffer_mult": -0.01},
+        ]
+        for bad in invalid_kwargs:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad}"):
+                SmallCapMLConfig(**bad)
+
+    def test_backtest_vs_live_adaptive_equal_weight_parity_and_gates(self) -> None:
+        from myquant.equities.adaptive_allocator import (
+            AdaptiveEqualWeightState,
+            build_adaptive_equal_weight_weights,
+            select_single_step_adaptive_equal_weight,
+            step_adaptive_equal_weight,
+        )
+
+        rng = np.random.default_rng(2026)
+        n_t, n_s = 35, 110
+        symbols = [f"{688000 + i:06d}.SH" if i < 6 else f"{600000 + i:06d}.SH" for i in range(n_s)]
+        is_star = np.array([i < 6 for i in range(n_s)], dtype=bool)
+        sw_l1 = np.array([f"IND_{i % 12}" for i in range(n_s)])
+        ind_codes = np.array([i % 12 for i in range(n_s)], dtype=np.int64)
+
+        score = rng.normal(0.0, 1.0, size=(n_t, n_s))
+        # Make STAR symbol 0 prohibitively expensive at 1M-10M (500 RMB * 200 = 100k > slot notional)
+        close = rng.uniform(8.0, 22.0, size=(n_t, n_s))
+        close[:, 0] = 500.0
+        score[:, 0] = 9.0
+
+        # Make symbol 6 (non-STAR top candidate) fail 3% ADV entry gate on large capital (10M ADV)
+        adv20 = rng.uniform(60_000_000.0, 140_000_000.0, size=(n_t, n_s))
+        adv20[:, 6] = 10_000_000.0
+        score[:, 6] = 8.0
+
+        entry = np.ones((n_t, n_s), dtype=bool)
+        entry[-1, 7] = False
+        budget = np.ones(n_t, dtype=np.float64)
+        budget[12:15] = 0.0
+
+        capital = 60_000_000.0
+        w_hist, k_hist, buf_hist = build_adaptive_equal_weight_weights(
+            score,
+            entry,
+            close,
+            adv20,
+            sw_l1,
+            is_star=is_star,
+            capital_cny=capital,
+            risk_budget=budget,
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            stock_adv_gate_pct=0.030,
+            hold_adv_relax=0.70,
+            sell_buffer_mult=6,
+            min_hold_days=10,
+            max_ind_weight=0.25,
+            ema_span=20,
+            max_daily_k_step=1,
+            rebalance_buffer_mult=0.40,
+            enforce_star_200_lot=True,
+        )
+
+        # Replay first n_t - 1 days to extract exact prior-day state for day n_t - 1 parity test
+        st = AdaptiveEqualWeightState.create(min_k=30)
+        for t in range(n_t - 1):
+            step_adaptive_equal_weight(
+                st,
+                score[t],
+                entry[t],
+                close[t],
+                adv20[t],
+                ind_codes,
+                is_star,
+                capital_cny=capital,
+                regime_scale=float(budget[t]),
+            )
+        held_days_live = {symbols[i]: age + 1 for i, age in st.held_age.items()}
+        w_live, buf_live, k_live = select_single_step_adaptive_equal_weight(
+            score[-1],
+            entry[-1],
+            close[-1],
+            adv20[-1],
+            symbols,
+            sw_l1,
+            held_days_live,
+            capital_cny=capital,
+            regime_scale=float(budget[-1]),
+            is_star=is_star,
+            prev_k=st.current_k,
+            smoothed_adv_p25=st.smoothed_adv_p25,
+            smoothed_k=st.smoothed_k,
+        )
+        np.testing.assert_allclose(w_live, w_hist[-1], atol=1e-12)
+        self.assertEqual(k_live, int(k_hist[-1]))
+        self.assertAlmostEqual(buf_live, float(buf_hist[-1]), places=12)
+
+        # Symbol 6 must be blocked by 3% ADV20 gate at 60M CNY; check pure equal-weight among active names
+        self.assertEqual(float(w_live[6]), 0.0)
+        nz = w_live[w_live > 0.0]
+        self.assertGreaterEqual(len(nz), 30)
+        np.testing.assert_allclose(nz, np.full(len(nz), 1.0 / len(nz)), atol=1e-12)
+
+        # At 1M CNY, STAR stock 0 min 200-share notional (100k) far exceeds 1M/30 -> blocked
+        w_small, _, _ = select_single_step_adaptive_equal_weight(
+            score[-1],
+            entry[-1],
+            close[-1],
+            adv20[-1],
+            symbols,
+            sw_l1,
+            {},
+            capital_cny=1_000_000.0,
+            is_star=is_star,
+        )
+        self.assertEqual(float(w_small[0]), 0.0)
+
+        # Stateless live stepping mode (smoothed_k=None) respects +/-max_daily_k_step around prev_k
+        _, _, k_stepped = select_single_step_adaptive_equal_weight(
+            score[-1],
+            entry[-1],
+            close[-1],
+            adv20[-1],
+            symbols,
+            sw_l1,
+            held_days_live,
+            capital_cny=100_000_000.0,
+            is_star=is_star,
+            prev_k=35,
+            smoothed_adv_p25=st.smoothed_adv_p25,
+            smoothed_k=None,
+            max_daily_k_step=1,
+        )
+        self.assertLessEqual(abs(k_stepped - 35), 1)
+
+        # Verify 70% hold hysteresis preserves a held stock whose ADV drops slightly below entry floor
+        held_idx = int(np.flatnonzero(w_live > 0.0)[0])
+        adv_drop = adv20[-1].copy()
+        entry_floor = (capital / float(k_live)) / 0.030
+        adv_drop[held_idx] = entry_floor * 0.80  # Below 1.0x entry floor, above 0.70x hold floor
+        w_hyst, _, _ = select_single_step_adaptive_equal_weight(
+            score[-1],
+            entry[-1],
+            close[-1],
+            adv_drop,
+            symbols,
+            sw_l1,
+            {symbols[held_idx]: 1},
+            capital_cny=capital,
+            is_star=is_star,
+            prev_k=k_live,
+            smoothed_adv_p25=st.smoothed_adv_p25,
+        )
+        self.assertGreater(float(w_hyst[held_idx]), 0.0)
+
+    def test_production_simulator_matches_research_lab_bit_for_bit_across_star_and_capitals(self) -> None:
+        from myquant.equities.adaptive_allocator import simulate_adaptive_equal_weight_backtest
+        from myquant.equities.adaptive_capacity_research import (
+            AdaptiveAllocatorSpec,
+            simulate_closed_loop_adaptive_portfolio,
+        )
+
+        rng = np.random.default_rng(1337)
+        n_t, n_s = 65, 130
+        dates = pd.date_range("2024-01-02", periods=n_t, freq="B", tz="UTC")
+        rets = rng.normal(0.0005, 0.018, size=(n_t, n_s))
+        close_p = rng.uniform(8.0, 28.0, size=(1, n_s)) * np.cumprod(1.0 + rets, axis=0)
+        open_p = np.vstack([close_p[:1], close_p[:-1] * (1.0 + rng.normal(0.0, 0.004, size=(n_t - 1, n_s)))])
+        traded = np.ones((n_t, n_s), dtype=bool)
+        traded[18:20, 12] = False
+        amount = rng.uniform(22_000_000.0, 95_000_000.0, size=(n_t, n_s))
+        adv20 = np.clip(amount * rng.uniform(0.85, 1.15, size=(n_t, n_s)), 15_000_000.0, None)
+        vol20 = np.full((n_t, n_s), 0.025, dtype=np.float64)
+        lu_open = np.zeros((n_t, n_s), dtype=bool)
+        ld_open = np.zeros((n_t, n_s), dtype=bool)
+        lu_open[10, 4] = True
+        ld_open[28, 7] = True
+        score = rng.normal(0.0, 1.0, size=(n_t, n_s))
+        entry = traded.copy()
+        regime_scale = np.ones(n_t, dtype=np.float64)
+        regime_scale[25:30] = 0.0
+        sh_ret = rng.normal(0.0002, 0.002, size=n_t)
+        sw_l1 = np.array([f"IND_{i % 14}" for i in range(n_s)])
+        ind_codes = np.array([i % 14 for i in range(n_s)], dtype=np.int64)
+        is_star = np.array([i < 25 for i in range(n_s)], dtype=bool)
+
+        cfg = SmallCapMLConfig()
+        spec = AdaptiveAllocatorSpec(
+            name="aew_k30_gate30_r1d",
+            family="dispersed_gate",
+            mode="adaptive_ew",
+            min_k=30,
+            max_k=180,
+            adv_cap_pct=0.025,
+            per_stock_adv_gate_pct=0.030,
+            hold_adv_gate_relax=0.70,
+            sell_buffer_mult=6,
+            min_hold_days=10,
+            max_ind_weight=0.25,
+            ema_span=20,
+            max_daily_k_step=1,
+            rebalance_buffer_mult=0.40,
+            entry_ramp_days=1,
+        )
+
+        mean_k_by_cap: dict[float, float] = {}
+        for cap in (1_000_000.0, 80_000_000.0):
+            prod_out = simulate_adaptive_equal_weight_backtest(
+                open_eval=open_p,
+                close_eval=close_p,
+                traded_eval=traded,
+                amount_eval=amount,
+                vol20_eval=vol20,
+                limit_up_open_eval=lu_open,
+                limit_down_open_eval=ld_open,
+                score_eval=score,
+                entry_eval=entry,
+                adv20_eval=adv20,
+                regime_scale_eval=regime_scale,
+                sh_ret_eval=sh_ret,
+                sw_l1=sw_l1,
+                is_star=is_star,
+                initial_capital=cap,
+                impact_coeff=0.0,
+                enforce_star_200_lot=True,
+                commission_bps=cfg.commission_bps,
+                slippage_bps=cfg.slippage_bps,
+                stamp_duty_bps=cfg.stamp_duty_bps,
+                shield_cost_bps=cfg.effective_shield_cost_bps,
+                max_adv_pct=cfg.max_adv_pct,
+                trading_days_per_year=cfg.trading_days_per_year,
+            )
+            lab_out = simulate_closed_loop_adaptive_portfolio(
+                dates_eval=dates,
+                open_eval=open_p,
+                close_eval=close_p,
+                traded_eval=traded,
+                amount_eval=amount,
+                vol20_eval=vol20,
+                limit_up_open_eval=lu_open,
+                limit_down_open_eval=ld_open,
+                score_eval=score,
+                entry_eval=entry,
+                adv20_eval=adv20,
+                regime_scale_eval=regime_scale,
+                sh_ret_eval=sh_ret,
+                ind_codes=ind_codes,
+                is_star=is_star,
+                cfg=cfg,
+                spec=spec,
+                initial_capital=cap,
+                aum_mode="compounding",
+                base_slippage_bps=cfg.slippage_bps,
+                impact_coeff=0.0,
+                enforce_star_200_lot=True,
+            )
+            np.testing.assert_allclose(prod_out["eq_ret"], lab_out["eq_ret"].to_numpy(), atol=1e-12)
+            np.testing.assert_allclose(prod_out["tot_ret"], lab_out["tot_ret"].to_numpy(), atol=1e-12)
+            self.assertAlmostEqual(round(float(prod_out["ann_to"]), 2), float(lab_out["ann_to"]), places=2)
+            self.assertAlmostEqual(round(float(prod_out["orders_per_week"]), 1), float(lab_out["orders_wk"]), places=1)
+            mean_k_by_cap[cap] = float(np.mean(prod_out["target_k"]))
+
+        self.assertGreater(mean_k_by_cap[80_000_000.0], mean_k_by_cap[1_000_000.0] + 15.0)
+
+    def test_standalone_executors_enforce_star_200_lot_and_dynamic_drift_buffer(self) -> None:
+        import ast
+        import importlib.util
+        import json
+        import tempfile
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        gm_exec_path = root / "scripts" / "equities" / "gmtrade_executor.py"
+        gm_replay_path = root / "scripts" / "equities" / "goldminer_weight_replay_strategy.py"
+
+        # Ensure standalone execution scripts remain completely free of myquant / numpy imports
+        for script_path in (gm_exec_path, gm_replay_path):
+            tree = ast.parse(script_path.read_text(encoding="utf-8"))
+            imported_roots: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported_roots.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported_roots.add(node.module.split(".")[0])
+            self.assertFalse(imported_roots & {"myquant", "numpy"}, f"{script_path.name} leaked {imported_roots}")
+
+        spec_exec = importlib.util.spec_from_file_location("gmtrade_exec_star_test", gm_exec_path)
+        gm_exec = importlib.util.module_from_spec(spec_exec)
+        assert spec_exec is not None and spec_exec.loader is not None
+        spec_exec.loader.exec_module(gm_exec)
+
+        self.assertIsNone(gm_exec.parse_args([]).drift_buffer)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            csv_p = tmp_dir / "latest_target_weights.csv"
+            csv_p.write_text("symbol,target_weight\n600000.SH,0.1\n", encoding="utf-8")
+            self.assertAlmostEqual(gm_exec.resolve_drift_buffer(csv_p), 0.020, places=8)
+            (tmp_dir / "latest_signal_summary.json").write_text(
+                json.dumps({"recommended_drift_buffer": 0.008}), encoding="utf-8"
+            )
+            self.assertAlmostEqual(gm_exec.resolve_drift_buffer(csv_p), 0.008, places=8)
+            self.assertAlmostEqual(gm_exec.resolve_drift_buffer(csv_p, explicit_buffer=0.015), 0.015, places=8)
+
+        # STAR buys (<200 rejected, 234 allowed at 1-share increment), Main 100x, STAR odd-lot full exit allowed
+        nav = 100_000.0
+        target_w = {
+            "688001.SH": 0.030,  # ~150 sh -> rejected (<200)
+            "688002.SH": 0.050,  # ~246 sh (with limit collar + fee) -> >= 200 1-share increment
+            "600001.SH": 0.030,  # ~147 sh -> rounds to 100
+            "688004.SH": 0.200,  # held 250sh (50k) -> trim excess 30k = 150sh -> rejected partial STAR trim (<200)
+        }
+        cur_pos = {
+            "688004.SH": {"volume": 250, "sellable": 250, "market_value": 50_000.0, "price": 200.0},
+            "688005.SH": {"volume": 150, "sellable": 150, "market_value": 30_000.0, "price": 200.0},  # full exit odd lot!
+        }
+        quotes = {
+            "688001.SH": {"last": 20.0, "prev_close": 20.0, "high_limit": 24.0, "low_limit": 16.0, "name": "S1"},
+            "688002.SH": {"last": 20.0, "prev_close": 20.0, "high_limit": 24.0, "low_limit": 16.0, "name": "S2"},
+            "600001.SH": {"last": 20.0, "prev_close": 20.0, "high_limit": 22.0, "low_limit": 18.0, "name": "M1"},
+            "688004.SH": {"last": 200.0, "prev_close": 200.0, "high_limit": 240.0, "low_limit": 160.0, "name": "S4"},
+            "688005.SH": {"last": 200.0, "prev_close": 200.0, "high_limit": 240.0, "low_limit": 160.0, "name": "S5"},
+        }
+        sells, buys, _ = gm_exec.plan_rebalance_orders(
+            target_w, cur_pos, nav, available_cash=50_000.0, live_quotes=quotes, drift_buffer=0.01
+        )
+        sell_map = {o["symbol"]: o["volume"] for o in sells}
+        buy_map = {o["symbol"]: o["volume"] for o in buys}
+        self.assertEqual(sell_map.get("688005.SH"), 150)  # Odd-lot STAR full exit allowed
+        self.assertNotIn("688004.SH", sell_map)          # Partial STAR trim < 200 blocked
+        self.assertNotIn("688001.SH", buy_map)           # STAR buy < 200 blocked
+        self.assertGreaterEqual(buy_map.get("688002.SH", 0), 200)
+        self.assertEqual(buy_map.get("600001.SH"), 100)  # Main board 100-share lot
+
+        spec_rep = importlib.util.spec_from_file_location("gm_replay_star_test", gm_replay_path)
+        gm_rep = importlib.util.module_from_spec(spec_rep)
+        assert spec_rep is not None and spec_rep.loader is not None
+        spec_rep.loader.exec_module(gm_rep)
+
+        # Dynamic drift buffer uses equity breadth when >= 30 and skips macro ETFs
+        mixed_tgt = {f"SHSE.{600000 + i:06d}": 0.02 for i in range(40)}
+        mixed_tgt["SHSE.511260"] = 0.10
+        mixed_tgt["SZSE.159981"] = 0.10
+        self.assertAlmostEqual(gm_rep.resolve_day_drift_buffer(mixed_tgt), 0.40 / 40.0, places=8)
+        self.assertAlmostEqual(
+            gm_rep.resolve_day_drift_buffer({f"SHSE.{600000 + i:06d}": 0.05 for i in range(20)}),
+            gm_rep.DRIFT_BUFFER,
+            places=8,
+        )
+
+        rep_tgt = {
+            "SHSE.688001": 0.030,  # ~150sh -> rejected
+            "SHSE.688002": 0.050,  # ~249sh -> accepted (>=200, 1sh step)
+            "SHSE.600001": 0.030,  # ~149sh -> 100sh
+            "SHSE.688004": 0.200,  # held 250sh -> partial trim 150sh rejected
+        }
+        rep_vols = {"SHSE.688004": 250, "SHSE.688005": 150}
+        rep_px = {
+            "SHSE.688001": 20.0,
+            "SHSE.688002": 20.0,
+            "SHSE.600001": 20.0,
+            "SHSE.688004": 200.0,
+            "SHSE.688005": 200.0,
+        }
+        rep_sells = dict((s, q) for s, q, _ in gm_rep.plan_replay_sells(rep_tgt, rep_vols, rep_px, nav, drift_buffer=0.01))
+        rep_buys = dict((s, q) for s, q, _ in gm_rep.plan_replay_buys(rep_tgt, {}, rep_px, nav, 50_000.0, drift_buffer=0.01))
+        self.assertEqual(rep_sells.get("SHSE.688005"), 150)
+        self.assertNotIn("SHSE.688004", rep_sells)
+        self.assertNotIn("SHSE.688001", rep_buys)
+        self.assertGreaterEqual(rep_buys.get("SHSE.688002", 0), 200)
+        self.assertLess(rep_buys.get("SHSE.688002", 0), 255)
+        self.assertNotEqual(rep_buys["SHSE.688002"] % 100, 0)
+        self.assertEqual(rep_buys.get("SHSE.600001"), 100)
+
+    def test_end_to_end_synthetic_archive_backtest_live_signal_and_clis(self) -> None:
+        import importlib.util
+        import json
+        import tempfile
+        from pathlib import Path
+        from myquant.equities import run_smallcap_ml_backtest
+        from test_equities_alternative_strategies import _build_synthetic_archive
+
+        root = Path(__file__).resolve().parents[1]
+        for script_rel in (
+            "scripts/equities/generate_daily_signals.py",
+            "scripts/equities/run_smallcap_ml_backtest.py",
+            "scripts/equities/export_goldminer_backtest.py",
+        ):
+            sp = importlib.util.spec_from_file_location(f"cli_chk_{Path(script_rel).stem}", root / script_rel)
+            mod = importlib.util.module_from_spec(sp)
+            assert sp is not None and sp.loader is not None
+            sp.loader.exec_module(mod)
+            self.assertEqual(mod.parse_args([]).allocator, "adaptive_equal_weight", script_rel)
+
+        sig_spec = importlib.util.spec_from_file_location(
+            "gen_sig_e2e_test",
+            root / "scripts" / "equities" / "generate_daily_signals.py",
+        )
+        sig_mod = importlib.util.module_from_spec(sig_spec)
+        assert sig_spec is not None and sig_spec.loader is not None
+        sig_spec.loader.exec_module(sig_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            eq_dir, etf_dir = _build_synthetic_archive(tmp_path, n_t=215, n_s=120, seed=519)
+            cfg = SmallCapMLConfig(
+                equity_data_dir=eq_dir,
+                macro_etf_dir=etf_dir,
+                eval_start="2022-09-01",
+                is_end="2022-10-01",
+                train_window=160,
+                n_seeds=1,
+                num_threads=2,
+                et_n_rounds=10,
+                et_min_data_in_leaf=15,
+            )
+            self.assertEqual(cfg.portfolio_allocator, "adaptive_equal_weight")
+
+            bt_res = run_smallcap_ml_backtest(cfg, verbose=False)
+            self.assertIn("target_k", bt_res.daily.columns)
+            self.assertEqual(bt_res.equity_weights.shape, (len(bt_res.dates), 120))
+            self.assertTrue(np.all(np.isfinite(bt_res.daily["total_return"].to_numpy())))
+            self.assertTrue(bool((bt_res.daily["target_k"] >= cfg.adaptive_min_k).all()))
+
+            replay_dir = tmp_path / "live_replay"
+            out_df, summary_replay = sig_mod.generate_live_signals(
+                cfg,
+                output_dir=replay_dir,
+                tail_days=215,
+                score_days=50,
+                verbose=False,
+            )
+            self.assertFalse(out_df.empty)
+            self.assertEqual(summary_replay["portfolio_allocator"], "adaptive_equal_weight")
+            self.assertEqual(summary_replay["selection_mode"], "replay_tail")
+            self.assertGreaterEqual(summary_replay["target_k"], cfg.adaptive_min_k)
+            self.assertGreater(summary_replay["recommended_drift_buffer"], 0.0)
+            self.assertTrue((replay_dir / "latest_target_weights.csv").exists())
+            summary_disk = json.loads((replay_dir / "latest_signal_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary_disk["target_k"], summary_replay["target_k"])
+
+            acct_csv = tmp_path / "account_state.csv"
+            lines = ["as_of_date,portfolio_value,available_cash,symbol,amount,market_value,current_weight,hold_days"]
+            for s in bt_res.symbols[:35]:
+                lines.append(f"2022-10-20,50000000,5000000,{s},50000,1000000,0.02,4")
+            acct_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            live_dir = tmp_path / "live_acct"
+            _, summary_acct = sig_mod.generate_live_signals(
+                cfg,
+                output_dir=live_dir,
+                account_state_csv=acct_csv,
+                tail_days=215,
+                score_days=50,
+                verbose=False,
+            )
+            self.assertEqual(summary_acct["portfolio_allocator"], "adaptive_equal_weight")
+            self.assertEqual(summary_acct["selection_mode"], "real_account_state")
+            self.assertGreaterEqual(summary_acct["target_k"], cfg.adaptive_min_k)
+            self.assertAlmostEqual(
+                summary_acct["recommended_drift_buffer"],
+                0.40 / max(summary_acct["target_k"], cfg.adaptive_min_k),
+                places=6,
+            )
 
 
 if __name__ == "__main__":
