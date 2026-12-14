@@ -17,6 +17,10 @@ from myquant.equities.adaptive_capacity_research import (
     AdaptiveAllocatorState,
     CONSTANT_AUM_GRID,
     COV_REFERENCE_AUMS,
+    DECOUPLED_GATE_CONSTANT_AUMS,
+    DECOUPLED_GATE_IMPACT_COEFFS,
+    DECOUPLED_GATE_KEY_VARIANTS,
+    DECOUPLED_GATE_LIFECYCLE_CAPITALS,
     LIFECYCLE_INITIAL_CAPITALS,
     POOL_CROSS_CAPITALS,
     POOL_CROSS_VARIANT_NAMES,
@@ -24,6 +28,7 @@ from myquant.equities.adaptive_capacity_research import (
     apply_a_share_board_execution_constraints,
     build_adv_cap_sensitivity_specs,
     build_asymmetric_entry_ramp_scale,
+    build_decoupled_adv_gate_specs,
     build_default_adaptive_specs,
     build_pool_expansion_specs,
     step_adaptive_portfolio_weights,
@@ -384,7 +389,7 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
         self.assertGreater(held_counts["aew_k30_cap05"], held_counts["aew_k30_cap10"])
         self.assertGreater(held_counts["aew_k30_cap10"], held_counts["aew_k30_cap25_prod"])
 
-    def test_end_to_end_default_full_suite_runs_adv_cap_sensitivity_lab(self) -> None:
+    def test_end_to_end_adv_cap_sensitivity_suite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             eq_dir, etf_dir = _build_synthetic_archive(root, n_t=210, n_s=170, seed=523)
@@ -400,7 +405,7 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 et_n_rounds=10,
                 et_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="adv_cap_sensitivity", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["adv_cap_sensitivity_lab"])
             lab = report["adv_cap_sensitivity_lab"]
 
@@ -431,6 +436,116 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 "adv_cap_crisis_windows.csv",
                 "adv_cap_yearly_1m_lifecycle.csv",
                 "adv_cap_yearly_25m_aum.csv",
+            ):
+                self.assertTrue((out_dir / csv_name).exists(), f"Missing exported CSV: {csv_name}")
+
+    def test_decoupled_adv_gate_specs_eliminate_high_aum_gate_choke(self) -> None:
+        specs = build_decoupled_adv_gate_specs()
+        self.assertEqual(len(specs), 12)
+        by_name = {s.name: s for s in specs}
+        self.assertAlmostEqual(by_name["aew_cap08_gate20"].adv_cap_pct, 0.008, places=6)
+        self.assertAlmostEqual(float(by_name["aew_cap08_gate20"].per_stock_adv_gate_pct or 0.0), 0.020, places=6)
+        self.assertIsNone(by_name["aew_cap08_nogate"].per_stock_adv_gate_pct)
+        self.assertAlmostEqual(by_name["aew_cap10_gate12_ref"].adv_cap_pct, 0.010, places=6)
+        self.assertAlmostEqual(float(by_name["aew_cap10_gate12_ref"].per_stock_adv_gate_pct or 0.0), 0.012, places=6)
+        self.assertAlmostEqual(by_name["aew_cap25_gate30_prod"].adv_cap_pct, 0.025, places=6)
+
+        # Typical small-cap universe (30M-42M ADV20) at 100M capital (180 stocks -> 556k/slot):
+        # Coupled 1.2% gate demands >= 46.3M ADV20 (choking small caps), whereas decoupled 2.0% gate needs only 27.8M.
+        n_s = 220
+        score = np.linspace(4.0, -1.0, n_s)
+        entry = np.ones(n_s, dtype=bool)
+        close = np.full(n_s, 15.0, dtype=np.float64)
+        adv20 = np.linspace(42_000_000.0, 30_000_000.0, n_s, dtype=np.float64)
+        ind_codes = np.arange(n_s) % 25
+        is_star = np.zeros(n_s, dtype=bool)
+
+        st_decoupled = AdaptiveAllocatorState.create(n_s, min_k=30)
+        w_dec, _ = step_adaptive_portfolio_weights(
+            by_name["aew_cap08_gate20"],
+            st_decoupled,
+            score,
+            entry,
+            close,
+            adv20,
+            ind_codes,
+            is_star,
+            capital_cny=100_000_000.0,
+            regime_scale=1.0,
+        )
+        self.assertEqual(st_decoupled.adv_gate_skip_count, 0)
+        self.assertEqual(int(np.sum(w_dec > 1e-4)), 180)
+
+        st_coupled = AdaptiveAllocatorState.create(n_s, min_k=30)
+        step_adaptive_portfolio_weights(
+            by_name["aew_cap10_gate12_ref"],
+            st_coupled,
+            score,
+            entry,
+            close,
+            adv20,
+            ind_codes,
+            is_star,
+            capital_cny=100_000_000.0,
+            regime_scale=1.0,
+        )
+        self.assertGreater(st_coupled.adv_gate_skip_count, 0)
+
+    def test_end_to_end_default_full_suite_runs_decoupled_adv_gate_lab(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eq_dir, etf_dir = _build_synthetic_archive(root, n_t=210, n_s=170, seed=617)
+            out_dir = root / "out"
+            cfg = SmallCapMLConfig(
+                equity_data_dir=eq_dir,
+                macro_etf_dir=etf_dir,
+                eval_start="2022-01-03",
+                is_end="2022-07-31",
+                train_window=160,
+                n_seeds=2,
+                num_threads=2,
+                et_n_rounds=10,
+                et_min_data_in_leaf=20,
+            )
+            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            self.assertTrue(report["meta"]["decoupled_adv_gate_lab"])
+            lab = report["decoupled_adv_gate_lab"]
+
+            n_specs = len(build_decoupled_adv_gate_specs())
+            self.assertEqual(lab["meta"]["n_variants"], n_specs)
+            self.assertEqual(
+                len(lab["lifecycle_compounding_audit"]),
+                len(DECOUPLED_GATE_LIFECYCLE_CAPITALS) * n_specs,
+            )
+            self.assertEqual(
+                len(lab["constant_aum_frontier"]),
+                len(DECOUPLED_GATE_CONSTANT_AUMS) * n_specs,
+            )
+            self.assertEqual(
+                len(lab["execution_impact_stress"]),
+                3 * len(DECOUPLED_GATE_KEY_VARIANTS) * len(DECOUPLED_GATE_IMPACT_COEFFS),
+            )
+            self.assertEqual(len(lab["seed_stability_audit"]), 2 * len(DECOUPLED_GATE_KEY_VARIANTS))
+
+            md = (out_dir / "ai_handoff_report.md").read_text(encoding="utf-8")
+            self.assertIn("[AI_HANDOFF_BEGIN]", md)
+            self.assertIn("[AI_HANDOFF_END]", md)
+            self.assertIn("Execution Impact Stress Audit", md)
+            self.assertIn("aew_cap08_gate20", md)
+            self.assertIn("open5m_075", md)
+
+            parsed = json.loads((out_dir / "ai_handoff_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["decoupled_adv_gate_lab"]["meta"]["n_variants"], n_specs)
+
+            for csv_name in (
+                "decoupled_lifecycle_compounding.csv",
+                "decoupled_yearly_holdings_1m.csv",
+                "decoupled_constant_aum_frontier.csv",
+                "decoupled_impact_stress.csv",
+                "decoupled_seed_stability.csv",
+                "decoupled_crisis_windows.csv",
+                "decoupled_yearly_1m_lifecycle.csv",
+                "decoupled_yearly_100m_aum.csv",
             ):
                 self.assertTrue((out_dir / csv_name).exists(), f"Missing exported CSV: {csv_name}")
 

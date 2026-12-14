@@ -2738,3 +2738,567 @@ def run_adv_cap_sensitivity_lab(
         "yearly_returns_25m_constant_aum": yearly_25m_rows,
     }
 
+
+DECOUPLED_GATE_LIFECYCLE_CAPITALS: tuple[float, ...] = (
+    1_000_000.0,
+    5_000_000.0,
+    10_000_000.0,
+    30_000_000.0,
+)
+DECOUPLED_GATE_CONSTANT_AUMS: tuple[float, ...] = (
+    10_000_000.0,
+    25_000_000.0,
+    50_000_000.0,
+    100_000_000.0,
+    200_000_000.0,
+)
+DECOUPLED_GATE_KEY_VARIANTS: tuple[str, ...] = (
+    "aew_cap05_gate20",
+    "aew_cap08_gate20",
+    "aew_cap10_gate20",
+    "aew_cap12_gate20",
+    "aew_cap15_gate18_ref",
+    "aew_cap25_gate30_prod",
+)
+DECOUPLED_GATE_IMPACT_COEFFS: tuple[tuple[str, float], ...] = (
+    ("twap_025", 0.25),
+    ("open30m_050", 0.50),
+    ("open5m_075", 0.75),
+)
+
+
+def build_decoupled_adv_gate_specs() -> list[AdaptiveAllocatorSpec]:
+    """Build 12 decoupled ADV-cap x per-stock liquidity-gate adaptive equal-weight specs."""
+    spec_defs: tuple[tuple[str, str, float, float | None], ...] = (
+        ("aew_cap05_gate20", "decoupled_gate20", 0.005, 0.020),
+        ("aew_cap08_gate20", "decoupled_gate20", 0.008, 0.020),
+        ("aew_cap10_gate20", "decoupled_gate20", 0.010, 0.020),
+        ("aew_cap12_gate20", "decoupled_gate20", 0.012, 0.020),
+        ("aew_cap08_gate18", "decoupled_gate_grid", 0.008, 0.018),
+        ("aew_cap10_gate18", "decoupled_gate_grid", 0.010, 0.018),
+        ("aew_cap08_gate25", "decoupled_gate_grid", 0.008, 0.025),
+        ("aew_cap08_nogate", "decoupled_nogate", 0.008, None),
+        ("aew_cap10_nogate", "decoupled_nogate", 0.010, None),
+        ("aew_cap10_gate12_ref", "coupled_ref", 0.010, 0.012),
+        ("aew_cap15_gate18_ref", "coupled_ref", 0.015, 0.018),
+        ("aew_cap25_gate30_prod", "prod_baseline", 0.025, 0.030),
+    )
+    specs: list[AdaptiveAllocatorSpec] = []
+    for name, family, cap_pct, gate_pct in spec_defs:
+        gate_desc = "off" if gate_pct is None else f"{gate_pct * 100:.2f}%"
+        specs.append(
+            AdaptiveAllocatorSpec(
+                name=name,
+                family=family,
+                mode="adaptive_ew",
+                min_k=30,
+                max_k=180,
+                adv_cap_pct=cap_pct,
+                sell_buffer_mult=6,
+                min_hold_days=10,
+                max_ind_weight=0.25,
+                ema_span=20,
+                max_daily_k_step=1,
+                rebalance_buffer_mult=0.40,
+                hold_adv_gate_relax=0.70,
+                enforce_star_200_lot=True,
+                per_stock_adv_gate_pct=gate_pct,
+                entry_ramp_days=1,
+                description=f"Adaptive EW (min_k=30, max_k=180, adv_cap={cap_pct * 100:.1f}%, gate={gate_desc})",
+            )
+        )
+    return specs
+
+
+def run_decoupled_adv_gate_lab(
+    cfg: SmallCapMLConfig,
+    *,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Run read-only single-pass decoupled ADV cap x per-stock liquidity gate lab."""
+    t_start = time.time()
+    for p in (cfg.panel_path, cfg.hetero_path, cfg.hetero_extra_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Required equity research file not found: {p}")
+
+    needed_keys = set(ALT_PANEL_KEYS) | {
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "board",
+        "days_since_ipo",
+        "margin_balance",
+        "margin_buy",
+        "bench_000852_SH",
+        "bench_932000_CSI",
+    }
+    with np.load(cfg.panel_path, allow_pickle=False) as zp:
+        panel_data = {k: zp[k] for k in zp.files if k in needed_keys}
+
+    all_dates = pd.DatetimeIndex(pd.to_datetime(panel_data["dates_ns"], unit="ns", utc=True), name="datetime")
+    sw_l1 = panel_data["sw_l1"]
+    uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+    n_ind = len(uniq_ind)
+    board_arr = np.asarray(panel_data["board"], dtype=str)
+    is_star = np.char.lower(board_arr) == "star"
+
+    start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+    eval_mask = np.asarray(all_dates >= start_ts, dtype=bool)
+    if cfg.eval_end is not None:
+        eval_mask = eval_mask & np.asarray(all_dates <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool)
+    if not np.any(eval_mask):
+        raise ValueError(f"No trading dates match eval window [{cfg.eval_start}, {cfg.eval_end}]")
+
+    eval_dates = all_dates[eval_mask]
+    first_eval_idx = int(np.flatnonzero(eval_mask)[0])
+    predict_start_idx = 0 if start_ts <= pd.Timestamp("2018-01-01", tz="UTC") else max(0, first_eval_idx - 35)
+
+    is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))
+    is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
+    oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
+
+    if verbose:
+        print(
+            f"[DecoupledGateLab] Loading causal universe & 85 features ({all_dates[0].date()}..{all_dates[-1].date()}, "
+            f"mv_pct={cfg.smallcap_mv_pct:.2f}, STAR={int(np.sum(is_star))})...",
+            flush=True,
+        )
+
+    with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(
+        cfg.hetero_extra_path, allow_pickle=True
+    ) as zh2:
+        univ: CausalUniverseMasks = build_causal_liquid_universe(panel_data, zh1, zh2, all_dates, cfg)
+        X_features = build_packed_smallcap_features(
+            panel_data,
+            zh1,
+            zh2,
+            univ.base_liquid,
+            univ.smallcap_pool,
+            univ.pv_mv,
+            feature_set=cfg.feature_set,
+        )
+
+    for unused_key in (
+        "val_total_mv",
+        "val_circ_mv",
+        "val_pe_ttm",
+        "val_pb",
+        "val_ps",
+        "val_pcf",
+        "val_peg",
+        "board",
+        "days_since_ipo",
+    ):
+        panel_data.pop(unused_key, None)
+    gc.collect()
+
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    ret = panel_data["returns"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+    amount = np.where(traded & np.isfinite(panel_data["amount"]), panel_data["amount"].astype(np.float64), np.nan)
+    adv_20d = rolling_mean(amount, 20, min_p=5)
+
+    _, train_tgts = build_training_targets(
+        open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
+    )
+
+    is_full_history = len(all_dates) >= 600
+    min_tr_end = 160 if is_full_history else 100
+    min_obs = 60 if is_full_history else 20
+    min_grps = 12 if is_full_history else 5
+
+    if verbose:
+        print(
+            f"[DecoupledGateLab] Single-pass training {cfg.n_seeds}-seed right-tail ExtraTrees ensemble...",
+            flush=True,
+        )
+    train_out = run_walkforward_seed_tracked_right_tail_extratrees(
+        X_features,
+        univ.smallcap_pool,
+        univ.smallcap_pool,
+        train_tgts,
+        univ.vol_20,
+        all_dates,
+        cfg,
+        predict_start_idx=predict_start_idx,
+        min_train_end=min_tr_end,
+        min_daily_obs=min_obs,
+        min_groups=min_grps,
+        verbose=verbose,
+    )
+    del X_features, train_tgts
+    gc.collect()
+
+    prod_probit = train_out["prod_probit"]
+    seed_probits: list[np.ndarray] = train_out["seed_probits"]
+    sc_smooth = rolling_mean(prod_probit, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else prod_probit
+    seed_smooths = [
+        rolling_mean(sp, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sp for sp in seed_probits
+    ]
+
+    in_bear = compute_bear_regime(
+        close_p,
+        ret,
+        traded,
+        univ.base_liquid,
+        univ.mv_rank,
+        univ.limit_down,
+        min_dwell=cfg.bear_min_dwell,
+        exit_ma20_mult=cfg.bear_exit_ma20_mult,
+        exit_breadth_min=cfg.bear_exit_breadth_min,
+        exit_confirm_days=cfg.bear_exit_confirm_days,
+    )
+    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+        len(all_dates),
+        mode=cfg.liquidity_regime_mode,
+        margin_balance=panel_data.get("margin_balance"),
+        margin_buy=panel_data.get("margin_buy"),
+        amount=panel_data.get("amount"),
+        traded=traded,
+        z_window=cfg.liquidity_z_window,
+        ignite_z=cfg.liquidity_ignite_z,
+        market_amount_ignite_z=cfg.market_amount_ignite_z,
+        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
+        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
+        frozen_z=cfg.liquidity_frozen_z,
+        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
+    )
+    is_april = np.asarray(all_dates.month == 4, dtype=bool)
+    effective_bear = in_bear & (~bear_fast_exit)
+    regime_scale = np.ones(len(all_dates), dtype=np.float64)
+    regime_scale = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_scale)
+    regime_scale = np.where(is_april, float(cfg.april_scale), regime_scale)
+    regime_scale = np.where(effective_bear, 0.0, regime_scale)
+
+    sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
+    sh_ret_eval = sh_ret_all[eval_mask]
+
+    open_eval = np.ascontiguousarray(open_p[eval_mask], dtype=np.float64)
+    close_eval = np.ascontiguousarray(close_p[eval_mask], dtype=np.float64)
+    traded_eval = np.ascontiguousarray(traded[eval_mask], dtype=bool)
+    amount_eval = np.ascontiguousarray(panel_data["amount"][eval_mask], dtype=np.float64)
+    vol20_eval = np.ascontiguousarray(univ.vol_20[eval_mask], dtype=np.float64)
+    luo_eval = np.ascontiguousarray(univ.limit_up_open[eval_mask], dtype=bool)
+    ldo_eval = np.ascontiguousarray(univ.limit_down_open[eval_mask], dtype=bool)
+    score_eval = np.ascontiguousarray(sc_smooth[eval_mask], dtype=np.float64)
+    entry_eval = np.ascontiguousarray(univ.tradable_universe[eval_mask], dtype=bool)
+    adv20_eval = np.ascontiguousarray(adv_20d[eval_mask], dtype=np.float64)
+    regime_eval = np.ascontiguousarray(regime_scale[eval_mask], dtype=np.float64)
+
+    del panel_data
+    gc.collect()
+
+    specs = build_decoupled_adv_gate_specs()
+    spec_by_name = {s.name: s for s in specs}
+
+    def _run_sim(
+        spec: AdaptiveAllocatorSpec,
+        *,
+        score_mat: np.ndarray = score_eval,
+        capital_cny: float = 1_000_000.0,
+        aum_mode: AumMode = "compounding",
+        impact_coeff: float = IMPACT_COEFF_DEFAULT,
+    ) -> dict[str, Any]:
+        return simulate_closed_loop_adaptive_portfolio(
+            dates_eval=eval_dates,
+            open_eval=open_eval,
+            close_eval=close_eval,
+            traded_eval=traded_eval,
+            amount_eval=amount_eval,
+            vol20_eval=vol20_eval,
+            limit_up_open_eval=luo_eval,
+            limit_down_open_eval=ldo_eval,
+            score_eval=score_mat,
+            entry_eval=entry_eval,
+            adv20_eval=adv20_eval,
+            regime_scale_eval=regime_eval,
+            sh_ret_eval=sh_ret_eval,
+            ind_codes=ind_codes,
+            is_star=is_star,
+            cfg=cfg,
+            spec=spec,
+            initial_capital=capital_cny,
+            aum_mode=aum_mode,
+            base_slippage_bps=8.0,
+            impact_coeff=impact_coeff,
+            enforce_star_200_lot=True,
+        )
+
+    # 1. Closed-Loop Compounding Lifecycle Evolution (1M / 5M / 10M / 30M Start)
+    if verbose:
+        print(
+            "[DecoupledGateLab] [1/5] Running Closed-Loop Compounding Lifecycle (1M -> 30M start x 12 variants)...",
+            flush=True,
+        )
+    lifecycle_rows: list[dict[str, Any]] = []
+    sim_1m_by_name: dict[str, dict[str, Any]] = {}
+
+    for cap_cny in DECOUPLED_GATE_LIFECYCLE_CAPITALS:
+        cap_m = round(cap_cny / 1_000_000.0, 1)
+        for spec in specs:
+            sim = _run_sim(spec, capital_cny=cap_cny, aum_mode="compounding")
+            s_tot = sim["tot_ret"]
+            if cap_cny == 1_000_000.0:
+                sim_1m_by_name[spec.name] = sim
+
+            mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+            mi = compute_perf_summary(s_tot.iloc[is_slice], cfg.trading_days_per_year) if np.any(is_slice) else {}
+            mo = compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+            lifecycle_rows.append(
+                {
+                    "InitCap_M": cap_m,
+                    "Variant": spec.name,
+                    "Family": spec.family,
+                    "Cap%": round(spec.adv_cap_pct * 100.0, 2),
+                    "Gate%": round(float(spec.per_stock_adv_gate_pct or 0.0) * 100.0, 2),
+                    "EndNAV_M": sim["final_nav_m"],
+                    "Full_CAGR%": mf.get("CAGR%", 0.0),
+                    "Full_Sharpe": mf.get("Sharpe", 0.0),
+                    "Full_MDD%": mf.get("MDD%", 0.0),
+                    "IS_CAGR%": mi.get("CAGR%", 0.0),
+                    "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                    "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                    "OOS_MDD%": mo.get("MDD%", 0.0),
+                    "Hold_Start->End": f"{sim['start_hold']:.0f}->{sim['mid_hold']:.0f}->{sim['end_hold']:.0f}",
+                    "MaxHold": int(sim["max_tgt_hold"]),
+                    "AnnTO": sim["ann_to"],
+                    "Fill%": sim["fill_ratio_pct"],
+                    "ADV_Clip%": sim["adv_clip_pct"],
+                    "EffSlip_bps": sim["eff_slip_bps"],
+                    "P95_ADV%": sim["p95_adv_pct"],
+                    "GateSkips": int(sim["adv_gate_skips"]),
+                    "OrdersWk": sim["orders_wk"],
+                }
+            )
+
+    # 2. Year-by-Year Holding Breadth Trajectory (1M CNY Compounding Lifecycle)
+    if verbose:
+        print(
+            "[DecoupledGateLab] [2/5] Summarizing Year-by-Year Holdings Trajectory (1M Lifecycle)...",
+            flush=True,
+        )
+    all_years = sorted({int(y) for y in eval_dates.year})
+    nav_1m_prod = sim_1m_by_name["aew_cap25_gate30_prod"]["nav_series"]
+    yearly_holdings_rows: list[dict[str, Any]] = []
+    for yr in all_years:
+        yr_mask = np.asarray(eval_dates.year == yr, dtype=bool)
+        nav_end_m = (
+            round(float(nav_1m_prod.to_numpy()[yr_mask][-1]) / 1_000_000.0, 2)
+            if np.any(yr_mask)
+            else 0.0
+        )
+        row_h: dict[str, Any] = {"Year": yr, "EndNAV_M_prod25": nav_end_m}
+        for spec in specs:
+            k_vals = sim_1m_by_name[spec.name]["target_k_series"].to_numpy()[yr_mask]
+            fin_k = k_vals[np.isfinite(k_vals)]
+            row_h[spec.name] = round(float(np.mean(fin_k)), 1) if len(fin_k) > 0 else 0.0
+        yearly_holdings_rows.append(row_h)
+
+    # 3. Stationary Constant-AUM Frontier (10M / 25M / 50M / 100M / 200M CNY)
+    if verbose:
+        print("[DecoupledGateLab] [3/5] Running Constant-AUM Capacity Frontier (10M -> 200M CNY)...", flush=True)
+    constant_rows: list[dict[str, Any]] = []
+    sim_25m_by_name: dict[str, dict[str, Any]] = {}
+    sim_100m_by_name: dict[str, dict[str, Any]] = {}
+
+    for cap_cny in DECOUPLED_GATE_CONSTANT_AUMS:
+        cap_m = round(cap_cny / 1_000_000.0, 1)
+        for spec in specs:
+            sim = _run_sim(spec, capital_cny=cap_cny, aum_mode="constant_aum")
+            s_tot = sim["tot_ret"]
+            if cap_cny == 25_000_000.0:
+                sim_25m_by_name[spec.name] = sim
+            elif cap_cny == 100_000_000.0:
+                sim_100m_by_name[spec.name] = sim
+            mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+            mo = compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+            constant_rows.append(
+                {
+                    "ConstAUM_M": cap_m,
+                    "Variant": spec.name,
+                    "Family": spec.family,
+                    "Cap%": round(spec.adv_cap_pct * 100.0, 2),
+                    "Gate%": round(float(spec.per_stock_adv_gate_pct or 0.0) * 100.0, 2),
+                    "AvgHold": sim["avg_tgt_hold"],
+                    "EffN": sim["eff_n"],
+                    "Full_CAGR%": mf.get("CAGR%", 0.0),
+                    "Full_Sharpe": mf.get("Sharpe", 0.0),
+                    "Full_MDD%": mf.get("MDD%", 0.0),
+                    "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                    "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                    "OOS_MDD%": mo.get("MDD%", 0.0),
+                    "AnnTO": sim["ann_to"],
+                    "OrdersWk": sim["orders_wk"],
+                    "Fill%": sim["fill_ratio_pct"],
+                    "ADV_Clip%": sim["adv_clip_pct"],
+                    "EffSlip_bps": sim["eff_slip_bps"],
+                    "P95_ADV%": sim["p95_adv_pct"],
+                    "GateSkips": int(sim["adv_gate_skips"]),
+                }
+            )
+
+    # 4. Execution Impact Stress Audit (Full-Day TWAP 0.25 vs Open-30m 0.50 vs Open-5m 0.75)
+    if verbose:
+        print(
+            "[DecoupledGateLab] [4/5] Running Execution Impact Stress (0.25 / 0.50 / 0.75 on 1M / 25M / 100M)...",
+            flush=True,
+        )
+    impact_stress_rows: list[dict[str, Any]] = []
+    for reg_tag, cap_cny, a_mode, cache_map in (
+        ("1M_Life", 1_000_000.0, "compounding", sim_1m_by_name),
+        ("25M_AUM", 25_000_000.0, "constant_aum", sim_25m_by_name),
+        ("100M_AUM", 100_000_000.0, "constant_aum", sim_100m_by_name),
+    ):
+        for v_name in DECOUPLED_GATE_KEY_VARIANTS:
+            spec = spec_by_name[v_name]
+            for imp_mode, imp_coeff in DECOUPLED_GATE_IMPACT_COEFFS:
+                if abs(imp_coeff - IMPACT_COEFF_DEFAULT) < 1e-12 and v_name in cache_map:
+                    sim = cache_map[v_name]
+                else:
+                    sim = _run_sim(
+                        spec,
+                        capital_cny=cap_cny,
+                        aum_mode=a_mode,  # type: ignore[arg-type]
+                        impact_coeff=imp_coeff,
+                    )
+                s_tot = sim["tot_ret"]
+                mf = compute_perf_summary(s_tot, cfg.trading_days_per_year)
+                mo = compute_perf_summary(s_tot.iloc[oos_slice], cfg.trading_days_per_year) if np.any(oos_slice) else {}
+                impact_stress_rows.append(
+                    {
+                        "Regime": reg_tag,
+                        "Variant": v_name,
+                        "Cap%": round(spec.adv_cap_pct * 100.0, 2),
+                        "Gate%": round(float(spec.per_stock_adv_gate_pct or 0.0) * 100.0, 2),
+                        "ImpactMode": imp_mode,
+                        "ImpactCoeff": imp_coeff,
+                        "AvgHold": sim["avg_tgt_hold"],
+                        "Full_CAGR%": mf.get("CAGR%", 0.0),
+                        "Full_Sharpe": mf.get("Sharpe", 0.0),
+                        "Full_MDD%": mf.get("MDD%", 0.0),
+                        "OOS_CAGR%": mo.get("CAGR%", 0.0),
+                        "OOS_Sharpe": mo.get("Sharpe", 0.0),
+                        "OOS_MDD%": mo.get("MDD%", 0.0),
+                        "EffSlip_bps": sim["eff_slip_bps"],
+                        "P95_ADV%": sim["p95_adv_pct"],
+                        "AnnTO": sim["ann_to"],
+                    }
+                )
+
+    # 5. Per-Seed Stability, Monthly Win-Rate, Crisis Windows & Calendar-Year Returns (1M Life & 100M ConstAUM)
+    if verbose:
+        print(
+            f"[DecoupledGateLab] [5/5] Auditing {len(seed_smooths)}-seed stability & crisis windows (1M Life & 100M AUM)...",
+            flush=True,
+        )
+    seed_rows: list[dict[str, Any]] = []
+    ref_1m = sim_1m_by_name["aew_cap25_gate30_prod"]["tot_ret"]
+    ref_100m = sim_100m_by_name["aew_cap25_gate30_prod"]["tot_ret"]
+
+    for reg_tag, cap_cny, a_mode, ref_s, cache_map in (
+        ("1M_Lifecycle", 1_000_000.0, "compounding", ref_1m, sim_1m_by_name),
+        ("100M_ConstAUM", 100_000_000.0, "constant_aum", ref_100m, sim_100m_by_name),
+    ):
+        for v_name in DECOUPLED_GATE_KEY_VARIANTS:
+            spec = spec_by_name[v_name]
+            uw = compute_monthly_and_underwater_profile(cache_map[v_name]["tot_ret"], ref_rets=ref_s)
+            sf_cagr: list[float] = []
+            so_cagr: list[float] = []
+            so_sh: list[float] = []
+            for s_sc in seed_smooths:
+                sim_s = _run_sim(
+                    spec,
+                    score_mat=np.ascontiguousarray(s_sc[eval_mask], dtype=np.float64),
+                    capital_cny=cap_cny,
+                    aum_mode=a_mode,  # type: ignore[arg-type]
+                )
+                mf_s = compute_perf_summary(sim_s["tot_ret"], cfg.trading_days_per_year)
+                mo_s = (
+                    compute_perf_summary(sim_s["tot_ret"].iloc[oos_slice], cfg.trading_days_per_year)
+                    if np.any(oos_slice)
+                    else {}
+                )
+                sf_cagr.append(float(mf_s.get("CAGR%", 0.0)))
+                so_cagr.append(float(mo_s.get("CAGR%", 0.0)))
+                so_sh.append(float(mo_s.get("Sharpe", 0.0)))
+
+            seed_rows.append(
+                {
+                    "Regime": reg_tag,
+                    "Variant": v_name,
+                    "Seed_Full_Mean%": round(float(np.mean(sf_cagr)), 2) if sf_cagr else 0.0,
+                    "Seed_Full_Std%": round(float(np.std(sf_cagr, ddof=1)), 2) if len(sf_cagr) > 1 else 0.0,
+                    "Seed_OOS_Min%": round(float(np.min(so_cagr)), 2) if so_cagr else 0.0,
+                    "Seed_OOS_Max%": round(float(np.max(so_cagr)), 2) if so_cagr else 0.0,
+                    "Seed_OOS_Std%": round(float(np.std(so_cagr, ddof=1)), 2) if len(so_cagr) > 1 else 0.0,
+                    "Seed_OOS_Sh_Min": round(float(np.min(so_sh)), 2) if so_sh else 0.0,
+                    "Monthly_Win%": uw.get("win_month_pct", 0.0),
+                    "Worst_Month%": uw.get("worst_month_pct", 0.0),
+                    "Max_UW_Days": uw.get("max_underwater_days", 0),
+                    "Corr_vs_Prod25": uw.get("daily_corr_vs_prod", 1.0),
+                }
+            )
+
+    short_labels = {
+        "aew_cap05_gate20": "c05_g20",
+        "aew_cap08_gate20": "c08_g20",
+        "aew_cap10_gate20": "c10_g20",
+        "aew_cap12_gate20": "c12_g20",
+        "aew_cap15_gate18_ref": "c15_g18",
+        "aew_cap25_gate30_prod": "c25_g30",
+    }
+
+    crisis_rows: list[dict[str, Any]] = []
+    for tag, cmap in (("1M_Life", sim_1m_by_name), ("100M_AUM", sim_100m_by_name)):
+        rets_map = {short_labels[vn]: cmap[vn]["tot_ret"].to_numpy(dtype=np.float64) for vn in DECOUPLED_GATE_KEY_VARIANTS}
+        raw_c = compute_window_metrics(eval_dates, rets_map, windows=CRISIS_WINDOWS)
+        for rr in raw_c:
+            row_c: dict[str, Any] = {"Regime": tag, "Window": rr["window"], "Days": rr["days"]}
+            for vn in DECOUPLED_GATE_KEY_VARIANTS:
+                lb = short_labels[vn]
+                row_c[f"{lb}_Ret/MDD"] = f"{rr[f'{lb}_ret']:+.1f}% / {rr[f'{lb}_mdd']:.1f}%"
+            crisis_rows.append(row_c)
+
+    yr_1m = {vn: compute_yearly_returns(sim_1m_by_name[vn]["tot_ret"]) for vn in DECOUPLED_GATE_KEY_VARIANTS}
+    yr_100m = {vn: compute_yearly_returns(sim_100m_by_name[vn]["tot_ret"]) for vn in DECOUPLED_GATE_KEY_VARIANTS}
+    yearly_1m_rows: list[dict[str, Any]] = []
+    yearly_100m_rows: list[dict[str, Any]] = []
+    for yr in all_years:
+        r1: dict[str, Any] = {"Year": yr}
+        r100: dict[str, Any] = {"Year": yr}
+        for vn in DECOUPLED_GATE_KEY_VARIANTS:
+            lb = short_labels[vn]
+            r1[lb] = float(yr_1m[vn].get(yr, np.nan))
+            r100[lb] = float(yr_100m[vn].get(yr, np.nan))
+        yearly_1m_rows.append(r1)
+        yearly_100m_rows.append(r100)
+
+    elapsed = round(time.time() - t_start, 1)
+    if verbose:
+        print(f"[DecoupledGateLab] Completed Decoupled ADV Cap x Gate Lab in {elapsed:.1f}s.", flush=True)
+
+    return {
+        "meta": {
+            "lab_name": "decoupled_adv_gate",
+            "n_variants": len(specs),
+            "n_seeds": int(cfg.n_seeds),
+            "impact_coeffs": [c for _, c in DECOUPLED_GATE_IMPACT_COEFFS],
+            "enforce_star_200_lot": True,
+            "elapsed_sec": elapsed,
+        },
+        "lifecycle_compounding_audit": lifecycle_rows,
+        "yearly_holdings_1m_lifecycle": yearly_holdings_rows,
+        "constant_aum_frontier": constant_rows,
+        "execution_impact_stress": impact_stress_rows,
+        "seed_stability_audit": seed_rows,
+        "crisis_window_audit": crisis_rows,
+        "yearly_returns_1m_lifecycle": yearly_1m_rows,
+        "yearly_returns_100m_constant_aum": yearly_100m_rows,
+    }
+
+
