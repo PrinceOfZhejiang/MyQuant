@@ -1,9 +1,11 @@
 """Production lifecycle liquidity-adaptive pure equal-weight portfolio allocator.
 
 Implements the validated `adaptive_equal_weight` production engine (`min_k=30`,
-`max_k=180`, `adv_cap_pct=2.5%`, per-stock `ADV20` entry gate `3.0%` with `70%` hold
-hysteresis, `sell_buffer_k = 6 * K_t`, `min_hold_days=10`, `max_ind_weight=25%`, dynamic
-`rebalance_buffer = 0.40 / K_t`, and A-share STAR board `688/689` >= 200-share lot rules).
+`max_k=180`, `adv_cap_pct=0.8%`, `stock_adv_gate_pct=0.0` / nogate relying on the 20M CNY
+base pool liquidity floor and 5% execution ADV cap, while still supporting optional per-stock
+gates with `70%` hold hysteresis, `sell_buffer_k = 6 * K_t`, `min_hold_days=10`,
+`max_ind_weight=25%`, dynamic `rebalance_buffer = 0.40 / K_t`, and A-share STAR board
+`688/689` >= 200-share lot rules).
 
 All core helpers are shared between full-history closed-loop backtests and live daily
 signal generation (`generate_daily_signals.py`) so simulation and production align bit-for-bit.
@@ -150,8 +152,8 @@ def step_adaptive_equal_weight(
     regime_scale: float = 1.0,
     min_k: int = 30,
     max_k: int = 180,
-    adv_cap_pct: float = 0.025,
-    stock_adv_gate_pct: float | None = 0.030,
+    adv_cap_pct: float = 0.008,
+    stock_adv_gate_pct: float | None = 0.0,
     hold_adv_relax: float = 0.70,
     sell_buffer_mult: int = 6,
     min_hold_days: int = 10,
@@ -318,8 +320,8 @@ def build_adaptive_equal_weight_weights(
     risk_budget: np.ndarray | None = None,
     min_k: int = 30,
     max_k: int = 180,
-    adv_cap_pct: float = 0.025,
-    stock_adv_gate_pct: float | None = 0.030,
+    adv_cap_pct: float = 0.008,
+    stock_adv_gate_pct: float | None = 0.0,
     hold_adv_relax: float = 0.70,
     sell_buffer_mult: int = 6,
     min_hold_days: int = 10,
@@ -394,8 +396,8 @@ def select_single_step_adaptive_equal_weight(
     smoothed_k: float | None = None,
     min_k: int = 30,
     max_k: int = 180,
-    adv_cap_pct: float = 0.025,
-    stock_adv_gate_pct: float | None = 0.030,
+    adv_cap_pct: float = 0.008,
+    stock_adv_gate_pct: float | None = 0.0,
     hold_adv_relax: float = 0.70,
     sell_buffer_mult: int = 6,
     min_hold_days: int = 10,
@@ -596,8 +598,8 @@ def simulate_adaptive_equal_weight_backtest(
     initial_capital: float = 1_000_000.0,
     min_k: int = 30,
     max_k: int = 180,
-    adv_cap_pct: float = 0.025,
-    stock_adv_gate_pct: float | None = 0.030,
+    adv_cap_pct: float = 0.008,
+    stock_adv_gate_pct: float | None = 0.0,
     hold_adv_relax: float = 0.70,
     sell_buffer_mult: int = 6,
     min_hold_days: int = 10,

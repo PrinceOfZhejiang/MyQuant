@@ -3021,8 +3021,8 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
         self.assertEqual(cfg.portfolio_allocator, "adaptive_equal_weight")
         self.assertEqual(cfg.adaptive_min_k, 30)
         self.assertEqual(cfg.adaptive_max_k, 180)
-        self.assertAlmostEqual(cfg.adaptive_adv_cap_pct, 0.025, places=6)
-        self.assertAlmostEqual(cfg.adaptive_stock_adv_gate_pct, 0.030, places=6)
+        self.assertAlmostEqual(cfg.adaptive_adv_cap_pct, 0.008, places=6)
+        self.assertAlmostEqual(cfg.adaptive_stock_adv_gate_pct, 0.0, places=6)
         self.assertAlmostEqual(cfg.adaptive_hold_adv_relax, 0.70, places=6)
         self.assertEqual(cfg.adaptive_sell_buffer_mult, 6)
         self.assertEqual(cfg.adaptive_ema_span, 20)
@@ -3047,7 +3047,7 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
             {"adaptive_min_k": 40, "adaptive_max_k": 30},
             {"adaptive_adv_cap_pct": 0.0},
             {"adaptive_adv_cap_pct": 0.60},
-            {"adaptive_stock_adv_gate_pct": 0.0},
+            {"adaptive_stock_adv_gate_pct": -0.01},
             {"adaptive_stock_adv_gate_pct": 0.60},
             {"adaptive_hold_adv_relax": 0.0},
             {"adaptive_hold_adv_relax": 1.2},
@@ -3128,6 +3128,8 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
                 is_star,
                 capital_cny=capital,
                 regime_scale=float(budget[t]),
+                adv_cap_pct=0.025,
+                stock_adv_gate_pct=0.030,
             )
         held_days_live = {symbols[i]: age + 1 for i, age in st.held_age.items()}
         w_live, buf_live, k_live = select_single_step_adaptive_equal_weight(
@@ -3144,6 +3146,8 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
             prev_k=st.current_k,
             smoothed_adv_p25=st.smoothed_adv_p25,
             smoothed_k=st.smoothed_k,
+            adv_cap_pct=0.025,
+            stock_adv_gate_pct=0.030,
         )
         np.testing.assert_allclose(w_live, w_hist[-1], atol=1e-12)
         self.assertEqual(k_live, int(k_hist[-1]))
@@ -3154,6 +3158,23 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
         nz = w_live[w_live > 0.0]
         self.assertGreaterEqual(len(nz), 30)
         np.testing.assert_allclose(nz, np.full(len(nz), 1.0 / len(nz)), atol=1e-12)
+
+        # Under production defaults (adv_cap_pct=0.008, stock_adv_gate_pct=0.0 / nogate),
+        # symbol 6 is not blocked by a redundant per-stock gate and 60M CNY expands earlier than 0.025
+        w_default, _, k_default = select_single_step_adaptive_equal_weight(
+            score[-1],
+            entry[-1],
+            close[-1],
+            adv20[-1],
+            symbols,
+            sw_l1,
+            {},
+            capital_cny=capital,
+            regime_scale=1.0,
+            is_star=is_star,
+        )
+        self.assertGreater(float(w_default[6]), 0.0)
+        self.assertGreater(k_default, k_live)
 
         # At 1M CNY, STAR stock 0 min 200-share notional (100k) far exceeds 1M/30 -> blocked
         w_small, _, _ = select_single_step_adaptive_equal_weight(
@@ -3204,6 +3225,8 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
             is_star=is_star,
             prev_k=k_live,
             smoothed_adv_p25=st.smoothed_adv_p25,
+            adv_cap_pct=0.025,
+            stock_adv_gate_pct=0.030,
         )
         self.assertGreater(float(w_hyst[held_idx]), 0.0)
 
@@ -3240,13 +3263,13 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
 
         cfg = SmallCapMLConfig()
         spec = AdaptiveAllocatorSpec(
-            name="aew_k30_gate30_r1d",
-            family="dispersed_gate",
+            name="aew_cap08_nogate",
+            family="decoupled_nogate",
             mode="adaptive_ew",
             min_k=30,
             max_k=180,
-            adv_cap_pct=0.025,
-            per_stock_adv_gate_pct=0.030,
+            adv_cap_pct=0.008,
+            per_stock_adv_gate_pct=None,
             hold_adv_gate_relax=0.70,
             sell_buffer_mult=6,
             min_hold_days=10,

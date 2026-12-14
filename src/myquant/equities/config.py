@@ -86,8 +86,8 @@ class SmallCapMLConfig:
     portfolio_allocator: PortfolioAllocator = "adaptive_equal_weight"
     adaptive_min_k: int = 30
     adaptive_max_k: int = 180
-    adaptive_adv_cap_pct: float = 0.025
-    adaptive_stock_adv_gate_pct: float = 0.030
+    adaptive_adv_cap_pct: float = 0.008
+    adaptive_stock_adv_gate_pct: float = 0.0
     adaptive_hold_adv_relax: float = 0.70
     adaptive_sell_buffer_mult: int = 6
     adaptive_ema_span: int = 20
@@ -169,8 +169,8 @@ class SmallCapMLConfig:
             raise ValueError("adaptive_max_k must be >= adaptive_min_k >= 1")
         if not (0.0 < self.adaptive_adv_cap_pct <= 0.50):
             raise ValueError("adaptive_adv_cap_pct must lie in (0, 0.5]")
-        if not (0.0 < self.adaptive_stock_adv_gate_pct <= 0.50):
-            raise ValueError("adaptive_stock_adv_gate_pct must lie in (0, 0.5]")
+        if not (0.0 <= self.adaptive_stock_adv_gate_pct <= 0.50):
+            raise ValueError("adaptive_stock_adv_gate_pct must lie in [0, 0.5]")
         if not (0.0 < self.adaptive_hold_adv_relax <= 1.0):
             raise ValueError("adaptive_hold_adv_relax must lie in (0, 1]")
         if self.adaptive_sell_buffer_mult < 1 or self.adaptive_ema_span < 2 or self.adaptive_max_daily_k_step < 1:
