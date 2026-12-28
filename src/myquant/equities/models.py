@@ -19,24 +19,64 @@ def build_open_to_open_target(
     traded: np.ndarray,
     limit_up_open: np.ndarray,
     horizon: int,
+    *,
+    limit_down_open: np.ndarray | None = None,
+    handle_censoring: bool = False,
+    max_exit_delay: int = 10,
+    censor_loss: float = -0.35,
 ) -> np.ndarray:
-    """Build strictly tradable forward open(t+1) -> open(t+1+h) return excluding limit-up opens."""
+    """Build strictly tradable forward open(t+1) -> open(t+1+h) return excluding limit-up opens.
+
+    When `handle_censoring=True`, halted or limit-down exits at `t+1+h` roll forward up to
+    `max_exit_delay` trading days to the first genuinely tradable exit open; stocks that remain
+    untradable through the entire delay window (permanent delisting or prolonged suspension)
+    receive `censor_loss` instead of being silently dropped as NaN.
+    """
     if horizon < 1:
         raise ValueError("horizon must be >= 1")
     n_t, n_s = open_p.shape
     tgt = np.full((n_t, n_s), np.nan, dtype=np.float64)
     if horizon + 1 >= n_t:
         return tgt
+
+    tr_b = np.asarray(traded, dtype=bool)
+    luo_b = np.asarray(limit_up_open, dtype=bool)
+    n_rows = n_t - 1 - horizon
     o_in = open_p[1 : n_t - horizon]
-    o_out = open_p[1 + horizon :]
-    ok = (
-        (o_in > 0.0)
-        & (o_out > 0.0)
-        & traded[1 : n_t - horizon]
-        & traded[1 + horizon :]
-        & (~limit_up_open[1 : n_t - horizon])
-    )
-    tgt[: n_t - 1 - horizon] = np.where(ok, o_out / np.where(ok, o_in, 1.0) - 1.0, np.nan)
+    entry_ok = (o_in > 0.0) & tr_b[1 : n_t - horizon] & (~luo_b[1 : n_t - horizon])
+
+    if not handle_censoring:
+        o_out = open_p[1 + horizon :]
+        ok = entry_ok & (o_out > 0.0) & tr_b[1 + horizon :]
+        tgt[:n_rows] = np.where(ok, o_out / np.where(ok, o_in, 1.0) - 1.0, np.nan)
+        return tgt
+
+    exit_tradable = (open_p > 0.0) & tr_b
+    if limit_down_open is not None:
+        exit_tradable = exit_tradable & (~np.asarray(limit_down_open, dtype=bool))
+
+    # Backward O(T*N) pass: next_u[u, s] = earliest tradable exit index v >= u, or -1
+    next_u = np.full((n_t, n_s), -1, dtype=np.int32)
+    cur = np.full(n_s, -1, dtype=np.int32)
+    for u in range(n_t - 1, -1, -1):
+        cur = np.where(exit_tradable[u], u, cur)
+        next_u[u] = cur
+
+    delay = max(0, int(max_exit_delay))
+    t_out_idx = np.arange(1 + horizon, n_t, dtype=np.int32)[:, None]
+    u_exit = next_u[1 + horizon :]
+    resolved_in_window = entry_ok & (u_exit >= 0) & (u_exit <= t_out_idx + delay)
+    censored_in_window = entry_ok & (~resolved_in_window) & (t_out_idx + delay < n_t)
+
+    safe_u = np.where(resolved_in_window, u_exit, 0)
+    col_idx = np.broadcast_to(np.arange(n_s, dtype=np.int32)[None, :], (n_rows, n_s))
+    o_resolved = open_p[safe_u, col_idx]
+    ret_resolved = o_resolved / np.where(resolved_in_window, o_in, 1.0) - 1.0
+
+    out_block = np.full((n_rows, n_s), np.nan, dtype=np.float64)
+    out_block = np.where(resolved_in_window, ret_resolved, out_block)
+    out_block = np.where(censored_in_window, float(censor_loss), out_block)
+    tgt[:n_rows] = out_block
     return tgt
 
 
@@ -123,9 +163,26 @@ def build_training_targets(
     ind_codes: np.ndarray,
     n_ind: int,
     cfg: SmallCapMLConfig,
+    *,
+    limit_down_open: np.ndarray | None = None,
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
     """Build causal open-to-open raw targets and neutralized training targets per `cfg.target_mode`."""
-    raw_tgts = {h: build_open_to_open_target(open_p, traded, limit_up_open, h) for h in cfg.horizons}
+    handle_censor = bool(getattr(cfg, "handle_target_censoring", True))
+    delay_days = int(getattr(cfg, "target_censor_delay_days", 10))
+    censor_loss = float(getattr(cfg, "target_censor_loss", -0.35))
+    raw_tgts = {
+        h: build_open_to_open_target(
+            open_p,
+            traded,
+            limit_up_open,
+            h,
+            limit_down_open=limit_down_open,
+            handle_censoring=handle_censor,
+            max_exit_delay=delay_days,
+            censor_loss=censor_loss,
+        )
+        for h in cfg.horizons
+    }
     if cfg.target_mode == "industry_residual":
         train_tgts = {
             h: build_industry_residual_target(raw_tgts[h], pool_mask, ind_codes, n_ind) for h in cfg.horizons
@@ -138,6 +195,27 @@ def build_training_targets(
     else:
         raise ValueError(f"Unsupported target_mode: {cfg.target_mode}")
     return raw_tgts, train_tgts
+
+
+def _compute_date_uniqueness_weights(tr_days: np.ndarray, label_horizon: int) -> np.ndarray:
+    """Compute Lopez de Prado (AFML Ch. 4) average label uniqueness per sampled date."""
+    n_dates = len(tr_days)
+    if n_dates == 0 or label_horizon <= 1:
+        return np.ones(n_dates, dtype=np.float64)
+    min_tau = int(tr_days[0]) + 1
+    max_tau = int(tr_days[-1]) + 1 + int(label_horizon)
+    concurrency = np.zeros(max_tau - min_tau, dtype=np.float64)
+    for td in tr_days:
+        lo = int(td) + 1 - min_tau
+        hi = lo + int(label_horizon)
+        concurrency[lo:hi] += 1.0
+    inv_c = np.where(concurrency > 0.0, 1.0 / np.maximum(concurrency, 1.0), 0.0)
+    uniq = np.empty(n_dates, dtype=np.float64)
+    for idx, td in enumerate(tr_days):
+        lo = int(td) + 1 - min_tau
+        hi = lo + int(label_horizon)
+        uniq[idx] = float(np.mean(inv_c[lo:hi]))
+    return uniq
 
 
 def gather_causal_training_samples(
@@ -156,6 +234,8 @@ def gather_causal_training_samples(
     min_train_end: int = 160,
     min_daily_obs: int = 60,
     min_groups: int = 12,
+    label_horizon: int | None = None,
+    use_uniqueness_weights: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Gather causal cross-sections strictly prior to `t0 - embargo` with raw and Sharpe labels."""
     tr_end = t0 - embargo
@@ -164,6 +244,11 @@ def gather_causal_training_samples(
     tr_start = max(0, tr_end - train_window)
     tr_days = np.arange(tr_start, tr_end, stride)
 
+    if use_uniqueness_weights and label_horizon is not None and int(label_horizon) > 1:
+        uniq_by_day = _compute_date_uniqueness_weights(tr_days, int(label_horizon))
+    else:
+        uniq_by_day = np.ones(len(tr_days), dtype=np.float64)
+
     is_packed = isinstance(feat_stack, PackedFeatureMatrix)
     x_list: list[np.ndarray] = []
     y_raw_list: list[np.ndarray] = []
@@ -171,7 +256,7 @@ def gather_causal_training_samples(
     w_row_list: list[np.ndarray] = []
     grp_list: list[int] = []
 
-    for td in tr_days:
+    for d_pos, td in enumerate(tr_days):
         if is_packed:
             a, b = int(feat_stack.offsets[td]), int(feat_stack.offsets[td + 1])
             if b - a < min_daily_obs:
@@ -197,7 +282,7 @@ def gather_causal_training_samples(
         y_shp_raw = y_exc / v_safe
         y_shp = np.clip(y_shp_raw - np.mean(y_shp_raw), -4.5, 5.5)
 
-        decay = float(np.exp(-np.log(2.0) * float(tr_end - td) / half_life))
+        decay = float(np.exp(-np.log(2.0) * float(tr_end - td) / half_life)) * float(uniq_by_day[d_pos])
         x_list.append(x_day)
         y_raw_list.append(y_exc)
         y_shp_list.append(y_shp)
@@ -297,6 +382,8 @@ def run_walkforward_gbdt(
     min_train_end: int = 160,
     min_daily_obs: int = 60,
     min_groups: int = 12,
+    use_uniqueness_weights: bool = False,
+    extra_embargo: int = 0,
     tag: str = "lgbm_regression",
     verbose: bool = True,
 ) -> dict[str, np.ndarray]:
@@ -340,13 +427,15 @@ def run_walkforward_gbdt(
                 tgt,
                 vol20,
                 t0,
-                embargo=h + 2,
+                embargo=h + 2 + max(0, int(extra_embargo)),
                 train_window=train_window,
                 stride=st_stride,
                 half_life=half_life,
                 min_train_end=min_train_end,
                 min_daily_obs=min_daily_obs,
                 min_groups=min_groups,
+                label_horizon=h,
+                use_uniqueness_weights=use_uniqueness_weights,
             )
             if packed is None:
                 continue
@@ -420,6 +509,8 @@ def run_walkforward_asym_binary_gbdt(
     min_train_end: int = 160,
     min_daily_obs: int = 60,
     min_groups: int = 12,
+    use_uniqueness_weights: bool = False,
+    extra_embargo: int = 0,
     tag: str = "extratrees_asymmetric_classifier",
     verbose: bool = True,
 ) -> dict[str, np.ndarray]:
@@ -464,13 +555,15 @@ def run_walkforward_asym_binary_gbdt(
                 tgt,
                 vol20,
                 t0,
-                embargo=h + 2,
+                embargo=h + 2 + max(0, int(extra_embargo)),
                 train_window=train_window,
                 stride=st_stride,
                 half_life=half_life,
                 min_train_end=min_train_end,
                 min_daily_obs=min_daily_obs,
                 min_groups=min_groups,
+                label_horizon=h,
+                use_uniqueness_weights=use_uniqueness_weights,
             )
             if packed is None:
                 continue
@@ -601,6 +694,9 @@ def run_walkforward_right_tail_extratrees(
     min_train_end: int = 160,
     min_daily_obs: int = 60,
     min_groups: int = 12,
+    use_uniqueness_weights: bool = False,
+    extra_embargo: int = 0,
+    feature_importance_log: list[dict[str, object]] | None = None,
     seed_offset: int = 907,
     tag: str = "right_tail_extratrees",
     verbose: bool = True,
@@ -610,7 +706,7 @@ def run_walkforward_right_tail_extratrees(
     Shares a single constructed LightGBM Dataset per refit/horizon across regression and binary
     heads, cutting memory overhead while matching Round-6 sign-off predictions bit-for-bit.
     """
-    n_t, n_s, _ = X_stack.shape
+    n_t, n_s, n_f = X_stack.shape
     horizons = tuple(targets.keys())
     out_reg = {f"l2_raw_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons}
     out_cls = {f"{hd}_h{h}": np.full((n_t, n_s), np.nan, dtype=np.float32) for h in horizons for hd in ("top15", "bot20")}
@@ -646,6 +742,8 @@ def run_walkforward_right_tail_extratrees(
             continue
         step_reg: dict[str, list[lgb.Booster]] = {}
         step_cls: dict[str, list[lgb.Booster]] = {}
+        refit_gain = np.zeros(n_f, dtype=np.float64) if feature_importance_log is not None else None
+        refit_models_cnt = 0
 
         for h in horizons:
             tgt = targets[h]
@@ -656,7 +754,7 @@ def run_walkforward_right_tail_extratrees(
                 tgt,
                 vol20,
                 t0,
-                embargo=h + 2,
+                embargo=h + 2 + max(0, int(extra_embargo)),
                 train_window=train_window,
                 stride=st_stride,
                 half_life=half_life,
@@ -665,6 +763,8 @@ def run_walkforward_right_tail_extratrees(
                 min_train_end=min_train_end,
                 min_daily_obs=min_daily_obs,
                 min_groups=min_groups,
+                label_horizon=h,
+                use_uniqueness_weights=use_uniqueness_weights,
             )
             if packed is None:
                 continue
@@ -689,7 +789,7 @@ def run_walkforward_right_tail_extratrees(
                 params={"max_bin": 63, "verbose": -1, "num_threads": num_threads},
                 free_raw_data=False,
             ).construct()
-            step_reg[f"l2_raw_h{h}"] = [
+            reg_boosters = [
                 lgb.train(
                     {**p_reg, "seed": sd, "feature_fraction_seed": sd, "bagging_seed": sd},
                     ds,
@@ -697,6 +797,15 @@ def run_walkforward_right_tail_extratrees(
                 )
                 for sd in seeds
             ]
+            step_reg[f"l2_raw_h{h}"] = reg_boosters
+            if refit_gain is not None:
+                for b in reg_boosters:
+                    g_imp = np.asarray(b.feature_importance(importance_type="gain"), dtype=np.float64)
+                    if len(g_imp) == n_f:
+                        g_sum = float(np.sum(g_imp))
+                        if g_sum > 0.0:
+                            refit_gain += g_imp / g_sum
+                            refit_models_cnt += 1
             for hd, y_bin in (("top15", y_top15), ("bot20", y_bot20)):
                 ds.set_label(y_bin)
                 step_cls[f"{hd}_h{h}"] = [
@@ -708,6 +817,14 @@ def run_walkforward_right_tail_extratrees(
                     for sd in seeds
                 ]
             del ds
+
+        if refit_gain is not None and refit_models_cnt > 0 and feature_importance_log is not None:
+            feature_importance_log.append(
+                {
+                    "refit_date": dates[t0].strftime("%Y-%m-%d"),
+                    "gain_share": (refit_gain / float(refit_models_cnt)).astype(np.float64),
+                }
+            )
 
         if step_reg:
             _predict_step_models(X_stack, pred_mask, step_reg, out_reg, max(t0, predict_start_idx), t1, num_threads)
@@ -733,18 +850,21 @@ def train_smallcap_ml_ensemble(
     cfg: SmallCapMLConfig,
     *,
     predict_start_idx: int = 0,
+    feature_importance_log: list[dict[str, object]] | None = None,
     verbose: bool = True,
 ) -> dict[str, np.ndarray]:
     """Train the configured walk-forward ML ensemble serially and return Probit ensemble scores."""
     lgbm_ff = 0.45 if cfg.feature_set == "extended" else 0.50
     et_ff = 0.35 if cfg.feature_set == "extended" else 0.40
+    use_uniq = bool(getattr(cfg, "use_sample_uniqueness", False))
+    extra_emb = int(getattr(cfg, "target_censor_delay_days", 10)) if bool(getattr(cfg, "handle_target_censoring", True)) else 0
 
     if cfg.model_architecture == "right_tail_extratrees":
         if verbose:
             print(
                 f"[1/1] Training right_tail_extratrees ({cfg.n_seeds} seeds, horizons={cfg.horizons}, "
                 f"target={cfg.target_mode}, clip=[{cfg.target_clip_low:.2f}, {cfg.target_clip_high:.2f}], "
-                f"w_bot={cfg.asym_bot_weight:.2f})...",
+                f"w_bot={cfg.asym_bot_weight:.2f}, uniq={use_uniq}, extra_emb={extra_emb})...",
                 flush=True,
             )
         p_reg, p_cls = run_walkforward_right_tail_extratrees(
@@ -769,6 +889,9 @@ def train_smallcap_ml_ensemble(
             n_seeds=cfg.n_seeds,
             num_threads=cfg.num_threads,
             predict_start_idx=predict_start_idx,
+            use_uniqueness_weights=use_uniq,
+            extra_embargo=extra_emb,
+            feature_importance_log=feature_importance_log,
             tag="right_tail_extratrees",
             verbose=verbose,
         )
@@ -817,6 +940,8 @@ def train_smallcap_ml_ensemble(
         extra_trees=False,
         num_threads=cfg.num_threads,
         predict_start_idx=predict_start_idx,
+        use_uniqueness_weights=use_uniq,
+        extra_embargo=extra_emb,
         tag="lgbm_regression",
         verbose=verbose,
     )
@@ -846,6 +971,8 @@ def train_smallcap_ml_ensemble(
         extra_trees=True,
         num_threads=cfg.num_threads,
         predict_start_idx=predict_start_idx,
+        use_uniqueness_weights=use_uniq,
+        extra_embargo=extra_emb,
         tag="extratrees_regression",
         verbose=verbose,
     )
@@ -878,6 +1005,8 @@ def train_smallcap_ml_ensemble(
         n_seeds=cfg.n_seeds,
         num_threads=cfg.num_threads,
         predict_start_idx=predict_start_idx,
+        use_uniqueness_weights=use_uniq,
+        extra_embargo=extra_emb,
         tag="extratrees_asymmetric_classifier",
         verbose=verbose,
     )

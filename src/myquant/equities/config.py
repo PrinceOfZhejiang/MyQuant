@@ -12,8 +12,9 @@ FeatureSet = Literal["core", "extended"]
 ModelArchitecture = Literal["right_tail_extratrees", "legacy_lowvol_three_tree"]
 TargetMode = Literal["industry_residual", "beta_ind_residual"]
 PortfolioAllocator = Literal["adaptive_equal_weight", "cov_l1_convex", "buffered_topk"]
+BearRegimeMode = Literal["state_machine", "simple_ma60", "off"]
 LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
-ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend"]
+ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend", "money_market_only"]
 ShieldExecution = Literal["market_open", "tr_nav"]
 ShieldWeighting = Literal["ew", "inv_vol"]
 
@@ -46,8 +47,9 @@ class SmallCapMLConfig:
     st_band_window: int = 60
     max_recent_limit_ups_5d: int = 2
     exclude_yjyg_landmine: bool = True
+    use_raw_price_proxy: bool = True
 
-    # Feature specification: "extended" (85 real-world features) or "core" (64 baseline features)
+    # Feature specification: "extended" (84 qfq-invariant features) or "core" (64 baseline features)
     feature_set: FeatureSet = "extended"
 
     # Walk-forward ML architecture & right-tail target configuration
@@ -57,6 +59,10 @@ class SmallCapMLConfig:
     target_mode: TargetMode = "industry_residual"
     target_clip_low: float = -0.25
     target_clip_high: float = 0.60
+    handle_target_censoring: bool = True
+    target_censor_delay_days: int = 10
+    target_censor_loss: float = -0.35
+    use_sample_uniqueness: bool = False
     use_vol_scaled_target: bool = False
     right_tail_reg_weight: float = 0.55
     right_tail_cls_weight: float = 0.45
@@ -113,6 +119,7 @@ class SmallCapMLConfig:
     check_every: int = 1
 
     # Market bear-regime filter, April earnings shield, and causal liquidity state machine
+    bear_regime_mode: BearRegimeMode = "state_machine"
     bear_min_dwell: int = 3
     bear_exit_ma20_mult: float = 1.010
     bear_exit_breadth_min: float = 0.50
@@ -139,12 +146,16 @@ class SmallCapMLConfig:
     shield_entry_prem_cap: float = 0.015
     shield_hold_prem_cap: float = 0.030
     shield_cost_bps: float | None = None
+    use_aligned_etf_timeline: bool = True
 
     # A-share realistic equity backtest execution parameters
     initial_capital: float = 1_000_000.0
     commission_bps: float = 2.5
     slippage_bps: float = 8.0
     stamp_duty_bps: float = 5.0
+    impact_coeff: float = 0.0
+    open_window_adv_frac: float = 0.15
+    use_lagged_exec_adv: bool = True
     rebalance_buffer: float = 0.020
     lot_size: int = 100
     max_adv_pct: float = 0.05
@@ -163,6 +174,10 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported model_architecture: {self.model_architecture}")
         if self.target_mode not in ("industry_residual", "beta_ind_residual"):
             raise ValueError(f"Unsupported target_mode: {self.target_mode}")
+        if self.target_censor_delay_days < 0:
+            raise ValueError("target_censor_delay_days must be non-negative")
+        if not (-1.0 < self.target_censor_loss <= 0.0):
+            raise ValueError("target_censor_loss must lie in (-1, 0]")
         if self.portfolio_allocator not in ("adaptive_equal_weight", "cov_l1_convex", "buffered_topk"):
             raise ValueError(f"Unsupported portfolio_allocator: {self.portfolio_allocator}")
         if self.adaptive_min_k < 1 or self.adaptive_max_k < self.adaptive_min_k:
@@ -215,6 +230,8 @@ class SmallCapMLConfig:
             raise ValueError("refit_months must be >= 1 and train_window >= 160")
         if self.n_seeds < 1 or self.num_threads < 1:
             raise ValueError("n_seeds and num_threads must be >= 1")
+        if self.bear_regime_mode not in ("state_machine", "simple_ma60", "off"):
+            raise ValueError(f"Unsupported bear_regime_mode: {self.bear_regime_mode}")
         if self.bear_min_dwell < 1 or self.bear_exit_confirm_days < 1:
             raise ValueError("bear_min_dwell and bear_exit_confirm_days must be >= 1")
         if self.bear_exit_ma20_mult <= 0.0 or not (0.0 <= self.bear_exit_breadth_min <= 1.0):
@@ -227,7 +244,7 @@ class SmallCapMLConfig:
             raise ValueError("liquidity_frozen_scale must lie in [0, 1]")
         if self.liquidity_frozen_confirm_days < 1:
             raise ValueError("liquidity_frozen_confirm_days must be >= 1")
-        if self.shield_pool not in ("domestic_core", "domestic_plus_energy", "bond_gold_trend"):
+        if self.shield_pool not in ("domestic_core", "domestic_plus_energy", "bond_gold_trend", "money_market_only"):
             raise ValueError(f"Unsupported shield_pool: {self.shield_pool}")
         if self.shield_exec not in ("market_open", "tr_nav"):
             raise ValueError(f"Unsupported shield_exec: {self.shield_exec}")
@@ -235,6 +252,35 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported shield_weighting: {self.shield_weighting}")
         if self.shield_rebal_weeks < 1:
             raise ValueError("shield_rebal_weeks must be >= 1")
+        if self.impact_coeff < 0.0 or not (0.01 <= self.open_window_adv_frac <= 1.0):
+            raise ValueError("impact_coeff must be >= 0 and open_window_adv_frac in [0.01, 1.0]")
+
+    @classmethod
+    def parsimonious_production(cls, **overrides: object) -> SmallCapMLConfig:
+        """Low-DOF, prior-driven production preset stripping hindsight timing and bull-ETF overlays.
+
+        Removes the 25+ threshold margin/April state machine and hindsight macro ETF pool, applies
+        sample uniqueness weighting and target censoring, caps opening orders at 2% lagged ADV,
+        enforces 15 bps base slippage plus square-root opening impact, and parks idle cash in
+        money market ETF `511880.SH`.
+        """
+        defaults: dict[str, object] = {
+            "bear_regime_mode": "off",
+            "april_scale": 1.0,
+            "liquidity_regime_mode": "off",
+            "shield_pool": "money_market_only",
+            "use_sample_uniqueness": True,
+            "handle_target_censoring": True,
+            "use_raw_price_proxy": True,
+            "use_lagged_exec_adv": True,
+            "use_aligned_etf_timeline": True,
+            "slippage_bps": 15.0,
+            "impact_coeff": 0.25,
+            "open_window_adv_frac": 0.15,
+            "max_adv_pct": 0.02,
+        }
+        defaults.update(overrides)
+        return cls(**defaults)  # type: ignore[arg-type]
 
     @classmethod
     def cov_l1_convex_baseline(cls, **overrides: object) -> SmallCapMLConfig:
@@ -280,6 +326,8 @@ class SmallCapMLConfig:
         """Return one-way ETF switching cost in bps matching the selected shield execution mode."""
         if self.shield_cost_bps is not None:
             return float(self.shield_cost_bps)
+        if self.shield_pool == "money_market_only":
+            return 1.0
         if self.shield_pool == "bond_gold_trend":
             return 2.0
         return 5.0 if self.shield_exec == "market_open" else 3.0

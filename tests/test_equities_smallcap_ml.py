@@ -478,7 +478,12 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         Xp = build_packed_smallcap_features(p1, h1, he1, base_m, base_m, pv_mv, feature_set="extended")
         self.assertEqual(X1.shape, (n_t, n_s, len(EXTENDED_SMALLCAP_FEATURE_NAMES)))
         self.assertEqual(Xp.shape, X1.shape)
-        self.assertEqual(len(EXTENDED_SMALLCAP_FEATURE_NAMES), 85)
+        self.assertEqual(len(EXTENDED_SMALLCAP_FEATURE_NAMES), 84)
+        self.assertNotIn("pit_bp_calc", EXTENDED_SMALLCAP_FEATURE_NAMES)
+        X_leg = build_smallcap_feature_tensor(
+            p1, h1, he1, base_m, base_m, pv_mv, feature_set="extended", include_legacy_pit_bp_calc=True
+        )
+        self.assertEqual(X_leg.shape[2], 85)
         np.testing.assert_allclose(X1[:75], X2[:75], equal_nan=True)
         np.testing.assert_allclose(Xp.values, X1[Xp.row_t, Xp.col_s, :], equal_nan=True)
 
@@ -1256,13 +1261,13 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
         out_extra["pit_distress_flag"][:] = np.float32(0.0)
 
         # H1 report (20260630 -> ann_factor = 2.0):
-        # Stock 0 announced on 2026-08-26 (MUST NOT leak onto 2026-08-25!)
-        # Stock 1 announced on 2026-08-25 with negative equity (bvps = -0.5) -> distress_flag = 1.0
+        # Stock 0 announced on 2026-08-25 (strict next-day PIT -> MUST NOT activate same-day on 2026-08-25!)
+        # Stock 1 announced on 2026-08-24 with negative equity (bvps = -0.5) -> active on 2026-08-25
         yjbb = pd.DataFrame(
             [
                 {
                     "股票代码": "600519",
-                    "最新公告日期": "2026-08-26",
+                    "最新公告日期": "2026-08-25",
                     "净利润-净利润": 5.0e8,
                     "净利润-同比增长": 25.0,
                     "净利润-季度环比增长": 12.0,
@@ -1277,7 +1282,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
                 },
                 {
                     "股票代码": "000001",
-                    "最新公告日期": "2026-08-25",
+                    "最新公告日期": "2026-08-24",
                     "净利润-净利润": -2.0e8,
                     "净利润-同比增长": -80.0,
                     "净利润-季度环比增长": -30.0,
@@ -1300,7 +1305,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             out_panel, out_hetero, out_extra, yjbb, "20260630", code_to_sym, sym_to_idx, new_dates
         )
         self.assertEqual(n_upd, 2)
-        # Strict PIT causality: 600519.SH announced on Aug 26 must NOT appear on Aug 25 (row 5)
+        # Strict next-day PIT causality: 600519.SH announced on Aug 25 must NOT appear same-day on Aug 25 (row 5)
         self.assertAlmostEqual(float(out_hetero["pit_np_yoy"][5, 0]), 10.0, places=4)
         self.assertAlmostEqual(float(out_panel["val_ps"][5, 0]), 9.9, places=4)
         # On Aug 26 (row 6): exact percentage-point & annualized units
@@ -1328,7 +1333,7 @@ class TestPortfolioShieldAndModels(unittest.TestCase):
             [
                 {
                     "股票代码": "600519",
-                    "最新公告日期": "2026-08-26",
+                    "最新公告日期": "2026-08-25",
                     "净利润-净利润": 5.0e8,
                     "净利润-同比增长": -0.25,
                 }
@@ -2668,7 +2673,7 @@ class TestOfficialValuationAndTencentIndexUpgrade(unittest.TestCase):
             [
                 {
                     "股票代码": "600519",
-                    "最新公告日期": "2026-10-28",
+                    "最新公告日期": "2026-10-27",
                     "净利润-净利润": 5.0e8,
                     "净利润-同比增长": 25.0,
                     "营业总收入-营业总收入": 2.5e9,
@@ -3305,6 +3310,7 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
                 stamp_duty_bps=cfg.stamp_duty_bps,
                 shield_cost_bps=cfg.effective_shield_cost_bps,
                 max_adv_pct=cfg.max_adv_pct,
+                sync_held_age_to_executed=False,
                 trading_days_per_year=cfg.trading_days_per_year,
             )
             lab_out = simulate_closed_loop_adaptive_portfolio(
@@ -3538,6 +3544,259 @@ class TestAdaptiveEqualWeightProductionUpgrade(unittest.TestCase):
                 0.40 / max(summary_acct["target_k"], cfg.adaptive_min_k),
                 places=6,
             )
+
+
+class TestInstitutionalCredibilityFixes(unittest.TestCase):
+    def test_qfq_rescaling_invariance_universe_features_and_execution(self) -> None:
+        from myquant.equities.adaptive_allocator import simulate_adaptive_equal_weight_backtest
+        from myquant.equities.universe import build_causal_liquid_universe
+
+        panel_orig, hetero, extra, dates = _make_synthetic_research_cubes(n_t=120, n_s=45, seed=31)
+        rng = np.random.default_rng(310)
+        # Add realistic intraday VWAP-to-close spread so neg_vwap_drift_5d is non-degenerate (no 1e-16 zero-tie rank flips)
+        panel_orig["amount"] = panel_orig["amount"] * rng.uniform(0.985, 1.015, size=(120, 45)).astype(np.float64)
+        panel_orig["val_peg"] = rng.uniform(0.4, 3.0, size=(120, 45)).astype(np.float32)
+        extra["pit_bvps"] = rng.uniform(2.0, 9.0, size=(120, 45)).astype(np.float32)
+        extra["pit_cash_conv"] = rng.normal(0.9, 0.3, size=(120, 45)).astype(np.float32)
+        extra["pit_npm_chg_yoy"] = rng.normal(0.0, 0.04, size=(120, 45)).astype(np.float32)
+        extra["pit_prof_streak"] = rng.integers(0, 4, size=(120, 45)).astype(np.float32)
+
+        # Simulate backward qfq adjustment after cumulative splits/dividends (OHLC * 0.37; amount/volume/mv unchanged)
+        panel_qfq = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in panel_orig.items()}
+        for k in ("open", "high", "low", "close"):
+            panel_qfq[k] = panel_qfq[k] * 0.37
+
+        cfg = SmallCapMLConfig(min_close=4.0, use_raw_price_proxy=True)
+        u_orig = build_causal_liquid_universe(panel_orig, hetero, extra, dates, cfg)
+        u_qfq = build_causal_liquid_universe(panel_qfq, hetero, extra, dates, cfg)
+
+        # 1. Universe masks and estimated raw price MUST be identical under qfq rescaling
+        np.testing.assert_array_equal(u_orig.base_liquid, u_qfq.base_liquid)
+        np.testing.assert_array_equal(u_orig.smallcap_pool, u_qfq.smallcap_pool)
+        np.testing.assert_array_equal(u_orig.tradable_universe, u_qfq.tradable_universe)
+        np.testing.assert_allclose(u_orig.raw_price_est, u_qfq.raw_price_est, rtol=1e-6, atol=1e-6)
+
+        # 2. All 84 clean extended features MUST be strictly invariant to qfq rescaling
+        X_orig = build_smallcap_feature_tensor(
+            panel_orig, hetero, extra, u_orig.base_liquid, u_orig.smallcap_pool, u_orig.pv_mv, feature_set="extended"
+        )
+        X_qfq = build_smallcap_feature_tensor(
+            panel_qfq, hetero, extra, u_qfq.base_liquid, u_qfq.smallcap_pool, u_qfq.pv_mv, feature_set="extended"
+        )
+        self.assertEqual(X_orig.shape[2], 84)
+        np.testing.assert_allclose(X_orig, X_qfq, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+        # 3. Closed-loop execution with raw_price_eval MUST produce identical returns and weights
+        score = rng.normal(0.0, 1.0, size=(120, 45))
+        adv20 = np.full((120, 45), 40_000_000.0, dtype=np.float64)
+        reg_scale = np.ones(120, dtype=np.float64)
+        zero_sh = np.zeros(120, dtype=np.float64)
+        is_star = np.array([i < 8 for i in range(45)], dtype=bool)
+        sim_common = dict(
+            traded_eval=panel_orig["traded"],
+            amount_eval=panel_orig["amount"],
+            vol20_eval=u_orig.vol_20,
+            limit_up_open_eval=u_orig.limit_up_open,
+            limit_down_open_eval=u_orig.limit_down_open,
+            score_eval=score,
+            entry_eval=u_orig.tradable_universe,
+            adv20_eval=adv20,
+            regime_scale_eval=reg_scale,
+            sh_ret_eval=zero_sh,
+            sw_l1=panel_orig["sw_l1"],
+            is_star=is_star,
+            min_k=10,
+            max_k=25,
+            exec_adv_eval=adv20,
+            sh_on_eval=zero_sh,
+            sh_intra_eval=zero_sh,
+            sync_held_age_to_executed=True,
+        )
+        res_orig = simulate_adaptive_equal_weight_backtest(
+            open_eval=panel_orig["open"],
+            close_eval=panel_orig["close"],
+            raw_price_eval=u_orig.raw_price_est,
+            **sim_common,
+        )
+        res_qfq = simulate_adaptive_equal_weight_backtest(
+            open_eval=panel_qfq["open"],
+            close_eval=panel_qfq["close"],
+            raw_price_eval=u_qfq.raw_price_est,
+            **sim_common,
+        )
+        np.testing.assert_allclose(res_orig["eq_ret"], res_qfq["eq_ret"], atol=1e-10)
+        np.testing.assert_allclose(res_orig["equity_weights"], res_qfq["equity_weights"], atol=1e-10)
+
+    def test_target_censoring_delisted_penalty_and_resumption_causality(self) -> None:
+        n_t, n_s = 60, 4
+        open_p = np.full((n_t, n_s), 10.0, dtype=np.float64)
+        traded = np.ones((n_t, n_s), dtype=bool)
+        luo = np.zeros((n_t, n_s), dtype=bool)
+        ldo = np.zeros((n_t, n_s), dtype=bool)
+
+        # Stock 0: permanently halted/delisted from day 18 onward -> exit at t=10+1+10=21 is permanently untradable
+        traded[18:, 0] = False
+        # Stock 1: halted on days 20..22, resumes on day 23 at price 7.0 (-30% loss)
+        traded[20:23, 1] = False
+        open_p[23:, 1] = 7.0
+        # Stock 2: locked limit-down on day 21, opens tradable on day 22 at price 8.5 (-15% loss)
+        ldo[21, 2] = True
+        open_p[22:, 2] = 8.5
+
+        tgt_legacy = build_open_to_open_target(open_p, traded, luo, horizon=10, handle_censoring=False)
+        tgt_cens = build_open_to_open_target(
+            open_p, traded, luo, horizon=10, limit_down_open=ldo, handle_censoring=True, max_exit_delay=10, censor_loss=-0.35
+        )
+        # Legacy silently dropped permanently halted stock 0 and halted stock 1 to NaN
+        self.assertTrue(np.isnan(tgt_legacy[10, 0]))
+        self.assertTrue(np.isnan(tgt_legacy[10, 1]))
+        # Censored target assigns -0.35 penalty to delisted stock 0, -0.30 resumption return to stock 1, -0.15 to stock 2
+        self.assertAlmostEqual(float(tgt_cens[10, 0]), -0.35, places=6)
+        self.assertAlmostEqual(float(tgt_cens[10, 1]), -0.30, places=6)
+        self.assertAlmostEqual(float(tgt_cens[10, 2]), -0.15, places=6)
+        # Right-edge stock halted within final `max_exit_delay` days remains NaN (sample-end censoring, not delisting)
+        self.assertTrue(np.isnan(tgt_cens[48, 0]))
+
+    def test_sample_uniqueness_weights_downweight_overlapping_horizons(self) -> None:
+        from myquant.equities.models import gather_causal_training_samples
+
+        rng = np.random.default_rng(88)
+        n_t, n_s, n_f = 240, 40, 5
+        X = rng.normal(0.0, 1.0, size=(n_t, n_s, n_f)).astype(np.float32)
+        mask = np.ones((n_t, n_s), dtype=bool)
+        tgt = rng.normal(0.0, 0.08, size=(n_t, n_s))
+        vol20 = np.full((n_t, n_s), 0.02, dtype=np.float64)
+
+        p_plain = gather_causal_training_samples(
+            X, mask, tgt, vol20, t0=220, embargo=42, train_window=160, stride=15,
+            min_train_end=80, min_daily_obs=20, min_groups=5, label_horizon=40, use_uniqueness_weights=False
+        )
+        p_uniq = gather_causal_training_samples(
+            X, mask, tgt, vol20, t0=220, embargo=42, train_window=160, stride=15,
+            min_train_end=80, min_daily_obs=20, min_groups=5, label_horizon=40, use_uniqueness_weights=True
+        )
+        self.assertIsNotNone(p_plain)
+        self.assertIsNotNone(p_uniq)
+        assert p_plain is not None and p_uniq is not None
+        # Overlapping h=40 / stride=15 must have strictly smaller average sample weight than plain decay
+        self.assertLess(float(np.mean(p_uniq[3])), float(np.mean(p_plain[3])) * 0.65)
+
+        # Non-overlapping h=10 / stride=15 must have identical weights (uniqueness == 1.0)
+        p_nonov_plain = gather_causal_training_samples(
+            X, mask, tgt, vol20, t0=220, embargo=12, train_window=160, stride=15,
+            min_train_end=80, min_daily_obs=20, min_groups=5, label_horizon=10, use_uniqueness_weights=False
+        )
+        p_nonov_uniq = gather_causal_training_samples(
+            X, mask, tgt, vol20, t0=220, embargo=12, train_window=160, stride=15,
+            min_train_end=80, min_daily_obs=20, min_groups=5, label_horizon=10, use_uniqueness_weights=True
+        )
+        assert p_nonov_plain is not None and p_nonov_uniq is not None
+        np.testing.assert_allclose(p_nonov_plain[3], p_nonov_uniq[3], atol=1e-12)
+
+    def test_etf_close_aligned_zero_open_t1_lookahead(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from myquant.equities.macro_shield import (
+            DOMESTIC_MACRO_ETFS,
+            build_macro_shield,
+            build_macro_shield_aligned,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            etf_dir_1 = Path(tmp) / "etf1"
+            etf_dir_2 = Path(tmp) / "etf2"
+            etf_dir_1.mkdir()
+            etf_dir_2.mkdir()
+            n_t = 90
+            dates = pd.date_range("2024-01-02", periods=n_t, freq="B", tz="UTC")
+            idx_naive = dates.tz_localize(None)
+            rng = np.random.default_rng(77)
+
+            for code in DOMESTIC_MACRO_ETFS:
+                r = rng.normal(0.0002, 0.004, size=n_t)
+                nav = np.cumprod(1.0 + r)
+                mc = 100.0 * nav
+                mo = np.concatenate([[mc[0]], mc[:-1] * (1.0 + rng.normal(0.0, 0.001, size=n_t - 1))])
+                df1 = pd.DataFrame(
+                    {"date": idx_naive, "tr_ret": r, "tr_nav": nav, "unit_nav": nav, "mkt_open": mo, "mkt_close": mc, "premium_pct": 0.0}
+                )
+                df2 = df1.copy()
+                # Shock ONLY day 75 open (t+1 relative to day 74)
+                df2.loc[75, "mkt_open"] = float(df2.loc[75, "mkt_open"]) * 1.12
+                df1.to_parquet(etf_dir_1 / f"{code}.parquet", index=False)
+                df2.to_parquet(etf_dir_2 / f"{code}.parquet", index=False)
+
+            cfg1 = SmallCapMLConfig(macro_etf_dir=etf_dir_1, shield_pool="money_market_only", shield_exec="market_open")
+            cfg2 = SmallCapMLConfig(macro_etf_dir=etf_dir_2, shield_pool="money_market_only", shield_exec="market_open")
+
+            # Legacy open-to-open shield leaked day-75 open back onto day 74
+            leg1, _, _ = build_macro_shield(dates, cfg1)
+            leg2, _, _ = build_macro_shield(dates, cfg2)
+            self.assertNotAlmostEqual(float(leg1[74]), float(leg2[74]), places=4)
+
+            # Close-aligned shield MUST NOT change day <= 74 when day 75 open is shocked
+            cc1, on1, in1, _, _ = build_macro_shield_aligned(dates, cfg1)
+            cc2, on2, in2, _, _ = build_macro_shield_aligned(dates, cfg2)
+            np.testing.assert_allclose(cc1[:75], cc2[:75], atol=1e-12)
+            np.testing.assert_allclose(on1[:75], on2[:75], atol=1e-12)
+            np.testing.assert_allclose(in1[:75], in2[:75], atol=1e-12)
+
+    def test_parsimonious_preset_and_held_age_execution_sync(self) -> None:
+        from myquant.equities.adaptive_allocator import simulate_adaptive_equal_weight_backtest
+
+        p_cfg = SmallCapMLConfig.parsimonious_production()
+        self.assertEqual(p_cfg.bear_regime_mode, "off")
+        self.assertEqual(p_cfg.liquidity_regime_mode, "off")
+        self.assertEqual(p_cfg.april_scale, 1.0)
+        self.assertEqual(p_cfg.shield_pool, "money_market_only")
+        self.assertAlmostEqual(p_cfg.slippage_bps, 15.0)
+        self.assertAlmostEqual(p_cfg.impact_coeff, 0.25)
+        self.assertAlmostEqual(p_cfg.max_adv_pct, 0.02)
+        self.assertTrue(p_cfg.use_sample_uniqueness)
+        self.assertTrue(p_cfg.handle_target_censoring)
+        self.assertTrue(p_cfg.use_lagged_exec_adv)
+        self.assertTrue(p_cfg.use_aligned_etf_timeline)
+
+        # Verify sync_held_age_to_executed=True keeps simulation clean when limit-up blocks entry and bear flattens
+        rng = np.random.default_rng(91)
+        n_t, n_s = 35, 30
+        close_p = 10.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.015, size=(n_t, n_s)), axis=0)
+        open_p = np.vstack([close_p[:1], close_p[:-1]])
+        traded = np.ones((n_t, n_s), dtype=bool)
+        amt = np.full((n_t, n_s), 50_000_000.0, dtype=np.float64)
+        vol20 = np.full((n_t, n_s), 0.025, dtype=np.float64)
+        lu_open = np.zeros((n_t, n_s), dtype=bool)
+        ld_open = np.zeros((n_t, n_s), dtype=bool)
+        lu_open[1:5, 0] = True  # Top-scored stock 0 cannot be bought on days 1..4
+        score = np.tile(np.linspace(2.0, -2.0, n_s), (n_t, 1))
+        # On day 6 stock 0 drops to the very bottom of scores: since it was NEVER filled on days 1..4
+        # (and suppose day 5 was bear flat), synced held_age must NOT force-hold it via min_hold_days!
+        regime_scale = np.ones(n_t, dtype=np.float64)
+        regime_scale[4:6] = 0.0
+        score[6:, 0] = -9.0
+
+        out = simulate_adaptive_equal_weight_backtest(
+            open_eval=open_p,
+            close_eval=close_p,
+            traded_eval=traded,
+            amount_eval=amt,
+            vol20_eval=vol20,
+            limit_up_open_eval=lu_open,
+            limit_down_open_eval=ld_open,
+            score_eval=score,
+            entry_eval=traded,
+            adv20_eval=amt,
+            regime_scale_eval=regime_scale,
+            sh_ret_eval=np.zeros(n_t),
+            sw_l1=np.array([f"I_{i % 6}" for i in range(n_s)]),
+            is_star=np.zeros(n_s, dtype=bool),
+            min_k=10,
+            max_k=20,
+            min_hold_days=10,
+            sync_held_age_to_executed=True,
+        )
+        # Because stock 0 was never filled before day 6, weight on day 6 must be 0.0 (no phantom min_hold lock!)
+        self.assertAlmostEqual(float(out["equity_weights"][6, 0]), 0.0, places=8)
 
 
 if __name__ == "__main__":

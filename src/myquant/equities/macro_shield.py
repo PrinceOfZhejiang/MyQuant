@@ -30,7 +30,32 @@ MACRO_SHIELD_POOLS: dict[str, list[str]] = {
         "159980.SZ",
         "159981.SZ",
     ],
+    "money_market_only": ["511880.SH"],
 }
+
+
+def _read_aligned_etf_frame(path: Path, idx_naive: pd.DatetimeIndex) -> tuple[pd.DataFrame, pd.Timestamp]:
+    """Read and normalize a single macro ETF parquet indexed by UTC-naive normalized date."""
+    if not path.exists():
+        raise FileNotFoundError(f"Macro ETF parquet missing: {path}")
+    df = pd.read_parquet(path, engine="pyarrow")
+    if "净值日期" in df.columns:
+        dt = pd.to_datetime(df["净值日期"])
+    elif "date" in df.columns:
+        dt = pd.to_datetime(df["date"])
+    elif "datetime" in df.columns:
+        dt = pd.to_datetime(df["datetime"])
+    elif isinstance(df.index, pd.DatetimeIndex):
+        dt = pd.Series(df.index, index=df.index)
+    else:
+        raise KeyError(f"Macro ETF parquet missing date column or DatetimeIndex: {path}")
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
+    df = df.copy()
+    df["dt"] = dt.dt.normalize()
+    df = df.dropna(subset=["dt"]).sort_values("dt").drop_duplicates("dt", keep="last").set_index("dt")
+    first_dt = df.index[0]
+    return df, first_dt
 
 
 def load_macro_etf_panel(
@@ -48,33 +73,14 @@ def load_macro_etf_panel(
     elig_d: dict[str, np.ndarray] = {}
 
     for code in DOMESTIC_MACRO_ETFS:
-        path = etf_root / f"{code}.parquet"
-        if not path.exists():
-            raise FileNotFoundError(f"Macro ETF parquet missing: {path}")
-        df = pd.read_parquet(path, engine="pyarrow")
-        if "净值日期" in df.columns:
-            dt = pd.to_datetime(df["净值日期"])
-        elif "date" in df.columns:
-            dt = pd.to_datetime(df["date"])
-        elif "datetime" in df.columns:
-            dt = pd.to_datetime(df["datetime"])
-        elif isinstance(df.index, pd.DatetimeIndex):
-            dt = pd.Series(df.index, index=df.index)
-        else:
-            raise KeyError(f"Macro ETF parquet missing date column or DatetimeIndex: {path}")
-        if getattr(dt.dt, "tz", None) is not None:
-            dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
-        df = df.copy()
-        df["dt"] = dt.dt.normalize()
-        df = df.dropna(subset=["dt"]).sort_values("dt").drop_duplicates("dt", keep="last").set_index("dt")
-        first_dt = df.index[0]
+        df, first_dt = _read_aligned_etf_frame(etf_root / f"{code}.parquet", idx_naive)
 
         r_s = pd.to_numeric(df["tr_ret"], errors="coerce").reindex(idx_naive)
         valid = (idx_naive >= first_dt) & r_s.notna()
         r_clean = r_s.where(valid, 0.0)
         nav_s = (1.0 + r_clean).cumprod().where(idx_naive >= first_dt, np.nan)
 
-        # Dividend-adjusted secondary-market open-to-open return (strictly causal adjustment factor)
+        # Dividend-adjusted secondary-market open-to-open return (legacy helper)
         mo = pd.to_numeric(df["mkt_open"], errors="coerce").reindex(idx_naive)
         mo = mo.where(mo > 0.0)
         mc = pd.to_numeric(df["mkt_close"], errors="coerce").reindex(idx_naive)
@@ -110,6 +116,59 @@ def load_macro_etf_panel(
         pd.DataFrame(prem_d, index=dates),
         pd.DataFrame(elig_d, index=dates),
     )
+
+
+def load_macro_etf_intraday_panel(
+    dates: pd.DatetimeIndex,
+    *,
+    etf_dir: Path | str = DEFAULT_MACRO_ETF_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load strictly causal same-day `(ret_overnight, ret_intraday)` ETF return frames.
+
+    On day t, `ret_overnight[t]` covers `[close(t-1), open(t)]` and `ret_intraday[t]` covers
+    `[open(t), close(t)]` using dividend-adjusted secondary-market prices. Neither uses `open(t+1)`,
+    eliminating 1-day look-ahead when combined with `[close(t-1), close(t)]` equity returns.
+    """
+    etf_root = Path(etf_dir)
+    idx_naive = dates.tz_localize(None) if dates.tz is not None else dates
+    on_d: dict[str, np.ndarray] = {}
+    intra_d: dict[str, np.ndarray] = {}
+
+    for code in DOMESTIC_MACRO_ETFS:
+        df, first_dt = _read_aligned_etf_frame(etf_root / f"{code}.parquet", idx_naive)
+
+        r_s = pd.to_numeric(df["tr_ret"], errors="coerce").reindex(idx_naive)
+        valid = (idx_naive >= first_dt) & r_s.notna()
+        r_clean = r_s.where(valid, 0.0)
+
+        mo = pd.to_numeric(df["mkt_open"], errors="coerce").reindex(idx_naive)
+        mo = mo.where(mo > 0.0)
+        mc = pd.to_numeric(df["mkt_close"], errors="coerce").reindex(idx_naive)
+        mc = mc.where(mc > 0.0)
+        tr_nav = pd.to_numeric(df["tr_nav"], errors="coerce").reindex(idx_naive)
+        tr_nav = tr_nav.where(tr_nav > 0.0)
+        if "unit_nav" in df.columns:
+            adj_denom = pd.to_numeric(df["unit_nav"], errors="coerce").reindex(idx_naive)
+            adj_denom = adj_denom.where(adj_denom > 0.0)
+        else:
+            adj_denom = mc
+        adj_f = (tr_nav / adj_denom).ffill()
+        adj_open = mo * adj_f
+        adj_close = mc * adj_f
+        prev_adj_close = adj_close.shift(1)
+
+        valid_split = (
+            (idx_naive >= first_dt)
+            & (adj_open > 0.0)
+            & (adj_close > 0.0)
+            & (prev_adj_close > 0.0)
+        )
+        r_on = (adj_open / prev_adj_close - 1.0).where(valid_split, 0.0)
+        r_intra = (adj_close / adj_open - 1.0).where(valid_split, r_clean)
+        on_d[code] = np.clip(r_on.fillna(0.0).to_numpy(dtype=np.float64), -0.15, 0.15)
+        intra_d[code] = np.clip(r_intra.fillna(0.0).to_numpy(dtype=np.float64), -0.15, 0.15)
+
+    return pd.DataFrame(on_d, index=dates), pd.DataFrame(intra_d, index=dates)
 
 
 def build_bear_regime_mask(
@@ -210,6 +269,50 @@ def compute_bear_regime(
         exit_ma20_mult=exit_ma20_mult,
         exit_breadth_min=exit_breadth_min,
         exit_confirm_days=exit_confirm_days,
+    )
+
+
+def compute_simple_ma60_bear_regime(
+    ret: np.ndarray,
+    traded: np.ndarray,
+    base_mask: np.ndarray,
+    mv_rank: np.ndarray,
+    *,
+    ma_window: int = 60,
+) -> np.ndarray:
+    """Single-parameter low-DOF causal bear filter: small-cap equal-weight NAV below its MA60."""
+    ret_a = np.where(traded, ret, np.nan)
+    sc_ew_nav = np.cumprod(1.0 + safe_row_mean(ret_a, base_mask & (mv_rank <= 0.30)))
+    sc_ew_ma = pd.Series(sc_ew_nav).rolling(ma_window, min_periods=min(ma_window, 40)).mean().to_numpy()
+    return np.isfinite(sc_ew_ma) & (sc_ew_nav < sc_ew_ma)
+
+
+def compute_bear_regime_for_config(
+    close_p: np.ndarray,
+    ret: np.ndarray,
+    traded: np.ndarray,
+    base_mask: np.ndarray,
+    mv_rank: np.ndarray,
+    limit_down: np.ndarray,
+    cfg: SmallCapMLConfig,
+) -> np.ndarray:
+    """Dispatch bear-regime detection according to `cfg.bear_regime_mode`."""
+    mode = getattr(cfg, "bear_regime_mode", "state_machine")
+    if mode == "off":
+        return np.zeros(close_p.shape[0], dtype=bool)
+    if mode == "simple_ma60":
+        return compute_simple_ma60_bear_regime(ret, traded, base_mask, mv_rank, ma_window=60)
+    return compute_bear_regime(
+        close_p,
+        ret,
+        traded,
+        base_mask,
+        mv_rank,
+        limit_down,
+        min_dwell=cfg.bear_min_dwell,
+        exit_ma20_mult=cfg.bear_exit_ma20_mult,
+        exit_breadth_min=cfg.bear_exit_breadth_min,
+        exit_confirm_days=cfg.bear_exit_confirm_days,
     )
 
 
@@ -465,6 +568,34 @@ def simulate_etf_shield(
     return net_ret, ann_to
 
 
+def simulate_etf_shield_aligned(
+    weights_sig: pd.DataFrame,
+    ret_on_df: pd.DataFrame,
+    ret_intra_df: pd.DataFrame,
+    *,
+    cost_bps: float = 5.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Strictly causal close-to-close aligned ETF shield split into overnight and intraday legs.
+
+    On day t:
+    - `w_prev[t]` (held from open(t-1) across close(t-1)) earns `ret_on[t]` (`close(t-1)->open(t)`).
+    - `w_exec[t] = w_sig[t-1]` (rebalanced at open(t)) earns `ret_intra[t]` (`open(t)->close(t)`),
+      minus internal ETF rebalance cost.
+    Uses zero `open(t+1)` information and matches the exact `[close(t-1), close(t)]` equity timeline.
+    """
+    w_sig = weights_sig.to_numpy(dtype=np.float64)
+    r_on = ret_on_df[weights_sig.columns].to_numpy(dtype=np.float64)
+    r_intra = ret_intra_df[weights_sig.columns].to_numpy(dtype=np.float64)
+    w_exec = np.vstack([np.zeros((1, w_sig.shape[1])), w_sig[:-1]])
+    w_prev = np.vstack([np.zeros((1, w_sig.shape[1])), w_exec[:-1]])
+    traded_notional = np.sum(np.abs(w_exec - w_prev), axis=1)
+    sh_on = np.sum(w_prev * r_on, axis=1)
+    sh_intra = np.sum(w_exec * r_intra, axis=1) - traded_notional * (cost_bps / 1e4)
+    sh_cc = sh_on + sh_intra
+    ann_to = float(np.mean(traded_notional) * 242.0)
+    return sh_cc, sh_on, sh_intra, ann_to
+
+
 def overlay_idle_cash_with_etf(
     eq_ret: np.ndarray,
     eq_lev: np.ndarray,
@@ -488,6 +619,72 @@ def overlay_idle_cash_with_etf(
     return eq_ret + active_cash_w * etf_ret - cost
 
 
+def overlay_idle_cash_with_etf_aligned(
+    eq_ret: np.ndarray,
+    eq_open_lev: np.ndarray,
+    sh_on: np.ndarray,
+    sh_intra: np.ndarray,
+    etf_switch_bps: float = 5.0,
+) -> np.ndarray:
+    """Strictly causal `[close(t-1), close(t)]` idle-cash ETF overlay with zero `open(t+1)` leakage.
+
+    On day t, yesterday's post-open idle cash weight `1 - eq_open_lev[t-1]` earns overnight ETF
+    return `sh_on[t]` (`close(t-1)->open(t)`), and today's post-open idle cash weight
+    `1 - eq_open_lev[t]` earns intraday ETF return `sh_intra[t]` (`open(t)->close(t)`).
+    """
+    if len(eq_ret) == 0:
+        return np.zeros(0, dtype=np.float64)
+    cash_w = np.clip(1.0 - eq_open_lev, 0.0, 1.0)
+    prev_cash_w = np.concatenate([[1.0], cash_w[:-1]])
+    cost = np.abs(cash_w - prev_cash_w) * (etf_switch_bps / 1e4)
+    return eq_ret + prev_cash_w * sh_on + cash_w * sh_intra - cost
+
+
+def _build_shield_signal_weights(
+    dates: pd.DatetimeIndex,
+    cfg: SmallCapMLConfig,
+    ret_tr: pd.DataFrame,
+    nav_df: pd.DataFrame,
+    prem_df: pd.DataFrame,
+    elig_df: pd.DataFrame,
+    *,
+    week_phase: int = 0,
+) -> pd.DataFrame:
+    """Construct daily close(t) signal weights for any configured shield pool."""
+    cols = list(DOMESTIC_MACRO_ETFS.keys())
+    if cfg.shield_pool == "money_market_only":
+        w_df = pd.DataFrame(0.0, index=dates, columns=cols)
+        w_df["511880.SH"] = 1.0
+        return w_df
+
+    if cfg.shield_pool == "bond_gold_trend":
+        gold_nav = np.cumprod(1.0 + ret_tr["518880.SH"].to_numpy())
+        min_p = min(cfg.shield_ma_window, max(20, cfg.shield_ma_window // 2))
+        gold_ma = pd.Series(gold_nav).rolling(cfg.shield_ma_window, min_periods=min_p).mean().to_numpy()
+        w_gold = np.where(np.isfinite(gold_ma), np.where(gold_nav > gold_ma, 0.30, 0.0), 0.30)
+        w_df = pd.DataFrame(0.0, index=dates, columns=cols)
+        w_df["511260.SH"] = 1.0 - w_gold
+        w_df["518880.SH"] = w_gold
+        return w_df
+
+    pool = MACRO_SHIELD_POOLS[cfg.shield_pool]
+    return build_macro_etf_shield_weights(
+        nav_df,
+        ret_tr,
+        prem_df,
+        elig_df,
+        pool=pool,
+        top_k=cfg.shield_top_k,
+        hold_buf=cfg.shield_hold_buf,
+        rebal_weeks=cfg.shield_rebal_weeks,
+        week_phase=week_phase,
+        ma_w=cfg.shield_ma_window,
+        entry_prem_cap=cfg.shield_entry_prem_cap,
+        hold_prem_cap=cfg.shield_hold_prem_cap,
+        weighting=cfg.shield_weighting,
+    )
+
+
 def build_macro_shield(
     dates: pd.DatetimeIndex,
     cfg: SmallCapMLConfig,
@@ -505,33 +702,34 @@ def build_macro_shield(
             ma_w=cfg.shield_ma_window,
             switch_bps=cost_bps,
         )
-        gold_nav = np.cumprod(1.0 + ret_tr["518880.SH"].to_numpy())
-        min_p = min(cfg.shield_ma_window, max(20, cfg.shield_ma_window // 2))
-        gold_ma = pd.Series(gold_nav).rolling(cfg.shield_ma_window, min_periods=min_p).mean().to_numpy()
-        w_gold = np.where(np.isfinite(gold_ma), np.where(gold_nav > gold_ma, 0.30, 0.0), 0.30)
-        w_df = pd.DataFrame(0.0, index=dates, columns=list(DOMESTIC_MACRO_ETFS.keys()))
-        w_df["511260.SH"] = 1.0 - w_gold
-        w_df["518880.SH"] = w_gold
+        w_df = _build_shield_signal_weights(dates, cfg, ret_tr, nav_df, prem_df, elig_df, week_phase=week_phase)
+        w_gold = w_df["518880.SH"].to_numpy()
         delta = np.abs(np.diff(np.concatenate([[0.30], w_gold]))) if len(w_gold) > 0 else np.zeros(0)
         ann_to = float(np.mean(2.0 * delta) * 242.0) if len(delta) > 0 else 0.0
         return sh_ret, w_df, ann_to
 
-    pool = MACRO_SHIELD_POOLS[cfg.shield_pool]
-    w_df = build_macro_etf_shield_weights(
-        nav_df,
-        ret_tr,
-        prem_df,
-        elig_df,
-        pool=pool,
-        top_k=cfg.shield_top_k,
-        hold_buf=cfg.shield_hold_buf,
-        rebal_weeks=cfg.shield_rebal_weeks,
-        week_phase=week_phase,
-        ma_w=cfg.shield_ma_window,
-        entry_prem_cap=cfg.shield_entry_prem_cap,
-        hold_prem_cap=cfg.shield_hold_prem_cap,
-        weighting=cfg.shield_weighting,
-    )
+    w_df = _build_shield_signal_weights(dates, cfg, ret_tr, nav_df, prem_df, elig_df, week_phase=week_phase)
     ret_exec = ret_oo if cfg.shield_exec == "market_open" else ret_tr
     sh_ret, ann_to = simulate_etf_shield(w_df, ret_exec, cost_bps=cost_bps)
     return sh_ret, w_df, ann_to
+
+
+def build_macro_shield_aligned(
+    dates: pd.DatetimeIndex,
+    cfg: SmallCapMLConfig,
+    *,
+    week_phase: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame, float]:
+    """Build strictly causal close-aligned `(sh_cc, sh_on, sh_intra, weights, ann_to)` ETF shield."""
+    ret_tr, _ret_oo, nav_df, prem_df, elig_df = load_macro_etf_panel(dates, etf_dir=cfg.macro_etf_dir)
+    w_df = _build_shield_signal_weights(dates, cfg, ret_tr, nav_df, prem_df, elig_df, week_phase=week_phase)
+    cost_bps = cfg.effective_shield_cost_bps
+
+    if cfg.shield_exec == "market_open":
+        ret_on, ret_intra = load_macro_etf_intraday_panel(dates, etf_dir=cfg.macro_etf_dir)
+    else:
+        ret_on = pd.DataFrame(0.0, index=dates, columns=ret_tr.columns)
+        ret_intra = ret_tr
+
+    sh_cc, sh_on, sh_intra, ann_to = simulate_etf_shield_aligned(w_df, ret_on, ret_intra, cost_bps=cost_bps)
+    return sh_cc, sh_on, sh_intra, w_df, ann_to

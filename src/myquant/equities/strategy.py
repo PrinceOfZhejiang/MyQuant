@@ -12,6 +12,7 @@ import pandas as pd
 
 from myquant.core.engine import SimConfig, simulate_exposures
 from myquant.core.panel import MarketPanel
+from myquant.core.signals import ts_shift
 from myquant.core.utils import ensure_utc
 from myquant.equities.adaptive_allocator import (
     is_star_board_symbol,
@@ -26,9 +27,12 @@ from myquant.equities.features import (
 )
 from myquant.equities.macro_shield import (
     build_macro_shield,
+    build_macro_shield_aligned,
     compute_bear_regime,
+    compute_bear_regime_for_config,
     compute_liquidity_regime_signals,
     overlay_idle_cash_with_etf,
+    overlay_idle_cash_with_etf_aligned,
 )
 from myquant.equities.models import (
     build_industry_residual_target,
@@ -445,7 +449,15 @@ def run_smallcap_ml_backtest(
     traded = panel_data["traded"].astype(bool)
 
     raw_tgts, train_tgts = build_training_targets(
-        open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
+        open_p,
+        ret,
+        traded,
+        univ.limit_up_open,
+        univ.smallcap_pool,
+        ind_codes,
+        n_ind,
+        cfg,
+        limit_down_open=univ.limit_down_open,
     )
     tgt_o10 = raw_tgts[10] if 10 in raw_tgts else build_open_to_open_target(open_p, traded, univ.limit_up_open, 10)
     ind_o10 = build_industry_residual_target(tgt_o10, univ.smallcap_pool, ind_codes, n_ind)
@@ -473,17 +485,14 @@ def run_smallcap_ml_backtest(
     sc_ensemble = scores["probit_ensemble"]
     sc_smooth = rolling_mean(sc_ensemble, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sc_ensemble
 
-    in_bear = compute_bear_regime(
+    in_bear = compute_bear_regime_for_config(
         close_p,
         ret,
         traded,
         univ.base_liquid,
         univ.mv_rank,
         univ.limit_down,
-        min_dwell=cfg.bear_min_dwell,
-        exit_ma20_mult=cfg.bear_exit_ma20_mult,
-        exit_breadth_min=cfg.bear_exit_breadth_min,
-        exit_confirm_days=cfg.bear_exit_confirm_days,
+        cfg,
     )
     bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
         len(all_dates),
@@ -516,7 +525,15 @@ def run_smallcap_ml_backtest(
     # 6. Realistic A-share equity simulation + pure-domestic macro ETF shield overlay
     bench_1000 = panel_data["bench_000852_SH"][eval_mask] if "bench_000852_SH" in panel_data else None
     bench_2000 = panel_data["bench_932000_CSI"][eval_mask] if "bench_932000_CSI" in panel_data else None
-    sh_ret_all, sh_weights_all, _ = build_macro_shield(all_dates, cfg)
+    use_aligned_etf = bool(getattr(cfg, "use_aligned_etf_timeline", True))
+    if use_aligned_etf:
+        sh_ret_all, sh_on_all, sh_intra_all, sh_weights_all, _ = build_macro_shield_aligned(all_dates, cfg)
+        sh_on_eval: np.ndarray | None = sh_on_all[eval_mask]
+        sh_intra_eval: np.ndarray | None = sh_intra_all[eval_mask]
+    else:
+        sh_ret_all, sh_weights_all, _ = build_macro_shield(all_dates, cfg)
+        sh_on_eval = None
+        sh_intra_eval = None
     sh_ret_eval = sh_ret_all[eval_mask]
 
     target_k_eval: np.ndarray | None = None
@@ -527,7 +544,16 @@ def run_smallcap_ml_backtest(
             np.nan,
         )
         adv_20d = rolling_mean(amount_all, 20, min_p=5)
+        exec_adv_all = ts_shift(adv_20d, 1)
+        if exec_adv_all.shape[0] > 0:
+            exec_adv_all[0] = adv_20d[0]
         amount_eval = panel_data["amount"][eval_mask].astype(np.float64)
+        exec_adv_eval = exec_adv_all[eval_mask] if bool(getattr(cfg, "use_lagged_exec_adv", True)) else None
+        raw_px_eval = (
+            univ.raw_price_est[eval_mask]
+            if (bool(getattr(cfg, "use_raw_price_proxy", True)) and univ.raw_price_est is not None)
+            else None
+        )
         del panel_data
         gc.collect()
 
@@ -564,7 +590,13 @@ def run_smallcap_ml_backtest(
             slippage_bps=cfg.slippage_bps,
             stamp_duty_bps=cfg.stamp_duty_bps,
             shield_cost_bps=cfg.effective_shield_cost_bps,
-            impact_coeff=0.0,
+            impact_coeff=float(getattr(cfg, "impact_coeff", 0.0)),
+            open_window_adv_frac=float(getattr(cfg, "open_window_adv_frac", 0.15)),
+            exec_adv_eval=exec_adv_eval,
+            raw_price_eval=raw_px_eval,
+            sh_on_eval=sh_on_eval,
+            sh_intra_eval=sh_intra_eval,
+            sync_held_age_to_executed=True,
             trading_days_per_year=cfg.trading_days_per_year,
         )
         w_eval = sim_out["equity_weights"]
@@ -654,13 +686,22 @@ def run_smallcap_ml_backtest(
         ann_to = float(eq_res.portfolio["turnover"].mean() * float(cfg.trading_days_per_year))
         orders_wk = count_weekly_orders(w_eval, active_eq[eval_mask])
 
-        tot_ret = overlay_idle_cash_with_etf(
-            eq_ret,
-            eq_open_lev,
-            sh_ret_eval,
-            cfg.effective_shield_cost_bps,
-            aligned_at_open=True,
-        )
+        if use_aligned_etf and sh_on_eval is not None and sh_intra_eval is not None:
+            tot_ret = overlay_idle_cash_with_etf_aligned(
+                eq_ret,
+                eq_open_lev,
+                sh_on_eval,
+                sh_intra_eval,
+                cfg.effective_shield_cost_bps,
+            )
+        else:
+            tot_ret = overlay_idle_cash_with_etf(
+                eq_ret,
+                eq_open_lev,
+                sh_ret_eval,
+                cfg.effective_shield_cost_bps,
+                aligned_at_open=True,
+            )
 
     daily = pd.DataFrame(
         {

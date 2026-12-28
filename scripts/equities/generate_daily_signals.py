@@ -1,11 +1,9 @@
-"""Fast live daily signal generator for the full 85-feature 3-tree A-share small-cap ML strategy.
+"""Fast live daily signal generator for the 84-feature qfq-invariant A-share small-cap ML strategy.
 
-Uses the exact production feature pipeline, regularized 3-tree Probit ensemble, liquidity &
-2-day bear-exit state machine, lifecycle liquidity-adaptive pure equal-weight portfolio
-(`adaptive_equal_weight`, scaling K from 30 to 180 by strategy capital vs trailing 25th-pct
-ADV20), and weekly pure-domestic Inverse-Vol macro ETF shield on the recent ~3-year tail
-(`tail_days = 760`) so a full live run finishes in ~30-60s (<1.5 GB RAM) with exact parity
-vs the full-history backtest.
+Uses the exact production feature pipeline, regularized ExtraTrees/Probit ensemble, bear/liquidity
+regime dispatch, lifecycle liquidity-adaptive pure equal-weight portfolio (`adaptive_equal_weight`),
+and pure-domestic macro ETF shield on the recent ~3-year tail (`tail_days = 760`) so a full live
+run finishes in ~30-60s (<1.5 GB RAM) with exact parity vs the full-history backtest.
 
 Outputs `latest_target_weights.csv` for automated `gmtrade` execution or SuperMind upload.
 """
@@ -40,6 +38,7 @@ from myquant.equities.features import build_packed_smallcap_features, rolling_me
 from myquant.equities.macro_shield import (
     build_macro_shield,
     compute_bear_regime,
+    compute_bear_regime_for_config,
     compute_liquidity_regime_signals,
 )
 from myquant.equities.models import (
@@ -345,7 +344,15 @@ def generate_live_signals(
     n_ind = len(uniq_ind)
 
     _, train_tgts = build_training_targets(
-        open_p, ret, traded, univ.limit_up_open, univ.smallcap_pool, ind_codes, n_ind, cfg
+        open_p,
+        ret,
+        traded,
+        univ.limit_up_open,
+        univ.smallcap_pool,
+        ind_codes,
+        n_ind,
+        cfg,
+        limit_down_open=univ.limit_down_open,
     )
 
     # With real account state we only need score smoothing (+ adaptive EMA seed under adaptive_equal_weight), else replay window
@@ -379,17 +386,14 @@ def generate_live_signals(
 
     score_smooth = rolling_mean(score_ens, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else score_ens
 
-    in_bear = compute_bear_regime(
+    in_bear = compute_bear_regime_for_config(
         close_p,
         ret,
         traded,
         univ.base_liquid,
         univ.mv_rank,
         univ.limit_down,
-        min_dwell=cfg.bear_min_dwell,
-        exit_ma20_mult=cfg.bear_exit_ma20_mult,
-        exit_breadth_min=cfg.bear_exit_breadth_min,
-        exit_confirm_days=cfg.bear_exit_confirm_days,
+        cfg,
     )
     bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
         n_t,

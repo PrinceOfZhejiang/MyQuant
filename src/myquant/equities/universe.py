@@ -330,6 +330,50 @@ class CausalUniverseMasks:
     pv_mv: np.ndarray
     amt_20: np.ndarray
     vol_20: np.ndarray
+    raw_price_est: np.ndarray | None = None
+
+
+def estimate_causal_raw_price(
+    close_p: np.ndarray,
+    *,
+    amount: np.ndarray | None = None,
+    volume: np.ndarray | None = None,
+    traded: np.ndarray | None = None,
+    circ_mv: np.ndarray | None = None,
+    out_sh: np.ndarray | None = None,
+) -> np.ndarray:
+    """Estimate causal unadjusted (raw CNY/share) price invariant to future qfq rescaling.
+
+    Priority order:
+    1. Daily unadjusted VWAP `amount / volume` on traded sessions (strictly qfq-invariant).
+    2. Unadjusted float-cap implied price `val_circ_mv / outstanding_share`.
+    3. Strictly causal forward-fill across halted sessions.
+    4. Fallback to `close_p` only when neither unadjusted source is available.
+    """
+    raw_px = np.full(close_p.shape, np.nan, dtype=np.float64)
+
+    if amount is not None and volume is not None:
+        amt = np.asarray(amount, dtype=np.float64)
+        vol = np.asarray(volume, dtype=np.float64)
+        tr = np.ones(close_p.shape, dtype=bool) if traded is None else np.asarray(traded, dtype=bool)
+        ok_vwap = tr & np.isfinite(amt) & (amt > 0.0) & np.isfinite(vol) & (vol > 0.0)
+        vwap = np.where(ok_vwap, amt / np.where(ok_vwap, vol, 1.0), np.nan)
+        sane_vwap = np.isfinite(vwap) & (vwap >= 0.05) & (vwap <= 20_000.0)
+        raw_px = np.where(sane_vwap, vwap, raw_px)
+
+    if circ_mv is not None and out_sh is not None:
+        cmv = np.asarray(circ_mv, dtype=np.float64)
+        osh = np.asarray(out_sh, dtype=np.float64)
+        ok_mv = np.isfinite(cmv) & (cmv > 0.0) & np.isfinite(osh) & (osh > 0.0)
+        mv_px = np.where(ok_mv, cmv / np.where(ok_mv, osh, 1.0), np.nan)
+        sane_mv = np.isfinite(mv_px) & (mv_px >= 0.05) & (mv_px <= 20_000.0)
+        raw_px = np.where(np.isfinite(raw_px), raw_px, np.where(sane_mv, mv_px, np.nan))
+
+    if np.any(~np.isfinite(raw_px)):
+        raw_px = pd.DataFrame(raw_px).ffill().to_numpy(dtype=np.float64)
+
+    close_f = np.asarray(close_p, dtype=np.float64)
+    return np.where(np.isfinite(raw_px) & (raw_px > 0.0), raw_px, close_f)
 
 
 def build_causal_st_band_mask(
@@ -342,6 +386,10 @@ def build_causal_st_band_mask(
 
     A Main Board stock is flagged on day t if over the trailing `window` trading days it hit
     the ~5% band (4.70% <= |ret| <= 5.35%) at least twice and never exceeded 5.55% |ret|.
+
+    Note: ChiNext and STAR ST stocks retain +/-20% daily limits and cannot be identified from
+    return bands alone; historical backtests rely on `pit_distress_flag` for those boards, while
+    live signal generation filters ST names directly.
     """
     is_main = (board == "main")[None, :]
     abs_r = np.where(traded & np.isfinite(ret), np.abs(ret), np.nan)
@@ -415,13 +463,26 @@ def build_causal_liquid_universe(
     ipo = panel_data["days_since_ipo"].astype(np.float64)
     circ_mv = panel_data["val_circ_mv"].astype(np.float64)
     out_sh = panel_data["outstanding_share"].astype(np.float64)
+    amt_arr = panel_data["amount"].astype(np.float64)
+    vol_arr = panel_data["volume"].astype(np.float64) if "volume" in panel_data else None
+
+    raw_price_est = estimate_causal_raw_price(
+        close_p,
+        amount=amt_arr,
+        volume=vol_arr,
+        traded=traded,
+        circ_mv=circ_mv,
+        out_sh=out_sh,
+    )
+    use_raw_px = bool(getattr(cfg, "use_raw_price_proxy", True))
+    price_for_filter = raw_price_est if use_raw_px else close_p
 
     pv_mv = np.where(
         np.isfinite(circ_mv) & (circ_mv > 0.0),
         circ_mv,
-        np.where((close_p > 0.0) & (out_sh > 0.0), close_p * out_sh, np.nan),
+        np.where((price_for_filter > 0.0) & (out_sh > 0.0), price_for_filter * out_sh, np.nan),
     )
-    amt_20 = rolling_mean(np.where(traded, panel_data["amount"].astype(np.float64), np.nan), 20, min_p=10)
+    amt_20 = rolling_mean(np.where(traded, amt_arr, np.nan), 20, min_p=10)
     vol_20 = rolling_std(np.where(traded, ret, np.nan), 20, min_p=10)
 
     st_causal = build_causal_st_band_mask(ret, traded, board, window=cfg.st_band_window)
@@ -441,7 +502,7 @@ def build_causal_liquid_universe(
         & np.isfinite(pv_mv)
         & (pv_mv > 0.0)
         & (amt_20 >= cfg.min_amt_20d)
-        & (close_p >= cfg.min_close)
+        & (price_for_filter >= cfg.min_close)
     )
     mv_rank = fast_cs_rank(pv_mv, mask=base_liquid, pct=True)
     smallcap_pool = base_liquid & (mv_rank <= cfg.smallcap_mv_pct)
@@ -466,4 +527,5 @@ def build_causal_liquid_universe(
         pv_mv=pv_mv,
         amt_20=amt_20,
         vol_20=vol_20,
+        raw_price_est=raw_price_est,
     )

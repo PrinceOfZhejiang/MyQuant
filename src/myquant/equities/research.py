@@ -82,6 +82,7 @@ from myquant.equities.alternative_strategies import (
 )
 from myquant.equities.champion_signoff_research import run_champion_signoff_research_lab
 from myquant.equities.continuous_portfolio_research import run_continuous_portfolio_research_lab
+from myquant.equities.credibility_audit import run_credibility_audit_lab
 from myquant.equities.portfolio_breadth_research import run_portfolio_breadth_research_lab
 from myquant.equities.profit_exit_research import run_profit_exit_research_lab
 from myquant.equities.relay_research import run_relay_research_lab
@@ -105,6 +106,7 @@ ResearchSuite = Literal[
     "pool_liquidity_expansion",
     "adv_cap_sensitivity",
     "decoupled_adv_gate",
+    "credibility_audit",
     "full",
 ]
 ModelKind = Literal["three_tree", "ridge", "hybrid_tree_ridge", "reweight_submodels"]
@@ -3437,6 +3439,75 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(dec_lab.get("yearly_returns_100m_constant_aum", [])))
         lines.append("")
 
+    cred = report.get("credibility_audit_lab")
+    if cred:
+        cm = cred.get("meta", {})
+        vd = cred.get("verdict_summary", {})
+        gates = vd.get("gates", {})
+        lines.append("## 0. Institutional Credibility Audit Verdict & Pre-Registered Gates")
+        lines.append(
+            f"- **Recommendation**: `{vd.get('recommendation')}` | "
+            f"clean_features: `{cm.get('n_features_clean')}` | "
+            f"seeds: `{cm.get('primary_n_seeds')}` (aux `{cm.get('aux_n_seeds')}`) | "
+            f"censor_extra_embargo: `{cm.get('extra_censor_embargo_days')}d`"
+        )
+        lines.append(
+            f"- **Parsimonious Key Metrics**: Idio Alpha = `{vd.get('parsimonious_alpha_ann_pct')}%` "
+            f"(NW t=`{vd.get('parsimonious_alpha_tstat_nw')}`) | "
+            f"DSR(N=50) = `{vd.get('parsimonious_dsr_N50')}` | "
+            f"1M Realistic Sharpe = `{vd.get('parsimonious_1m_realistic_sharpe')}` | "
+            f"Full-Timing Perm p = `{vd.get('full_timing_vs_mm_perm_pvalue')}`"
+        )
+        lines.append(
+            f"- **Gates**: "
+            + " | ".join(f"`{k}`=`{'PASS' if v else 'FAIL'}`" for k, v in gates.items())
+        )
+        lines.append(f"- **Disclosure**: {vd.get('post2022_disclosure', '')}")
+        lines.append("")
+
+        lines.append("## 1. Pillar 1: Look-Ahead, Target-Censoring & Timeline Hygiene Delta (IS <= 2022 | Post-2022 Observed)")
+        lines.append(_df_to_markdown_table(cred.get("hygiene_delta_audit", [])))
+        lines.append("")
+
+        lines.append("## 2. Pillar 2: Three-Layer Decoupled Attribution & Market-Timing Falsification")
+        lines.append(_df_to_markdown_table(cred.get("decoupled_attribution", [])))
+        lines.append("")
+        lines.append("### Formal Timing Significance (Henriksson-Merton & Block Permutation)")
+        lines.append(_df_to_markdown_table(cred.get("timing_falsification", [])))
+        lines.append("")
+
+        lines.append("## 3. Pillar 3: Multi-Factor Idiosyncratic Alpha Attribution (Newey-West HAC)")
+        lines.append(_df_to_markdown_table(cred.get("factor_attribution", [])))
+        lines.append("")
+
+        lines.append("## 4. Pillar 4: Multiple-Testing Penalty Ledger (DSR, Haircut SR, MinBTL) & Block Bootstrap CIs")
+        lines.append(_df_to_markdown_table(cred.get("multiple_testing_ledger", [])))
+        lines.append("")
+        lines.append("### Politis-Romano Stationary Block Bootstrap 90% Confidence Intervals (avg_block_len=21d)")
+        lines.append(_df_to_markdown_table(cred.get("bootstrap_ci_audit", [])))
+        lines.append("")
+
+        lines.append("## 5. Pillar 5: Null-Hypothesis Target-Permutation Sanity Check (Leakage Detector)")
+        null_chk = cred.get("null_permutation_check", {})
+        lines.append(_df_to_markdown_table([null_chk] if null_chk else []))
+        lines.append("")
+
+        lines.append("## 6. Pillar 6: Realistic Opening Depth (Lagged ADV) & Square-Root Impact Stress Matrix")
+        lines.append(_df_to_markdown_table(cred.get("execution_stress_matrix", [])))
+        lines.append("")
+
+        lines.append("## 7. Pillar 7: Cross-Year Signal/Alpha Stability & Economic Feature-Cluster Drift")
+        lines.append(_df_to_markdown_table(cred.get("yearly_alpha_stability", [])))
+        lines.append("")
+        lines.append(
+            f"### Feature-Cluster Gain Stability (Early vs Late Spearman = `{vd.get('feature_importance_early_late_spearman')}`)"
+        )
+        lines.append(_df_to_markdown_table(cred.get("feature_cluster_stability", [])))
+        lines.append("")
+        lines.append("### Top-15 Clean Features by Average Walk-Forward Gain Share (%)")
+        lines.append(_df_to_markdown_table(cred.get("top_features_gain", [])))
+        lines.append("")
+
     lines.append("[AI_HANDOFF_END]")
     return "\n".join(lines) + "\n"
 
@@ -3481,6 +3552,7 @@ def run_strategy_research(
         "pool_liquidity_expansion",
         "adv_cap_sensitivity",
         "decoupled_adv_gate",
+        "credibility_audit",
         "full",
     ):
         raise ValueError(f"Unsupported research suite: {suite}")
@@ -3493,9 +3565,79 @@ def run_strategy_research(
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    run_decoupled_gate = (suite == "decoupled_adv_gate") or (
+    run_credibility = (suite == "credibility_audit") or (
         suite == "full" and model_names is None and ablation_names is None and strategy_names is None
     )
+    if run_credibility:
+        with np.load(cfg.panel_path, allow_pickle=False) as zp:
+            all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")
+            n_syms_raw = int(len(zp["symbols"]))
+        start_ts = pd.Timestamp(ensure_utc(cfg.eval_start))
+        eval_mask_raw = np.asarray(all_dates_raw >= start_ts, dtype=bool)
+        if cfg.eval_end is not None:
+            eval_mask_raw = eval_mask_raw & np.asarray(
+                all_dates_raw <= pd.Timestamp(ensure_utc(cfg.eval_end)), dtype=bool
+            )
+        eval_dates_raw = all_dates_raw[eval_mask_raw]
+
+        if verbose:
+            print(
+                f"[Research] Running 7-Pillar Institutional Credibility & Anti-Overfitting Audit "
+                f"(suite={suite}) on {all_dates_raw[0].date()}..{all_dates_raw[-1].date()}",
+                flush=True,
+            )
+        cred_res = run_credibility_audit_lab(cfg, verbose=verbose)
+        elapsed_total = round(time.time() - t_start, 1)
+        report_cred: dict[str, Any] = {
+            "meta": {
+                "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "suite": suite,
+                "credibility_audit_lab": True,
+                "primary_model": cfg.model_architecture,
+                "primary_model_n_seeds": int(cfg.n_seeds),
+                "data_start": str(all_dates_raw[0].date()),
+                "data_end": str(all_dates_raw[-1].date()),
+                "n_days": int(len(all_dates_raw)),
+                "n_symbols": n_syms_raw,
+                "eval_start": str(eval_dates_raw[0].date()),
+                "eval_end": str(eval_dates_raw[-1].date()),
+                "is_end": cfg.is_end,
+                "n_seeds": int(cfg.n_seeds),
+                "num_threads": int(cfg.num_threads),
+                "elapsed_sec": elapsed_total,
+                "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+            },
+            "credibility_audit_lab": cred_res,
+        }
+        for key, fname in (
+            ("hygiene_delta_audit", "credibility_hygiene_delta.csv"),
+            ("decoupled_attribution", "credibility_decoupled_attribution.csv"),
+            ("timing_falsification", "credibility_timing_falsification.csv"),
+            ("factor_attribution", "credibility_factor_attribution.csv"),
+            ("multiple_testing_ledger", "credibility_multiple_testing.csv"),
+            ("bootstrap_ci_audit", "credibility_bootstrap_ci.csv"),
+            ("execution_stress_matrix", "credibility_execution_stress.csv"),
+            ("yearly_alpha_stability", "credibility_yearly_stability.csv"),
+            ("feature_cluster_stability", "credibility_feature_clusters.csv"),
+            ("top_features_gain", "credibility_top_features.csv"),
+        ):
+            rows = cred_res.get(key) or []
+            if rows:
+                pd.DataFrame(rows).to_csv(out_dir / fname, index=False)
+
+        json_path = out_dir / "ai_handoff_report.json"
+        json_path.write_text(
+            json.dumps(report_cred, indent=2, ensure_ascii=False, default=_json_default),
+            encoding="utf-8",
+        )
+        md_text = render_ai_handoff_markdown(report_cred)
+        md_path = out_dir / "ai_handoff_report.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        if verbose:
+            print(f"[Research] Credibility Audit completed in {elapsed_total:.1f}s -> {md_path}", flush=True)
+        return report_cred
+
+    run_decoupled_gate = suite == "decoupled_adv_gate"
     if run_decoupled_gate:
         with np.load(cfg.panel_path, allow_pickle=False) as zp:
             all_dates_raw = pd.DatetimeIndex(pd.to_datetime(zp["dates_ns"], unit="ns", utc=True), name="datetime")

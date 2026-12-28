@@ -742,6 +742,165 @@ def _eval_weights_and_report(
     return out
 
 
+def _eval_adaptive_survivorship(
+    sc_smooth: np.ndarray,
+    panel_data: dict[str, np.ndarray],
+    all_dates: pd.DatetimeIndex,
+    eval_mask: np.ndarray,
+    tradable_univ: np.ndarray,
+    vol_20: np.ndarray,
+    raw_price_est: np.ndarray | None,
+    univ_limits: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    regime_budget: np.ndarray,
+    sh_ret_eval: np.ndarray,
+    sh_on_eval: np.ndarray,
+    sh_intra_eval: np.ndarray,
+    cfg: SmallCapMLConfig,
+    *,
+    delisted_start_col: int | None = None,
+) -> dict[str, Any]:
+    """Run exact adaptive_equal_weight closed-loop simulation with delisted trap diagnostics."""
+    from myquant.core.signals import ts_shift
+    from myquant.core.utils import ensure_utc
+    from myquant.equities.adaptive_allocator import is_star_board_symbol, simulate_adaptive_equal_weight_backtest
+    from myquant.equities.features import rolling_mean
+    from myquant.equities.strategy import compute_yearly_returns
+
+    symbols = [str(s) for s in panel_data["symbols"]]
+    sw_l1 = panel_data["sw_l1"]
+    is_star = (
+        (panel_data["board"] == "star") | np.asarray([is_star_board_symbol(s) for s in symbols], dtype=bool)
+        if "board" in panel_data
+        else np.asarray([is_star_board_symbol(s) for s in symbols], dtype=bool)
+    )
+    open_p = panel_data["open"].astype(np.float64)
+    close_p = panel_data["close"].astype(np.float64)
+    traded = panel_data["traded"].astype(bool)
+    amt_full = panel_data["amount"].astype(np.float64)
+    adv_20d = rolling_mean(np.where(traded & np.isfinite(amt_full), amt_full, np.nan), 20, min_p=5)
+    exec_adv_lag = ts_shift(adv_20d, 1)
+    if exec_adv_lag.shape[0] > 0:
+        exec_adv_lag[0] = adv_20d[0]
+
+    sim_out = simulate_adaptive_equal_weight_backtest(
+        open_eval=open_p[eval_mask],
+        close_eval=close_p[eval_mask],
+        traded_eval=traded[eval_mask],
+        amount_eval=amt_full[eval_mask],
+        vol20_eval=vol_20[eval_mask],
+        limit_up_open_eval=univ_limits[2][eval_mask],
+        limit_down_open_eval=univ_limits[3][eval_mask],
+        score_eval=sc_smooth[eval_mask],
+        entry_eval=tradable_univ[eval_mask],
+        adv20_eval=adv_20d[eval_mask],
+        regime_scale_eval=regime_budget[eval_mask],
+        sh_ret_eval=sh_ret_eval,
+        sw_l1=sw_l1,
+        is_star=is_star,
+        initial_capital=cfg.initial_capital,
+        min_k=cfg.adaptive_min_k,
+        max_k=cfg.adaptive_max_k,
+        adv_cap_pct=cfg.adaptive_adv_cap_pct,
+        stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
+        hold_adv_relax=cfg.adaptive_hold_adv_relax,
+        sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
+        min_hold_days=cfg.min_hold_days,
+        max_ind_weight=cfg.max_ind_weight,
+        ema_span=cfg.adaptive_ema_span,
+        max_daily_k_step=cfg.adaptive_max_daily_k_step,
+        rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
+        enforce_star_200_lot=cfg.enforce_star_200_lot,
+        max_adv_pct=cfg.max_adv_pct,
+        commission_bps=cfg.commission_bps,
+        slippage_bps=cfg.slippage_bps,
+        stamp_duty_bps=cfg.stamp_duty_bps,
+        shield_cost_bps=cfg.effective_shield_cost_bps,
+        impact_coeff=cfg.impact_coeff,
+        open_window_adv_frac=cfg.open_window_adv_frac,
+        exec_adv_eval=exec_adv_lag[eval_mask] if cfg.use_lagged_exec_adv else None,
+        raw_price_eval=raw_price_est[eval_mask] if (cfg.use_raw_price_proxy and raw_price_est is not None) else None,
+        sh_on_eval=sh_on_eval,
+        sh_intra_eval=sh_intra_eval,
+        sync_held_age_to_executed=True,
+        trading_days_per_year=cfg.trading_days_per_year,
+    )
+
+    eval_dates = all_dates[eval_mask]
+    tot_ser = pd.Series(sim_out["tot_ret"], index=eval_dates)
+    eq_ser = pd.Series(sim_out["eq_ret"], index=eval_dates)
+    is_cutoff = pd.Timestamp(ensure_utc(cfg.is_end))
+    is_slice = np.asarray(eval_dates <= is_cutoff, dtype=bool)
+    post_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
+
+    out: dict[str, Any] = {
+        "metrics_full": compute_perf_summary(tot_ser, cfg.trading_days_per_year),
+        "metrics_is": compute_perf_summary(tot_ser.iloc[is_slice], cfg.trading_days_per_year) if np.any(is_slice) else {},
+        "metrics_post2022": compute_perf_summary(tot_ser.iloc[post_slice], cfg.trading_days_per_year) if np.any(post_slice) else {},
+        "metrics_equity_only": compute_perf_summary(eq_ser, cfg.trading_days_per_year),
+        "annual_turnover": round(float(sim_out["ann_to"]), 2),
+        "yearly_returns": {str(k): float(v) for k, v in compute_yearly_returns(tot_ser).items()},
+    }
+
+    if delisted_start_col is not None:
+        w_eval = sim_out["equity_weights"]
+        n_del = len(symbols) - delisted_start_col
+        w_del = w_eval[:, delisted_start_col:]
+        traded_del = panel_data["traded"][eval_mask, delisted_start_col:].astype(bool)
+        ret_del = panel_data["returns"][eval_mask, delisted_start_col:].astype(np.float64)
+        ever_bought_cols = np.flatnonzero((w_del > 1e-4).any(axis=0))
+
+        haircut_ser = tot_ser.copy()
+        bought_records: list[dict[str, Any]] = []
+        trapped_events = 0
+        for rel_j in ever_bought_cols:
+            sym = symbols[delisted_start_col + int(rel_j)]
+            held_ts = np.flatnonzero(w_del[:, rel_j] > 1e-4)
+            tr_ts = np.flatnonzero(traded_del[:, rel_j])
+            last_trade_t = int(tr_ts[-1]) if len(tr_ts) else -1
+            last_held_t = int(held_ts[-1])
+            days_before_delist = last_trade_t - last_held_t if last_trade_t >= 0 else 999
+            is_trapped = days_before_delist <= 15
+            if is_trapped:
+                trapped_events += 1
+                pen = float(w_del[last_held_t, rel_j]) * 0.50
+                haircut_ser.iloc[last_held_t] = float(haircut_ser.iloc[last_held_t]) - pen
+            next_r = np.where(
+                held_ts + 1 < len(eval_dates),
+                ret_del[np.minimum(held_ts + 1, len(eval_dates) - 1), rel_j],
+                0.0,
+            )
+            next_r = np.where(np.isfinite(next_r), next_r, 0.0)
+            cum_stock_ret = float(np.prod(1.0 + next_r) - 1.0)
+            bought_records.append(
+                {
+                    "symbol": sym,
+                    "days_held": int(len(held_ts)),
+                    "first_held": str(eval_dates[held_ts[0]].date()),
+                    "last_held": str(eval_dates[last_held_t].date()),
+                    "last_traded_date": str(eval_dates[last_trade_t].date()) if last_trade_t >= 0 else "N/A",
+                    "days_before_delist": int(days_before_delist),
+                    "trapped_near_delist": is_trapped,
+                    "approx_cum_ret_pct": round(cum_stock_ret * 100.0, 2),
+                }
+            )
+        out["delisted_diagnostics"] = {
+            "total_delisted_added": n_del,
+            "delisted_ever_bought_count": len(bought_records),
+            "delisted_trapped_within_15d_of_delist": trapped_events,
+            "total_delisted_stock_days_held": int(np.sum(w_del > 1e-4)),
+            "total_portfolio_stock_days_held": int(np.sum(w_eval > 1e-4)),
+            "delisted_share_of_holding_days_pct": round(
+                100.0 * float(np.sum(w_del > 1e-4)) / max(float(np.sum(w_eval > 1e-4)), 1.0), 3
+            ),
+            "metrics_with_extra_50pct_trap_haircut_full": compute_perf_summary(haircut_ser, cfg.trading_days_per_year),
+            "metrics_with_extra_50pct_trap_haircut_post2022": (
+                compute_perf_summary(haircut_ser.iloc[post_slice], cfg.trading_days_per_year) if np.any(post_slice) else {}
+            ),
+            "bought_delisted_stocks": bought_records,
+        }
+    return out
+
+
 def _load_aug_work(work_dir: Path) -> tuple[Any, np.ndarray, dict[int, np.ndarray], np.ndarray, pd.DatetimeIndex]:
     from myquant.equities.features import EXTENDED_SMALLCAP_FEATURE_NAMES, PackedFeatureMatrix
 
@@ -765,34 +924,46 @@ def _load_aug_work(work_dir: Path) -> tuple[Any, np.ndarray, dict[int, np.ndarra
 
 def main() -> None:
     from myquant.core.utils import ensure_utc
+    from myquant.equities.config import DEFAULT_EQUITY_DATA_DIR, DEFAULT_MACRO_ETF_DIR
     from myquant.equities.features import build_packed_smallcap_features, rolling_mean
     from myquant.equities.macro_shield import (
         build_macro_shield,
+        build_macro_shield_aligned,
         compute_bear_regime,
+        compute_bear_regime_for_config,
         compute_liquidity_regime_signals,
     )
     from myquant.equities.models import (
         build_beta_ind_residual_target,
         build_open_to_open_target,
+        build_training_targets,
         combine_asymmetric_classifier_horizons,
         combine_gbdt_horizons,
         probit_rank_score,
         run_walkforward_asym_binary_gbdt,
         run_walkforward_gbdt,
+        train_smallcap_ml_ensemble,
     )
     from myquant.equities.strategy import build_buffered_topk_weights
     from myquant.equities.universe import build_causal_liquid_universe
 
     parser = argparse.ArgumentParser(description="Run zero-cost delisted-stock survivorship-bias audit.")
+    parser.add_argument("--equity-data-dir", type=Path, default=DEFAULT_EQUITY_DATA_DIR)
+    parser.add_argument("--etf-dir", type=Path, default=DEFAULT_MACRO_ETF_DIR)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     parser.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_PATH)
     parser.add_argument("--max-workers", type=int, default=12)
     parser.add_argument("--n-seeds", type=int, default=2)
     parser.add_argument("--refit-months", type=int, default=2)
     parser.add_argument(
+        "--parsimonious",
+        action="store_true",
+        help="Use low-DOF parsimonious_production config for `full_right_tail` audit.",
+    )
+    parser.add_argument(
         "--step",
-        choices=("prepare", "aug_features", "aug_m1", "aug_m2", "aug_m3_a", "aug_m3_b", "aug_m3_eval"),
-        required=True,
+        choices=("prepare", "full_right_tail", "aug_features", "aug_m1", "aug_m2", "aug_m3_a", "aug_m3_b", "aug_m3_eval"),
+        default="full_right_tail",
     )
     args = parser.parse_args()
 
@@ -805,16 +976,23 @@ def main() -> None:
     print("=" * 95)
     print(
         f"MYQUANT ZERO-COST SURVIVORSHIP-BIAS AUDIT "
-        f"(step={args.step}, num_threads={n_threads}, n_seeds={args.n_seeds}, refit_months={args.refit_months})"
+        f"(step={args.step}, parsimonious={args.parsimonious}, num_threads={n_threads}, "
+        f"n_seeds={args.n_seeds}, refit_months={args.refit_months})"
     )
     print("=" * 95)
 
-    if args.step == "prepare":
-        cfg_base = SmallCapMLConfig(num_threads=n_threads, n_seeds=args.n_seeds, refit_months=args.refit_months)
+    def _run_prepare() -> dict[str, Any]:
+        cfg_base = SmallCapMLConfig(
+            equity_data_dir=args.equity_data_dir,
+            macro_etf_dir=args.etf_dir,
+            num_threads=n_threads,
+            n_seeds=args.n_seeds,
+            refit_months=args.refit_months,
+        )
         panel_data, hetero_data, hetero_extra_data, dates = load_equity_research_data(cfg_base)
         active_syms = set(str(s) for s in panel_data["symbols"])
-        n_orig = len(active_syms)
-        print(f"Loaded production panel: {len(dates)} days x {n_orig} active symbols.", flush=True)
+        n_orig_loc = len(active_syms)
+        print(f"Loaded production panel: {len(dates)} days x {n_orig_loc} active symbols.", flush=True)
 
         meta_df, pit_df = discover_delisted_a_shares(active_syms, args.cache_dir)
         delist_ohlcv = fetch_delisted_ohlcv(meta_df["symbol"].tolist(), args.cache_dir, max_workers=args.max_workers)
@@ -836,24 +1014,211 @@ def main() -> None:
         del aug_extra
         gc.collect()
 
-        manifest = {
-            "active_symbols": n_orig,
+        man = {
+            "active_symbols": n_orig_loc,
             "delisted_discovered": len(meta_df),
             "delisted_with_valid_history": len(valid_del),
             "valid_delisted_symbols": valid_del,
         }
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest_path.write_text(json.dumps(man, indent=2, ensure_ascii=False), encoding="utf-8")
         print(
-            f"Prepared augmented dataset: {n_orig} active + {len(valid_del)} delisted "
-            f"= {n_orig + len(valid_del)} total symbols ({time.perf_counter() - t0:.1f}s)",
+            f"Prepared augmented dataset: {n_orig_loc} active + {len(valid_del)} delisted "
+            f"= {n_orig_loc + len(valid_del)} total symbols ({time.perf_counter() - t0:.1f}s)",
             flush=True,
         )
+        return man
+
+    if args.step == "prepare":
+        _run_prepare()
+        return
+
+    if args.step == "full_right_tail":
+        if not manifest_path.exists() or not (aug_dir / "research_panel_2018_2026.npz").exists():
+            manifest = _run_prepare()
+        else:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        n_orig = int(manifest["active_symbols"])
+        cfg_kw: dict[str, object] = dict(
+            equity_data_dir=aug_dir,
+            macro_etf_dir=args.etf_dir,
+            num_threads=n_threads,
+            n_seeds=args.n_seeds,
+            refit_months=args.refit_months,
+        )
+        cfg_rt = (
+            SmallCapMLConfig.parsimonious_production(**cfg_kw)
+            if args.parsimonious
+            else SmallCapMLConfig(**cfg_kw)  # type: ignore[arg-type]
+        )
+
+        panel_data, hetero_data, hetero_extra_data, all_dates = load_equity_research_data(cfg_rt)
+        eval_mask = np.asarray(all_dates >= pd.Timestamp(ensure_utc(cfg_rt.eval_start)), dtype=bool)
+        sw_l1 = panel_data["sw_l1"]
+        uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
+        n_ind = len(uniq_ind)
+
+        univ = build_causal_liquid_universe(panel_data, hetero_data, hetero_extra_data, all_dates, cfg_rt)
+        del_tr = panel_data["traded"][eval_mask, n_orig:].astype(bool)
+        del_base = univ.base_liquid[eval_mask, n_orig:]
+        del_sc = univ.smallcap_pool[eval_mask, n_orig:]
+        del_trad = univ.tradable_universe[eval_mask, n_orig:]
+        filter_audit = {
+            "delisted_total": int(del_tr.shape[1]),
+            "delisted_traded_stock_days": int(del_tr.sum()),
+            "delisted_passed_base_liquid_days": int(del_base.sum()),
+            "delisted_passed_smallcap_pool_days": int(del_sc.sum()),
+            "delisted_passed_tradable_days": int(del_trad.sum()),
+            "delisted_blocked_by_causal_filters_pct": round(
+                100.0 * (1.0 - float(del_trad.sum()) / max(float(del_tr.sum()), 1.0)), 2
+            ),
+            "delisted_ever_in_tradable_count": int(del_trad.any(axis=0).sum()),
+        }
+        print("  [FILTER AUDIT]", json.dumps(filter_audit, ensure_ascii=False), flush=True)
+
+        X_packed = build_packed_smallcap_features(
+            panel_data,
+            hetero_data,
+            hetero_extra_data,
+            univ.base_liquid,
+            univ.smallcap_pool,
+            univ.pv_mv,
+            feature_set=cfg_rt.feature_set,
+        )
+        del hetero_data, hetero_extra_data
+        gc.collect()
+
+        open_p = panel_data["open"].astype(np.float64)
+        close_p = panel_data["close"].astype(np.float64)
+        ret = panel_data["returns"].astype(np.float64)
+        traded = panel_data["traded"].astype(bool)
+
+        _, train_tgts = build_training_targets(
+            open_p,
+            ret,
+            traded,
+            univ.limit_up_open,
+            univ.smallcap_pool,
+            ind_codes,
+            n_ind,
+            cfg_rt,
+            limit_down_open=univ.limit_down_open,
+        )
+        scores = train_smallcap_ml_ensemble(
+            X_packed,
+            univ.smallcap_pool,
+            train_tgts,
+            univ.vol_20,
+            all_dates,
+            cfg_rt,
+            predict_start_idx=0,
+            verbose=True,
+        )
+        sc_ens = scores["probit_ensemble"]
+        sc_smooth = rolling_mean(sc_ens, cfg_rt.score_smooth_days, min_p=1) if cfg_rt.score_smooth_days > 1 else sc_ens
+        del X_packed, train_tgts, scores, sc_ens
+        gc.collect()
+
+        in_bear = compute_bear_regime_for_config(
+            close_p, ret, traded, univ.base_liquid, univ.mv_rank, univ.limit_down, cfg_rt
+        )
+        bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+            len(all_dates),
+            mode=cfg_rt.liquidity_regime_mode,
+            margin_balance=panel_data.get("margin_balance"),
+            margin_buy=panel_data.get("margin_buy"),
+            amount=panel_data.get("amount"),
+            traded=traded,
+            z_window=cfg_rt.liquidity_z_window,
+            ignite_z=cfg_rt.liquidity_ignite_z,
+            market_amount_ignite_z=cfg_rt.market_amount_ignite_z,
+            capitulation_margin_chg20=cfg_rt.liquidity_capitulation_margin_chg20,
+            capitulation_rebound_z=cfg_rt.liquidity_capitulation_rebound_z,
+            frozen_z=cfg_rt.liquidity_frozen_z,
+            frozen_confirm_days=cfg_rt.liquidity_frozen_confirm_days,
+        )
+        is_april = np.asarray(all_dates.month == 4, dtype=bool)
+        eff_bear = in_bear & (~bear_fast_exit)
+        regime_budget = np.ones(len(all_dates), dtype=np.float64)
+        regime_budget = np.where(frozen_liq, float(cfg_rt.liquidity_frozen_scale), regime_budget)
+        regime_budget = np.where(is_april, float(cfg_rt.april_scale), regime_budget)
+        regime_budget = np.where(eff_bear, 0.0, regime_budget)
+
+        sh_cc, sh_on, sh_intra, _, _ = build_macro_shield_aligned(all_dates, cfg_rt)
+        univ_limits = (univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open)
+
+        print("\n[EVAL 1/2] Survivorship-Free adaptive_equal_weight (active + delisted)...", flush=True)
+        res_aug = _eval_adaptive_survivorship(
+            sc_smooth,
+            panel_data,
+            all_dates,
+            eval_mask,
+            univ.tradable_universe,
+            univ.vol_20,
+            univ.raw_price_est,
+            univ_limits,
+            regime_budget,
+            sh_cc[eval_mask],
+            sh_on[eval_mask],
+            sh_intra[eval_mask],
+            cfg_rt,
+            delisted_start_col=n_orig,
+        )
+
+        print("[EVAL 2/2] Active-Only Counterfactual (same models, masking delisted)...", flush=True)
+        trad_active_only = univ.tradable_universe.copy()
+        trad_active_only[:, n_orig:] = False
+        res_active_cf = _eval_adaptive_survivorship(
+            sc_smooth,
+            panel_data,
+            all_dates,
+            eval_mask,
+            trad_active_only,
+            univ.vol_20,
+            univ.raw_price_est,
+            univ_limits,
+            regime_budget,
+            sh_cc[eval_mask],
+            sh_on[eval_mask],
+            sh_intra[eval_mask],
+            cfg_rt,
+            delisted_start_col=None,
+        )
+
+        full_delta = round(res_aug["metrics_full"]["CAGR(%)"] - res_active_cf["metrics_full"]["CAGR(%)"], 2)
+        post_delta = (
+            round(res_aug["metrics_post2022"]["CAGR(%)"] - res_active_cf["metrics_post2022"]["CAGR(%)"], 2)
+            if (res_aug["metrics_post2022"] and res_active_cf["metrics_post2022"])
+            else 0.0
+        )
+        report_rt = {
+            "mode": "parsimonious_production" if args.parsimonious else "right_tail_extratrees_adaptive_ew",
+            "active_symbols": n_orig,
+            "delisted_discovered": manifest["delisted_discovered"],
+            "delisted_with_valid_history": manifest["delisted_with_valid_history"],
+            "delisted_filter_audit": filter_audit,
+            "active_only_counterfactual": res_active_cf,
+            "survivorship_free": res_aug,
+            "cagr_delta_vs_counterfactual_full_pct": full_delta,
+            "cagr_delta_vs_counterfactual_post2022_pct": post_delta,
+            "elapsed_sec": round(time.perf_counter() - t0, 1),
+        }
+        args.report_out.parent.mkdir(parents=True, exist_ok=True)
+        args.report_out.write_text(json.dumps(report_rt, indent=2, ensure_ascii=False), encoding="utf-8")
+        print("=" * 95)
+        print(f"SURVIVORSHIP-FREE FULL     : {res_aug['metrics_full']}")
+        print(f"SURVIVORSHIP-FREE POST2022 : {res_aug['metrics_post2022']}")
+        print(f"ACTIVE-ONLY CF FULL        : {res_active_cf['metrics_full']}")
+        print(f"ACTIVE-ONLY CF POST2022    : {res_active_cf['metrics_post2022']}")
+        print(f"CAGR DELTA (FULL / POST22) : {full_delta:+.2f}% / {post_delta:+.2f}%")
+        print(f"Full report saved -> {args.report_out}")
+        print("=" * 95)
         return
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     n_orig = int(manifest["active_symbols"])
-    cfg = SmallCapMLConfig(
+    cfg = SmallCapMLConfig.legacy_lowvol_baseline(
         equity_data_dir=aug_dir,
+        macro_etf_dir=args.etf_dir,
         num_threads=n_threads,
         n_seeds=args.n_seeds,
         refit_months=args.refit_months,
@@ -878,7 +1243,6 @@ def main() -> None:
         with np.load(cfg.hetero_path, allow_pickle=True) as zh1, np.load(cfg.hetero_extra_path, allow_pickle=True) as zh2:
             univ = build_causal_liquid_universe(panel_data, zh1, zh2, all_dates, cfg)
             eval_mask = np.asarray(all_dates >= pd.Timestamp(ensure_utc(cfg.eval_start)), dtype=bool)
-            # Delisted filter penetration summary
             del_tr = panel_data["traded"][eval_mask, n_orig:].astype(bool)
             del_base = univ.base_liquid[eval_mask, n_orig:]
             del_sc = univ.smallcap_pool[eval_mask, n_orig:]
@@ -1085,8 +1449,7 @@ def main() -> None:
         sh_ret_all, _, _ = build_macro_shield(all_dates, cfg)
         sh_ret_eval = sh_ret_all[eval_mask]
 
-        # 1. Survivorship-Free (All 5,580 active + 244 delisted SH/SZ A-shares)
-        print("\n[EVAL 1/2] Simulating Survivorship-Free Portfolio (5,580 active + 244 delisted)...", flush=True)
+        print("\n[EVAL 1/2] Simulating Legacy Survivorship-Free Portfolio (active + delisted)...", flush=True)
         w_topk_full = build_buffered_topk_weights(
             sc_smooth, tradable_univ, sw_l1,
             top_k=cfg.top_k, sell_buffer_k=cfg.sell_buffer_k, max_ind_weight=cfg.max_ind_weight,
@@ -1098,8 +1461,7 @@ def main() -> None:
             delisted_start_col=n_orig,
         )
 
-        # 2. Active-Only Counterfactual (same models, masking out the 244 delisted stocks)
-        print("[EVAL 2/2] Simulating Active-Only Counterfactual (masking out 244 delisted stocks)...", flush=True)
+        print("[EVAL 2/2] Simulating Legacy Active-Only Counterfactual (masking delisted)...", flush=True)
         trad_active_only = tradable_univ.copy()
         trad_active_only[:, n_orig:] = False
         w_topk_active = build_buffered_topk_weights(
@@ -1114,44 +1476,27 @@ def main() -> None:
         )
 
         filter_audit = json.loads((work_dir / "delisted_filter_audit.json").read_text(encoding="utf-8"))
-        full_delta_cf = round(res_aug["metrics_full"]["CAGR%"] - res_active_cf["metrics_full"]["CAGR%"], 2)
-        oos_delta_cf = round(res_aug["metrics_oos"]["CAGR%"] - res_active_cf["metrics_oos"]["CAGR%"], 2)
+        full_delta_cf = round(res_aug["metrics_full"]["CAGR(%)"] - res_active_cf["metrics_full"]["CAGR(%)"], 2)
+        oos_delta_cf = round(res_aug["metrics_oos"]["CAGR(%)"] - res_active_cf["metrics_oos"]["CAGR(%)"], 2)
         report = {
+            "mode": "legacy_lowvol_three_tree_buffered_topk",
             "active_symbols": n_orig,
             "delisted_discovered": manifest["delisted_discovered"],
             "delisted_with_valid_history": manifest["delisted_with_valid_history"],
             "delisted_filter_audit": filter_audit,
-            "official_production_reference": {
-                "note": "Exact SmallCapMLConfig baseline on active-only 5,580 stocks (2018-01..2026-11)",
-                "full_cagr_pct": 43.42,
-                "full_sharpe": 1.89,
-                "full_mdd_pct": -16.22,
-                "oos_cagr_pct": 42.38,
-                "oos_sharpe": 1.77,
-                "oos_mdd_pct": -12.41,
-            },
             "active_only_counterfactual": res_active_cf,
             "survivorship_free": res_aug,
             "cagr_delta_vs_counterfactual_full_pct": full_delta_cf,
-            "cagr_delta_vs_counterfactual_oos_pct": oos_delta_cf,
-            "cagr_delta_vs_official_ref_full_pct": round(res_aug["metrics_full"]["CAGR%"] - 43.42, 2),
-            "cagr_delta_vs_official_ref_oos_pct": round(res_aug["metrics_oos"]["CAGR%"] - 42.38, 2),
+            "cagr_delta_vs_counterfactual_post2022_pct": oos_delta_cf,
             "elapsed_sec": round(time.perf_counter() - t0, 1),
         }
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
         args.report_out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         print("=" * 95)
         print(f"SURVIVORSHIP-FREE FULL : {res_aug['metrics_full']}")
-        print(f"SURVIVORSHIP-FREE OOS  : {res_aug['metrics_oos']}")
+        print(f"SURVIVORSHIP-FREE POST : {res_aug['metrics_oos']}")
         print(f"ACTIVE-ONLY CF FULL    : {res_active_cf['metrics_full']}")
-        print(f"ACTIVE-ONLY CF OOS     : {res_active_cf['metrics_oos']}")
-        print(
-            "DELISTED DIAGNOSTICS   :",
-            json.dumps(
-                {k: v for k, v in res_aug["delisted_diagnostics"].items() if k != "bought_delisted_stocks"},
-                ensure_ascii=False,
-            ),
-        )
+        print(f"ACTIVE-ONLY CF POST    : {res_active_cf['metrics_oos']}")
         print(f"Full report saved -> {args.report_out}")
         print("=" * 95)
 

@@ -101,8 +101,11 @@ SMALLCAP_FEATURE_NAMES: list[str] = (
     + FUNDAMENTAL_ACCEL_FEATURES
 )
 
+# Excluded from production because dividing unadjusted `pit_bvps` by backward-adjusted
+# `qfq` close leaks future split/dividend factors into historical training features.
+LEGACY_LEAKY_PIT_BP_FEATURE: str = "pit_bp_calc"
+
 EXTENDED_REALWORLD_FEATURES: list[str] = [
-    "pit_bp_calc",
     "ind_rel_val_bp",
     "ind_rel_val_sp",
     "ind_rel_val_ep",
@@ -666,6 +669,7 @@ def _populate_smallcap_features(
     pv_mv: np.ndarray,
     *,
     feature_set: str = "core",
+    include_legacy_pit_bp_calc: bool = False,
 ) -> None:
     """Compute staged causal features and invoke `write_col(col_idx, arr2d, rank_cs=...)`."""
     n_t, n_s = base_mask.shape
@@ -731,9 +735,12 @@ def _populate_smallcap_features(
     if feature_set == "core":
         return
 
-    # Stage 5: 21 validated real-world features (within-industry ranks, PIT B/P, QoQ growth,
+    # Stage 5: 20 validated qfq-invariant real-world features (within-industry ranks, QoQ growth,
     # contrarian Dragon-Tiger mania, IPO age, turnover spikes, and amount stability)
-    ext_idx = {fn: 64 + j for j, fn in enumerate(EXTENDED_REALWORLD_FEATURES)}
+    ext_list = list(EXTENDED_REALWORLD_FEATURES)
+    if include_legacy_pit_bp_calc:
+        ext_list.append(LEGACY_LEAKY_PIT_BP_FEATURE)
+    ext_idx = {fn: 64 + j for j, fn in enumerate(ext_list)}
     sw_l1 = panel_data["sw_l1"]
     uniq_ind, ind_codes = np.unique(np.where(sw_l1 == "", "_OTHER", sw_l1), return_inverse=True)
     n_ind = len(uniq_ind)
@@ -831,11 +838,12 @@ def _populate_smallcap_features(
         _put_ext("neg_lhb_total_heat_20d", np.full((n_t, n_s), np.nan, dtype=np.float64), rank_cs=False)
     del lhb_i20, lhb_hm20
 
-    close_p = panel_data["close"].astype(np.float64)
-    bvps = _opt_arr(hetero_extra_data, "pit_bvps")
-    pit_bp = np.where((bvps > 0.0) & (close_p > 0.0), bvps / np.where(close_p > 0.0, close_p, 1.0), np.nan)
-    _put_ext("pit_bp_calc", pit_bp, rank_cs=True)
-    del close_p, bvps, pit_bp
+    if include_legacy_pit_bp_calc:
+        close_p = panel_data["close"].astype(np.float64)
+        bvps = _opt_arr(hetero_extra_data, "pit_bvps")
+        pit_bp = np.where((bvps > 0.0) & (close_p > 0.0), bvps / np.where(close_p > 0.0, close_p, 1.0), np.nan)
+        _put_ext(LEGACY_LEAKY_PIT_BP_FEATURE, pit_bp, rank_cs=True)
+        del close_p, bvps, pit_bp
 
     cash_conv = _opt_arr(hetero_extra_data, "pit_cash_conv")
     _put_ext("pit_cash_conv", cash_conv, rank_cs=True)
@@ -856,15 +864,19 @@ def build_smallcap_feature_tensor(
     pv_mv: np.ndarray,
     *,
     feature_set: str = "core",
+    include_legacy_pit_bp_calc: bool = False,
 ) -> np.ndarray:
     """Build dense float32 `(T, N, F)` causal feature tensor ranked inside `sc40_mask`.
 
-    Supports `feature_set="core"` (64 features) and `feature_set="extended"` (85 features).
+    Supports `feature_set="core"` (64 features) and `feature_set="extended"` (84 qfq-invariant
+    features by default, or 85 only when `include_legacy_pit_bp_calc=True` for leakage audits).
     """
     if feature_set not in ("core", "extended"):
         raise ValueError(f"Unsupported feature_set: {feature_set}")
     n_t, n_s = base_mask.shape
-    names = EXTENDED_SMALLCAP_FEATURE_NAMES if feature_set == "extended" else SMALLCAP_FEATURE_NAMES
+    names = list(EXTENDED_SMALLCAP_FEATURE_NAMES if feature_set == "extended" else SMALLCAP_FEATURE_NAMES)
+    if feature_set == "extended" and include_legacy_pit_bp_calc:
+        names.append(LEGACY_LEAKY_PIT_BP_FEATURE)
     X = np.empty((n_t, n_s, len(names)), dtype=np.float32)
 
     def _write_dense(col_idx: int, arr2d: np.ndarray, *, rank_cs: bool = True) -> None:
@@ -882,6 +894,7 @@ def build_smallcap_feature_tensor(
         sc40_mask,
         pv_mv,
         feature_set=feature_set,
+        include_legacy_pit_bp_calc=include_legacy_pit_bp_calc,
     )
     return X
 
@@ -895,11 +908,15 @@ def build_packed_smallcap_features(
     pv_mv: np.ndarray,
     *,
     feature_set: str = "extended",
+    include_legacy_pit_bp_calc: bool = False,
 ) -> PackedFeatureMatrix:
     """Build low-RAM packed float32 feature matrix storing only active `sc40_mask` rows."""
     if feature_set not in ("core", "extended"):
         raise ValueError(f"Unsupported feature_set: {feature_set}")
-    names = tuple(EXTENDED_SMALLCAP_FEATURE_NAMES if feature_set == "extended" else SMALLCAP_FEATURE_NAMES)
+    name_list = list(EXTENDED_SMALLCAP_FEATURE_NAMES if feature_set == "extended" else SMALLCAP_FEATURE_NAMES)
+    if feature_set == "extended" and include_legacy_pit_bp_calc:
+        name_list.append(LEGACY_LEAKY_PIT_BP_FEATURE)
+    names = tuple(name_list)
     n_t = sc40_mask.shape[0]
     row_t, col_s = np.nonzero(sc40_mask)
     counts = np.sum(sc40_mask, axis=1, dtype=np.int64)
@@ -939,6 +956,7 @@ def build_packed_smallcap_features(
         sc40_mask,
         pv_mv,
         feature_set=feature_set,
+        include_legacy_pit_bp_calc=include_legacy_pit_bp_calc,
     )
     return PackedFeatureMatrix(
         values=values,

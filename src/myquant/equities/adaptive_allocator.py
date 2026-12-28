@@ -483,9 +483,38 @@ def apply_a_share_board_execution_constraints(
     rebalance_buffer: float,
     max_adv_pct: float = 0.05,
     enforce_star_200_lot: bool = True,
+    raw_px: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int, int]:
-    """Apply realistic A-share execution constraints including STAR 200-share minimum lot rules."""
+    """Apply realistic A-share execution constraints including STAR 200-share minimum lot rules.
+
+    When `raw_px` (unadjusted CNY/share) is provided, board-lot quantization (100 shares Main/ChiNext,
+    200 shares STAR) is performed in real-share space while returning continuous split-adjusted units,
+    making execution 100% invariant to backward `qfq` price rescaling.
+    """
     target = raw_target_units.copy()
+
+    # Scale factor converting continuous qfq units to real-CNY shares: real_shares = qfq_units / lot_scale
+    if raw_px is not None:
+        valid_scale = np.isfinite(raw_px) & (raw_px > 0.0) & np.isfinite(exec_px) & (exec_px > 0.0)
+        lot_scale = np.where(
+            valid_scale,
+            np.clip(
+                np.where(valid_scale, raw_px, 1.0) / np.where(valid_scale, exec_px, 1.0),
+                0.01,
+                1000.0,
+            ),
+            1.0,
+        )
+    else:
+        lot_scale = np.ones_like(exec_px, dtype=np.float64)
+
+    def _round_non_star(qfq_delta: np.ndarray) -> np.ndarray:
+        real_d = qfq_delta / lot_scale
+        return np.floor(real_d / 100.0) * 100.0 * lot_scale
+
+    def _round_star(qfq_delta: np.ndarray) -> np.ndarray:
+        real_d = np.floor(qfq_delta / lot_scale)
+        return np.where(real_d >= 200.0, real_d, 0.0) * lot_scale
 
     # 1. Dynamic no-trade rebalance buffer
     if rebalance_buffer > 0.0 and capital_ref > 0.0:
@@ -502,30 +531,26 @@ def apply_a_share_board_execution_constraints(
         non_star = ~is_star
         buy_ns = is_buy & non_star
         if np.any(buy_ns):
-            target = np.where(buy_ns, prev_units + np.floor((target - prev_units) / 100.0) * 100.0, target)
+            target = np.where(buy_ns, prev_units + _round_non_star(target - prev_units), target)
         psell_ns = is_partial_sell & non_star
         if np.any(psell_ns):
-            target = np.where(psell_ns, prev_units - np.floor((prev_units - target) / 100.0) * 100.0, target)
+            target = np.where(psell_ns, prev_units - _round_non_star(prev_units - target), target)
 
         buy_st = is_buy & is_star
         if np.any(buy_st):
-            buy_delta = np.floor(target - prev_units)
-            legal_buy = np.where(buy_delta >= 200.0, buy_delta, 0.0)
-            target = np.where(buy_st, prev_units + legal_buy, target)
+            target = np.where(buy_st, prev_units + _round_star(target - prev_units), target)
         psell_st = is_partial_sell & is_star
         if np.any(psell_st):
-            sell_delta = np.floor(prev_units - target)
-            legal_sell = np.where(sell_delta >= 200.0, sell_delta, 0.0)
-            target = np.where(psell_st, prev_units - legal_sell, target)
+            target = np.where(psell_st, prev_units - _round_star(prev_units - target), target)
     else:
         is_buy = (target > prev_units) & (target > 0.0)
         is_partial_sell = (target < prev_units) & (target > 0.0)
         if np.any(is_buy):
-            target = np.where(is_buy, prev_units + np.floor((target - prev_units) / 100.0) * 100.0, target)
+            target = np.where(is_buy, prev_units + _round_non_star(target - prev_units), target)
         if np.any(is_partial_sell):
-            target = np.where(is_partial_sell, prev_units - np.floor((prev_units - target) / 100.0) * 100.0, target)
+            target = np.where(is_partial_sell, prev_units - _round_non_star(prev_units - target), target)
 
-    # 3. ADV capacity cap (5% daily turnover) + track exact clipping count
+    # 3. ADV capacity cap + track exact clipping count
     desired_delta_notional = np.abs(target - prev_units) * exec_px
     sig_mask = (desired_delta_notional > 1000.0) & np.isfinite(amount_t) & (amount_t > 0.0)
     n_sig_orders = int(np.sum(sig_mask))
@@ -536,17 +561,20 @@ def apply_a_share_board_execution_constraints(
     valid_px = exec_px > 0.0
     max_delta_raw = np.where(valid_px, max_notional / np.where(valid_px, exec_px, 1.0), 0.0)
     if enforce_star_200_lot:
-        max_delta_ns = np.floor(max_delta_raw / 100.0) * 100.0
-        max_delta_st = np.where(max_delta_raw >= 200.0, np.floor(max_delta_raw), 0.0)
-        max_delta = np.where(is_star, max_delta_st, max_delta_ns)
+        max_delta = np.where(is_star, _round_star(max_delta_raw), _round_non_star(max_delta_raw))
     else:
-        max_delta = np.floor(max_delta_raw / 100.0) * 100.0
+        max_delta = _round_non_star(max_delta_raw)
 
     delta = target - prev_units
     clipped_delta = np.clip(delta, -max_delta, max_delta)
     if enforce_star_200_lot:
+        prev_real_shares = prev_units / lot_scale
         full_exit_odd_star = (
-            is_star & (target == 0.0) & (prev_units > 0.0) & (prev_units < 200.0) & (prev_units <= max_delta_raw)
+            is_star
+            & (target == 0.0)
+            & (prev_units > 0.0)
+            & (prev_real_shares < 200.0)
+            & (prev_units <= max_delta_raw)
         )
         clipped_delta = np.where(full_exit_odd_star, -prev_units, clipped_delta)
     target = prev_units + clipped_delta
@@ -569,11 +597,9 @@ def apply_a_share_board_execution_constraints(
                 scale = avail_buy / buy_notional
                 scaled_raw = buy_delta * scale
                 if enforce_star_200_lot:
-                    scaled_ns = np.floor(scaled_raw / 100.0) * 100.0
-                    scaled_st = np.where(scaled_raw >= 200.0, np.floor(scaled_raw), 0.0)
-                    scaled_buy = np.where(is_star, scaled_st, scaled_ns)
+                    scaled_buy = np.where(is_star, _round_star(scaled_raw), _round_non_star(scaled_raw))
                 else:
-                    scaled_buy = np.floor(scaled_raw / 100.0) * 100.0
+                    scaled_buy = _round_non_star(scaled_raw)
                 target = np.where(buy_delta > 0.0, prev_units + scaled_buy, target)
 
     return target, n_sig_orders, n_clipped
@@ -614,6 +640,12 @@ def simulate_adaptive_equal_weight_backtest(
     stamp_duty_bps: float = 5.0,
     shield_cost_bps: float = 5.0,
     impact_coeff: float = 0.0,
+    open_window_adv_frac: float = 1.0,
+    exec_adv_eval: np.ndarray | None = None,
+    raw_price_eval: np.ndarray | None = None,
+    sh_on_eval: np.ndarray | None = None,
+    sh_intra_eval: np.ndarray | None = None,
+    sync_held_age_to_executed: bool = True,
     trading_days_per_year: int = 242,
 ) -> dict[str, Any]:
     """Run closed-loop daily next-open A-share simulation with live compounded NAV feedback."""
@@ -621,11 +653,15 @@ def simulate_adaptive_equal_weight_backtest(
     groups = np.where(sw_l1 == "", "_OTHER", sw_l1)
     _, ind_codes = np.unique(groups, return_inverse=True)
     star_arr = np.asarray(is_star, dtype=bool)
+    use_aligned_shield = (sh_on_eval is not None) and (sh_intra_eval is not None)
+    adv_for_exec = exec_adv_eval if exec_adv_eval is not None else amount_eval
+    adv_win_frac = max(float(open_window_adv_frac), 0.01)
 
     equity_weights = np.zeros((n_t, n_s), dtype=np.float64)
     eq_ret = np.zeros(n_t, dtype=np.float64)
     eq_lev = np.zeros(n_t, dtype=np.float64)
     eq_open_lev = np.zeros(n_t, dtype=np.float64)
+    tot_ret_aligned = np.zeros(n_t, dtype=np.float64)
     target_k_arr = np.full(n_t, int(min_k), dtype=np.int64)
     rebalance_buffer_arr = np.full(
         n_t,
@@ -645,10 +681,13 @@ def simulate_adaptive_equal_weight_backtest(
     sh_cost_rate = float(shield_cost_bps) * 1e-4
 
     state = AdaptiveEqualWeightState.create(min_k=min_k)
+    actual_held_age: dict[int, int] = {}
     pending_w = np.zeros(n_s, dtype=np.float64)
     pending_buf = compute_dynamic_rebalance_buffer(min_k, buffer_mult=rebalance_buffer_mult, min_k=min_k)
     prev_pending_lev = 0.0
     total_executed_orders = 0
+    total_sig_orders = 0
+    total_clipped_orders = 0
 
     for t in range(n_t):
         close_t = close_eval[t]
@@ -658,6 +697,7 @@ def simulate_adaptive_equal_weight_backtest(
         fallback_open = prev_close if t > 0 else safe_close_t
         fallback_open = np.where(fallback_open > 0.0, fallback_open, safe_close_t)
         safe_open_t = np.where(traded_t & np.isfinite(open_t) & (open_t > 0.0), open_t, fallback_open)
+        raw_px_t = raw_price_eval[t] if raw_price_eval is not None else None
 
         if t == 0:
             new_units = np.zeros(n_s, dtype=np.float64)
@@ -676,7 +716,7 @@ def simulate_adaptive_equal_weight_backtest(
                     (pending_w * cap_at_open) / np.where(valid_px, safe_open_t, 1.0),
                     0.0,
                 )
-                new_units, _, _ = apply_a_share_board_execution_constraints(
+                new_units, n_sig, n_clip = apply_a_share_board_execution_constraints(
                     prev_units,
                     raw_tgt_units,
                     safe_open_t,
@@ -684,12 +724,15 @@ def simulate_adaptive_equal_weight_backtest(
                     traded_t,
                     limit_up_open_eval[t],
                     limit_down_open_eval[t],
-                    amount_eval[t],
+                    adv_for_exec[t],
                     star_arr,
                     rebalance_buffer=pending_buf,
                     max_adv_pct=max_adv_pct,
                     enforce_star_200_lot=enforce_star_200_lot,
+                    raw_px=raw_px_t,
                 )
+                total_sig_orders += n_sig
+                total_clipped_orders += n_clip
             else:
                 new_units = np.zeros(n_s, dtype=np.float64)
 
@@ -707,8 +750,8 @@ def simulate_adaptive_equal_weight_backtest(
                 nz_idx = np.flatnonzero(nz_mask)
                 tr_n = abs_delta_notional[nz_idx]
                 amt_n = np.where(
-                    np.isfinite(amount_eval[t, nz_idx]) & (amount_eval[t, nz_idx] > 0.0),
-                    amount_eval[t, nz_idx],
+                    np.isfinite(adv_for_exec[t, nz_idx]) & (adv_for_exec[t, nz_idx] > 0.0),
+                    adv_for_exec[t, nz_idx],
                     20_000_000.0,
                 )
                 vol_n = np.where(
@@ -716,7 +759,7 @@ def simulate_adaptive_equal_weight_backtest(
                     np.clip(vol20_eval[t, nz_idx], 0.01, 0.09),
                     0.03,
                 )
-                part = np.clip(tr_n / amt_n, 0.0, 0.20)
+                part = np.clip(tr_n / np.maximum(amt_n * adv_win_frac, 1.0), 0.0, 0.50)
                 impact_cost = float(np.sum(tr_n * (float(impact_coeff) * vol_n * np.sqrt(part))))
 
             cost = traded_notional * one_way_fixed + sell_notional * stamp_rate + impact_cost
@@ -732,30 +775,46 @@ def simulate_adaptive_equal_weight_backtest(
 
         sh_w_t = float(np.clip(1.0 - open_lev_t, 0.0, 1.0))
         sh_turn_cost = abs(sh_w_t - prev_sh_w) * sh_cost_rate
-        tot_ret_t = eq_ret_t + sh_w_t * float(sh_ret_eval[t]) - sh_turn_cost
+        if use_aligned_shield:
+            assert sh_on_eval is not None and sh_intra_eval is not None
+            sh_contrib_t = prev_sh_w * float(sh_on_eval[t]) + sh_w_t * float(sh_intra_eval[t]) - sh_turn_cost
+        else:
+            sh_contrib_t = sh_w_t * float(sh_ret_eval[t]) - sh_turn_cost
+        tot_ret_t = eq_ret_t + sh_contrib_t
         prev_sh_w = sh_w_t
 
         eq_ret[t] = eq_ret_t
         eq_lev[t] = eq_lev_t
         eq_open_lev[t] = open_lev_t
+        tot_ret_aligned[t] = tot_ret_t
         turnover_arr[t] = (traded_notional / prev_eq_capital) if prev_eq_capital > 0.0 else 0.0
         total_nav = max(total_nav * (1.0 + tot_ret_t), 0.0)
 
         if float(np.sum(new_units)) <= 1e-6:
             prev_eq_capital = total_nav
         else:
-            shield_cash_pnl = prev_eq_capital * (sh_w_t * float(sh_ret_eval[t]) - sh_turn_cost)
+            shield_cash_pnl = prev_eq_capital * sh_contrib_t
             prev_eq_capital = max(net_eq_cap + shield_cash_pnl, 0.0)
 
         live_aum_for_signal = prev_eq_capital
+
+        if sync_held_age_to_executed:
+            held_now = np.flatnonzero(new_units > 1e-6)
+            actual_held_age = {
+                int(i): (actual_held_age[int(i)] + 1 if int(i) in actual_held_age else 1)
+                for i in held_now
+            }
+            state.held_age = dict(actual_held_age)
+
         prev_units = new_units
         prev_close = safe_close_t
+        price_for_lots = raw_px_t if raw_px_t is not None else safe_close_t
 
         pending_w, dyn_buf, cur_k = step_adaptive_equal_weight(
             state,
             score_eval[t],
             entry_eval[t],
-            safe_close_t,
+            price_for_lots,
             adv20_eval[t],
             ind_codes,
             star_arr,
@@ -773,6 +832,7 @@ def simulate_adaptive_equal_weight_backtest(
             max_daily_k_step=max_daily_k_step,
             rebalance_buffer_mult=rebalance_buffer_mult,
             enforce_star_200_lot=enforce_star_200_lot,
+            increment_hold_age=(not sync_held_age_to_executed),
         )
         equity_weights[t] = pending_w
         target_k_arr[t] = cur_k
@@ -781,15 +841,19 @@ def simulate_adaptive_equal_weight_backtest(
         pending_buf = 0.0 if abs(cur_pending_lev - prev_pending_lev) > 0.05 else dyn_buf
         prev_pending_lev = cur_pending_lev
 
-    tot_ret = overlay_idle_cash_with_etf(
-        eq_ret,
-        eq_open_lev,
-        sh_ret_eval,
-        shield_cost_bps,
-        aligned_at_open=True,
-    )
+    if use_aligned_shield:
+        tot_ret = tot_ret_aligned
+    else:
+        tot_ret = overlay_idle_cash_with_etf(
+            eq_ret,
+            eq_open_lev,
+            sh_ret_eval,
+            shield_cost_bps,
+            aligned_at_open=True,
+        )
     ann_to = float(np.mean(turnover_arr) * float(trading_days_per_year))
     orders_wk = float((total_executed_orders / max(n_t, 1)) * 5.0)
+    clip_rate = float(total_clipped_orders / max(total_sig_orders, 1))
     return {
         "equity_weights": equity_weights,
         "eq_ret": eq_ret,
@@ -800,4 +864,5 @@ def simulate_adaptive_equal_weight_backtest(
         "rebalance_buffer": rebalance_buffer_arr,
         "ann_to": ann_to,
         "orders_per_week": orders_wk,
+        "adv_clip_rate": clip_rate,
     }

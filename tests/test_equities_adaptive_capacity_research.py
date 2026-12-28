@@ -507,7 +507,7 @@ class TestAdaptiveCapacityResearchLab(unittest.TestCase):
                 et_n_rounds=10,
                 et_min_data_in_leaf=20,
             )
-            report = run_strategy_research(cfg, suite="full", output_dir=out_dir, verbose=False)
+            report = run_strategy_research(cfg, suite="decoupled_adv_gate", output_dir=out_dir, verbose=False)
             self.assertTrue(report["meta"]["decoupled_adv_gate_lab"])
             lab = report["decoupled_adv_gate_lab"]
 

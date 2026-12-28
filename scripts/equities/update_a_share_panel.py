@@ -1764,6 +1764,7 @@ def apply_yjbb_pit_overlay(
     new_dates: list[pd.Timestamp],
     *,
     skip_valuation_positions: set[int] | None = None,
+    strict_next_day: bool = True,
 ) -> int:
     """Overlay all PIT financial & valuation fields from `stock_yjbb_em` with exact historical unit parity.
 
@@ -1773,6 +1774,7 @@ def apply_yjbb_pit_overlay(
       - Decimal ratio columns: `pit_npm`, `pit_npm_chg_yoy`, `pit_cfo_to_bv`, `pit_accrual_qual`,
         `pit_cash_conv`, `pit_fresh_earn_drift`.
       - RMB / per-share columns: `pit_bvps`, `pit_ann_rev`, `pit_ann_np`.
+    When `strict_next_day=True`, reports activate strictly on trading days `d > ann_dt`.
     """
     if yjbb is None or yjbb.empty or "股票代码" not in yjbb.columns or not new_dates:
         return 0
@@ -1855,10 +1857,11 @@ def apply_yjbb_pit_overlay(
         prev_rev_yoy = float(out_hetero["pit_rev_yoy"][idx_prev, j]) if "pit_rev_yoy" in out_hetero else float("nan")
         prev_streak = float(out_extra["pit_prof_streak"][idx_prev, j]) if "pit_prof_streak" in out_extra else 0.0
 
-        is_brand_new = ann_dt >= new_dates[0]
+        brand_new_floor = (new_dates[0] - timedelta(days=1)) if strict_next_day else new_dates[0]
+        is_brand_new = ann_dt >= brand_new_floor
         hit = False
         for i, d in enumerate(new_dates):
-            if ann_dt > d:
+            if (ann_dt >= d) if strict_next_day else (ann_dt > d):
                 continue
             hit = True
             t_idx = old_t + i
@@ -1914,12 +1917,28 @@ def apply_yjbb_pit_overlay(
             # Recalibrate valuation multiples on `out_panel` directly when fresh report lands (unless skipped)
             if out_panel is not None and (skip_valuation_positions is None or i not in skip_valuation_positions):
                 c_px = float(out_panel["close"][t_idx, j]) if "close" in out_panel else float("nan")
+                raw_px_est = float("nan")
+                if "amount" in out_panel and "volume" in out_panel:
+                    a_v = float(out_panel["amount"][t_idx, j])
+                    v_v = float(out_panel["volume"][t_idx, j])
+                    if np.isfinite(a_v) and a_v > 0.0 and np.isfinite(v_v) and v_v > 0.0:
+                        cand_px = a_v / v_v
+                        if 0.05 <= cand_px <= 20_000.0:
+                            raw_px_est = cand_px
+                if not np.isfinite(raw_px_est) and "val_circ_mv" in out_panel and "outstanding_share" in out_panel:
+                    cmv_v = float(out_panel["val_circ_mv"][t_idx, j])
+                    osh_v = float(out_panel["outstanding_share"][t_idx, j])
+                    if np.isfinite(cmv_v) and cmv_v > 0.0 and np.isfinite(osh_v) and osh_v > 0.0:
+                        cand_px = cmv_v / osh_v
+                        if 0.05 <= cand_px <= 20_000.0:
+                            raw_px_est = cand_px
+                pcf_px = raw_px_est if np.isfinite(raw_px_est) else c_px
                 tot_mv = float(out_panel["val_total_mv"][t_idx, j]) if "val_total_mv" in out_panel else float("nan")
                 pe_v = float(out_panel["val_pe_ttm"][t_idx, j]) if "val_pe_ttm" in out_panel else float("nan")
                 if "val_ps" in out_panel and np.isfinite(tot_mv) and tot_mv > 0.0 and np.isfinite(ann_rev) and ann_rev > 1e4:
                     out_panel["val_ps"][t_idx, j] = np.float32(tot_mv / ann_rev)
-                if "val_pcf" in out_panel and np.isfinite(c_px) and c_px > 0.0 and np.isfinite(v_ocfps) and abs(v_ocfps * ann_factor) > 1e-4:
-                    out_panel["val_pcf"][t_idx, j] = np.float32(c_px / (v_ocfps * ann_factor))
+                if "val_pcf" in out_panel and np.isfinite(pcf_px) and pcf_px > 0.0 and np.isfinite(v_ocfps) and abs(v_ocfps * ann_factor) > 1e-4:
+                    out_panel["val_pcf"][t_idx, j] = np.float32(pcf_px / (v_ocfps * ann_factor))
                 if "val_peg" in out_panel and np.isfinite(pe_v) and pe_v > 0.0 and np.isfinite(v_np_yoy) and abs(v_np_yoy) > 1.0:
                     out_panel["val_peg"][t_idx, j] = np.float32(np.clip(pe_v / v_np_yoy, -100.0, 100.0))
         if hit:

@@ -54,10 +54,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "pool_liquidity_expansion",
             "adv_cap_sensitivity",
             "decoupled_adv_gate",
+            "credibility_audit",
             "full",
         ),
         default="full",
-        help="Research suite to execute (default: full -> Single-Pass Decoupled ADV Cap & Per-Stock Liquidity Gate Lab).",
+        help="Research suite to execute (default: full -> 7-Pillar Institutional Credibility & Anti-Overfitting Audit Lab).",
     )
     parser.add_argument(
         "--models",
