@@ -39,6 +39,23 @@ class LiveMonitorThresholds:
     weight_drift_warn_pct: float = 15.0
     trading_days_per_year: int = 242
 
+    @classmethod
+    def all_weather_defaults(cls) -> LiveMonitorThresholds:
+        """Thresholds calibrated to `SmallCapMLConfig.all_weather_production` (~15% ann vol, -23% hist MDD)."""
+        return cls(
+            expected_annual_edge=0.08,
+            expected_annual_vol=0.15,
+            cusum_drift_sigma=0.25,
+            cusum_warn_sigma=3.0,
+            cusum_alarm_sigma=4.5,
+            drawdown_warn_pct=-15.0,
+            drawdown_alarm_pct=-22.0,
+            slippage_warn_bps=25.0,
+            slippage_alarm_bps=40.0,
+            weight_drift_warn_pct=15.0,
+            trading_days_per_year=242,
+        )
+
 
 def _read_csv_if_exists(path: Path) -> pd.DataFrame:
     if not path.exists() or path.stat().st_size == 0:

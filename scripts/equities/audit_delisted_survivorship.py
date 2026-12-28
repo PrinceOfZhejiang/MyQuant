@@ -1141,78 +1141,97 @@ def main() -> None:
         del X_packed, train_tgts, scores, sc_ens
         gc.collect()
 
-        regime_budget, _active_eq, _in_bear, _bear_fast, _frozen_liq = compute_equity_risk_budget_for_config(
-            close_p,
-            ret,
-            traded,
-            univ.base_liquid,
-            univ.mv_rank,
-            univ.limit_down,
-            all_dates,
-            cfg_rt,
-            margin_balance=panel_data.get("margin_balance"),
-            margin_buy=panel_data.get("margin_buy"),
-            amount=panel_data.get("amount"),
-        )
-
-        sh_cc, sh_on, sh_intra, _, _ = build_macro_shield_aligned(all_dates, cfg_rt)
         univ_limits = (univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open)
-
-        print("\n[EVAL 1/2] Survivorship-Free adaptive_equal_weight (active + delisted)...", flush=True)
-        res_aug = _eval_adaptive_survivorship(
-            sc_smooth,
-            panel_data,
-            all_dates,
-            eval_mask,
-            univ.tradable_universe,
-            univ.vol_20,
-            univ.raw_price_est,
-            univ_limits,
-            regime_budget,
-            sh_cc[eval_mask],
-            sh_on[eval_mask],
-            sh_intra[eval_mask],
-            cfg_rt,
-            delisted_start_col=n_orig,
-        )
-
-        print("[EVAL 2/2] Active-Only Counterfactual (same models, masking delisted)...", flush=True)
         trad_active_only = univ.tradable_universe.copy()
         trad_active_only[:, n_orig:] = False
-        res_active_cf = _eval_adaptive_survivorship(
-            sc_smooth,
-            panel_data,
-            all_dates,
-            eval_mask,
-            trad_active_only,
-            univ.vol_20,
-            univ.raw_price_est,
-            univ_limits,
-            regime_budget,
-            sh_cc[eval_mask],
-            sh_on[eval_mask],
-            sh_intra[eval_mask],
-            cfg_rt,
-            delisted_start_col=None,
-        )
 
-        full_delta = round(
-            float(res_aug["metrics_full"].get("CAGR%", 0.0)) - float(res_active_cf["metrics_full"].get("CAGR%", 0.0)), 2
-        )
-        post_delta = (
-            round(
-                float(res_aug["metrics_post2022"].get("CAGR%", 0.0))
-                - float(res_active_cf["metrics_post2022"].get("CAGR%", 0.0)),
-                2,
+        def _eval_config_pair(cfg_eval: SmallCapMLConfig, label: str) -> dict[str, Any]:
+            reg_b, _, _, _, _ = compute_equity_risk_budget_for_config(
+                close_p,
+                ret,
+                traded,
+                univ.base_liquid,
+                univ.mv_rank,
+                univ.limit_down,
+                all_dates,
+                cfg_eval,
+                margin_balance=panel_data.get("margin_balance"),
+                margin_buy=panel_data.get("margin_buy"),
+                amount=panel_data.get("amount"),
             )
-            if (res_aug["metrics_post2022"] and res_active_cf["metrics_post2022"])
-            else 0.0
-        )
+            s_cc, s_on, s_intra, _, _ = build_macro_shield_aligned(all_dates, cfg_eval)
+            print(f"\n[EVAL {label} 1/2] Survivorship-Free (active + delisted)...", flush=True)
+            r_aug = _eval_adaptive_survivorship(
+                sc_smooth,
+                panel_data,
+                all_dates,
+                eval_mask,
+                univ.tradable_universe,
+                univ.vol_20,
+                univ.raw_price_est,
+                univ_limits,
+                reg_b,
+                s_cc[eval_mask],
+                s_on[eval_mask],
+                s_intra[eval_mask],
+                cfg_eval,
+                delisted_start_col=n_orig,
+            )
+            print(f"[EVAL {label} 2/2] Active-Only Counterfactual (masking delisted)...", flush=True)
+            r_cf = _eval_adaptive_survivorship(
+                sc_smooth,
+                panel_data,
+                all_dates,
+                eval_mask,
+                trad_active_only,
+                univ.vol_20,
+                univ.raw_price_est,
+                univ_limits,
+                reg_b,
+                s_cc[eval_mask],
+                s_on[eval_mask],
+                s_intra[eval_mask],
+                cfg_eval,
+                delisted_start_col=None,
+            )
+            f_delta = round(
+                float(r_aug["metrics_full"].get("CAGR%", 0.0)) - float(r_cf["metrics_full"].get("CAGR%", 0.0)), 2
+            )
+            p_delta = (
+                round(
+                    float(r_aug["metrics_post2022"].get("CAGR%", 0.0))
+                    - float(r_cf["metrics_post2022"].get("CAGR%", 0.0)),
+                    2,
+                )
+                if (r_aug["metrics_post2022"] and r_cf["metrics_post2022"])
+                else 0.0
+            )
+            return {
+                "survivorship_free": r_aug,
+                "active_only_counterfactual": r_cf,
+                "cagr_delta_vs_counterfactual_full_pct": f_delta,
+                "cagr_delta_vs_counterfactual_post2022_pct": p_delta,
+            }
+
         mode_lbl = (
             "all_weather_production"
             if args.all_weather
             else ("parsimonious_production" if args.parsimonious else "right_tail_extratrees_adaptive_ew")
         )
+        primary_eval = _eval_config_pair(cfg_rt, mode_lbl)
+        res_aug = primary_eval["survivorship_free"]
+        res_active_cf = primary_eval["active_only_counterfactual"]
+        full_delta = primary_eval["cagr_delta_vs_counterfactual_full_pct"]
+        post_delta = primary_eval["cagr_delta_vs_counterfactual_post2022_pct"]
+
+        companion_evals: dict[str, Any] = {}
+        if args.parsimonious and not args.all_weather:
+            cfg_comp = SmallCapMLConfig.all_weather_production(**cfg_kw)
+            companion_evals["all_weather_production"] = _eval_config_pair(cfg_comp, "all_weather_production")
+        elif args.all_weather:
+            cfg_comp = SmallCapMLConfig.parsimonious_production(**cfg_kw)
+            companion_evals["parsimonious_production"] = _eval_config_pair(cfg_comp, "parsimonious_production")
+
         report_rt = {
             "mode": mode_lbl,
             "active_symbols": n_orig,
@@ -1223,16 +1242,30 @@ def main() -> None:
             "survivorship_free": res_aug,
             "cagr_delta_vs_counterfactual_full_pct": full_delta,
             "cagr_delta_vs_counterfactual_post2022_pct": post_delta,
+            "companion_architectures": companion_evals,
             "elapsed_sec": round(time.perf_counter() - t0, 1),
         }
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
         args.report_out.write_text(json.dumps(report_rt, indent=2, ensure_ascii=False), encoding="utf-8")
         print("=" * 95)
-        print(f"SURVIVORSHIP-FREE FULL     : {res_aug['metrics_full']}")
-        print(f"SURVIVORSHIP-FREE POST2022 : {res_aug['metrics_post2022']}")
-        print(f"ACTIVE-ONLY CF FULL        : {res_active_cf['metrics_full']}")
-        print(f"ACTIVE-ONLY CF POST2022    : {res_active_cf['metrics_post2022']}")
-        print(f"CAGR DELTA (FULL / POST22) : {full_delta:+.2f}% / {post_delta:+.2f}%")
+        print(f"[{mode_lbl}] SURVIVORSHIP-FREE FULL     : {res_aug['metrics_full']}")
+        print(f"[{mode_lbl}] SURVIVORSHIP-FREE POST2022 : {res_aug['metrics_post2022']}")
+        print(f"[{mode_lbl}] ACTIVE-ONLY CF FULL        : {res_active_cf['metrics_full']}")
+        print(f"[{mode_lbl}] ACTIVE-ONLY CF POST2022    : {res_active_cf['metrics_post2022']}")
+        print(f"[{mode_lbl}] CAGR DELTA (FULL / POST22) : {full_delta:+.2f}% / {post_delta:+.2f}%")
+        for comp_name, comp_res in companion_evals.items():
+            c_aug = comp_res["survivorship_free"]
+            c_cf = comp_res["active_only_counterfactual"]
+            print("-" * 95)
+            print(f"[{comp_name}] SURVIVORSHIP-FREE FULL     : {c_aug['metrics_full']}")
+            print(f"[{comp_name}] SURVIVORSHIP-FREE POST2022 : {c_aug['metrics_post2022']}")
+            print(f"[{comp_name}] ACTIVE-ONLY CF FULL        : {c_cf['metrics_full']}")
+            print(f"[{comp_name}] ACTIVE-ONLY CF POST2022    : {c_cf['metrics_post2022']}")
+            print(
+                f"[{comp_name}] CAGR DELTA (FULL / POST22) : "
+                f"{comp_res['cagr_delta_vs_counterfactual_full_pct']:+.2f}% / "
+                f"{comp_res['cagr_delta_vs_counterfactual_post2022_pct']:+.2f}%"
+            )
         print(f"Full report saved -> {args.report_out}")
         print("=" * 95)
         return

@@ -3465,8 +3465,8 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             f"Sharpe = `{vd.get('all_weather_1m_realistic_sharpe')}` | "
             f"MDD = `{vd.get('all_weather_1m_realistic_mdd_pct')}%` | "
             f"DSR(N=50) = `{vd.get('all_weather_dsr_N50')}` | "
-            f"Lag-1 Vol-Target Perm p = `{vd.get('vol_target_vs_erc_perm_pvalue')}` | "
-            f"Lag-1 Full-Timing Perm p = `{vd.get('full_timing_vs_mm_perm_pvalue')}`"
+            f"Plateau SR = `{vd.get('plateau_sharpe_range')}` | "
+            f"Lag-1 Vol-Target Perm p = `{vd.get('vol_target_vs_erc_perm_pvalue')}`"
         )
         lines.append(
             f"- **Gates**: "
@@ -3497,7 +3497,7 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(_df_to_markdown_table(cred.get("bootstrap_ci_audit", [])))
         lines.append("")
 
-        lines.append("## 5. Pillar 5: Null-Hypothesis Target-Permutation Sanity Check (Leakage Detector)")
+        lines.append("## 5. Pillar 5: Null-Hypothesis Target-Permutation Sanity Check (Dual-Seed O1 & O20 Leakage Detector)")
         null_chk = cred.get("null_permutation_check", {})
         lines.append(_df_to_markdown_table([null_chk] if null_chk else []))
         lines.append("")
@@ -3516,6 +3516,10 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append("")
         lines.append("### Top-15 Clean Features by Average Walk-Forward Gain Share (%)")
         lines.append(_df_to_markdown_table(cred.get("top_features_gain", [])))
+        lines.append("")
+
+        lines.append("## 8. Pillar 8: Portfolio Construction Parameter Plateau Stability (Zero-Retraining Perturbation)")
+        lines.append(_df_to_markdown_table(cred.get("parameter_plateau_audit", [])))
         lines.append("")
 
     lines.append("[AI_HANDOFF_END]")
@@ -3630,6 +3634,7 @@ def run_strategy_research(
             ("yearly_alpha_stability", "credibility_yearly_stability.csv"),
             ("feature_cluster_stability", "credibility_feature_clusters.csv"),
             ("top_features_gain", "credibility_top_features.csv"),
+            ("parameter_plateau_audit", "credibility_parameter_plateau.csv"),
         ):
             rows = cred_res.get(key) or []
             if rows:

@@ -331,6 +331,21 @@ class SmallCapMLConfig:
         return cls.parsimonious_production(**defaults)
 
     @classmethod
+    def static_all_weather_production(cls, **overrides: object) -> SmallCapMLConfig:
+        """Zero-timing institutional preset: constant 60% style-neutral equities + 40% bond/gold ERC sleeve."""
+        defaults: dict[str, object] = {
+            "bear_regime_mode": "vol_target",
+            "equity_vol_target": 0.14,
+            "min_equity_weight": 0.60,
+            "max_equity_weight": 0.60,
+            "vol_target_ema_span": 1,
+            "shield_pool": "all_weather_erc",
+            "shield_rebal_weeks": 4,
+        }
+        defaults.update(overrides)
+        return cls.parsimonious_production(**defaults)
+
+    @classmethod
     def cov_l1_convex_baseline(cls, **overrides: object) -> SmallCapMLConfig:
         """Construct the previous 4-seed right-tail ExtraTrees + covariance-aware L1 convex baseline."""
         defaults: dict[str, object] = {"portfolio_allocator": "cov_l1_convex"}

@@ -90,6 +90,8 @@ def _compute_rank_ic_stats(
     score: np.ndarray,
     target: np.ndarray,
     mask: np.ndarray,
+    *,
+    max_lags: int | None = None,
 ) -> dict[str, float]:
     """Compute mean daily cross-sectional Spearman RankIC, ICIR, and NW t-stat."""
     ic = fast_rowwise_corr(
@@ -103,7 +105,39 @@ def _compute_rank_ic_stats(
     mean_ic = float(np.mean(ok))
     std_ic = float(np.std(ok, ddof=1))
     icir = (mean_ic / std_ic) if std_ic > 1e-12 else 0.0
-    nw = newey_west_mean_tstat(ok)
+    nw = newey_west_mean_tstat(ok, max_lags=max_lags)
+    return {
+        "mean_ic": round(mean_ic, 5),
+        "icir": round(icir, 3),
+        "ic_tstat_nw": round(float(nw["tstat_nw"]), 2),
+        "n_days": int(len(ok)),
+    }
+
+
+def _compute_multi_seed_rank_ic_stats(
+    scores: list[np.ndarray],
+    target: np.ndarray,
+    mask: np.ndarray,
+    *,
+    max_lags: int | None = None,
+) -> dict[str, float]:
+    """Average daily cross-sectional RankIC across independent null permutation seeds before HAC inference."""
+    tgt_rk = fast_cs_rank(target, mask=mask, pct=True)
+    ic_cols = [
+        fast_rowwise_corr(fast_cs_rank(sc, mask=mask, pct=True), tgt_rk, min_obs=10)
+        for sc in scores
+    ]
+    mat = np.column_stack(ic_cols)
+    fin = np.isfinite(mat)
+    cnt = np.sum(fin, axis=1)
+    ic_bar = np.where(cnt > 0, np.sum(np.where(fin, mat, 0.0), axis=1) / np.maximum(cnt, 1), np.nan)
+    ok = ic_bar[np.isfinite(ic_bar)]
+    if len(ok) < 5:
+        return {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
+    mean_ic = float(np.mean(ok))
+    std_ic = float(np.std(ok, ddof=1))
+    icir = (mean_ic / std_ic) if std_ic > 1e-12 else 0.0
+    nw = newey_west_mean_tstat(ok, max_lags=max_lags)
     return {
         "mean_ic": round(mean_ic, 5),
         "icir": round(icir, 3),
@@ -560,6 +594,16 @@ def run_credibility_audit_lab(
         cfg_legacy,
         limit_down_open=None,
     )
+    tgt_o1_clean = build_open_to_open_target(
+        open_p,
+        traded,
+        univ_clean.limit_up_open,
+        1,
+        limit_down_open=univ_clean.limit_down_open,
+        handle_censoring=True,
+        max_exit_delay=cfg_neutral.target_censor_delay_days,
+        censor_loss=cfg_neutral.target_censor_loss,
+    )
     tgt_o20_clean = (
         raw_tgts_neutral[20]
         if 20 in raw_tgts_neutral
@@ -664,33 +708,40 @@ def run_credibility_audit_lab(
         verbose=verbose,
     )
 
+    null_perm_seeds = (202604,) if small_sample_mode else (202604, 202609)
     if verbose:
         print(
-            "[CredibilityAudit] [Arm 3/4] Null-hypothesis target-permutation check on NEW style-neutral pipeline (seeds=1)...",
+            f"[CredibilityAudit] [Arm 3/4] Null-hypothesis target-permutation check on NEW style-neutral pipeline "
+            f"(perm_seeds={null_perm_seeds})...",
             flush=True,
         )
-    null_tgts = permute_targets_cross_sectionally(train_tgts_neutral, univ_clean.smallcap_pool, seed=202604)
-    sc_null = _train_right_tail_arm(
-        X_clean,
-        univ_clean.smallcap_pool,
-        null_tgts,
-        univ_clean.vol_20,
-        all_dates,
-        cfg_neutral,
-        n_seeds=1,
-        use_uniqueness_weights=True,
-        extra_embargo=extra_emb,
-        predict_start_idx=predict_start_idx,
-        small_sample_mode=small_sample_mode,
-        neutralize_styles=True,
-        ind_codes=ind_codes,
-        n_ind=n_ind,
-        pv_mv=univ_clean.pv_mv,
-        amt_20=univ_clean.amt_20,
-        tag="null_permuted_neutral",
-        verbose=verbose,
-    )
-    del X_clean, train_tgts_neutral, train_tgts_clean, null_tgts
+    sc_null_list: list[np.ndarray] = []
+    for p_seed in null_perm_seeds:
+        null_tgts = permute_targets_cross_sectionally(train_tgts_neutral, univ_clean.smallcap_pool, seed=p_seed)
+        sc_null_s = _train_right_tail_arm(
+            X_clean,
+            univ_clean.smallcap_pool,
+            null_tgts,
+            univ_clean.vol_20,
+            all_dates,
+            cfg_neutral,
+            n_seeds=1,
+            use_uniqueness_weights=True,
+            extra_embargo=extra_emb,
+            predict_start_idx=predict_start_idx,
+            small_sample_mode=small_sample_mode,
+            neutralize_styles=True,
+            ind_codes=ind_codes,
+            n_ind=n_ind,
+            pv_mv=univ_clean.pv_mv,
+            amt_20=univ_clean.amt_20,
+            tag=f"null_permuted_{p_seed}",
+            verbose=verbose,
+        )
+        sc_null_list.append(sc_null_s)
+        del null_tgts
+        gc.collect()
+    del X_clean, train_tgts_neutral, train_tgts_clean
     gc.collect()
 
     # Build legacy 85-feature matrix ONLY for Arm 4 (historical baseline continuity) and free immediately
@@ -809,6 +860,9 @@ def run_credibility_audit_lab(
         impact_coeff: float = 0.0,
         open_win_frac: float = 0.15,
         max_adv_pct: float = 0.05,
+        min_k_override: int | None = None,
+        min_hold_override: int | None = None,
+        rebal_every_override: int | None = None,
     ) -> dict[str, Any]:
         if shield_mode == "full_aligned":
             sh_ret_e = sh_full_cc_all[eval_mask]
@@ -837,8 +891,19 @@ def run_credibility_audit_lab(
             sh_bps = 0.0
 
         cfg_p = cfg_neutral if low_turnover_mode else cfg
-        mk = min_k_new if low_turnover_mode else min_k_old
-        rebal_every = int(cfg_p.rebalance_every_days) if low_turnover_mode else 1
+        mk = (
+            int(min_k_override)
+            if min_k_override is not None
+            else (min_k_new if low_turnover_mode else min_k_old)
+        )
+        if small_sample_mode:
+            mk = min(mk, max(5, n_s // 2))
+        mh = int(min_hold_override) if min_hold_override is not None else int(cfg_p.min_hold_days)
+        rebal_every = (
+            int(rebal_every_override)
+            if rebal_every_override is not None
+            else (int(cfg_p.rebalance_every_days) if low_turnover_mode else 1)
+        )
 
         return simulate_adaptive_equal_weight_backtest(
             open_eval=open_ev,
@@ -862,7 +927,7 @@ def run_credibility_audit_lab(
             stock_adv_gate_pct=cfg_p.adaptive_stock_adv_gate_pct,
             hold_adv_relax=cfg_p.adaptive_hold_adv_relax,
             sell_buffer_mult=cfg_p.adaptive_sell_buffer_mult,
-            min_hold_days=cfg_p.min_hold_days,
+            min_hold_days=mh,
             max_ind_weight=cfg_p.max_ind_weight,
             ema_span=cfg_p.adaptive_ema_span,
             max_daily_k_step=cfg_p.adaptive_max_daily_k_step,
@@ -884,30 +949,58 @@ def run_credibility_audit_lab(
             trading_days_per_year=cfg_p.trading_days_per_year,
         )
 
-    # Compute O20 RankIC diagnostics across arms (aligned with new low-turnover horizon)
+    # Compute O20 (and non-overlapping O1 for null check) RankIC diagnostics with properly matched NW lag bandwidth
     pool_c_ev = univ_clean.smallcap_pool[eval_mask]
     pool_l_ev = univ_legacy.smallcap_pool[eval_mask]
-    ic_neutral_full = _compute_rank_ic_stats(sc_neutral[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev)
+    o20_nw_lags = 15 if small_sample_mode else 42
+    o1_nw_lags = max(1, int(cfg_neutral.score_smooth_days))
+    ic_neutral_full = _compute_rank_ic_stats(sc_neutral[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev, max_lags=o20_nw_lags)
     ic_neutral_post = (
-        _compute_rank_ic_stats(sc_neutral[eval_mask][post_slice], tgt_o20_clean[eval_mask][post_slice], pool_c_ev[post_slice])
+        _compute_rank_ic_stats(
+            sc_neutral[eval_mask][post_slice],
+            tgt_o20_clean[eval_mask][post_slice],
+            pool_c_ev[post_slice],
+            max_lags=o20_nw_lags,
+        )
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
-    ic_old_full = _compute_rank_ic_stats(sc_old_clean[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev)
+    ic_old_full = _compute_rank_ic_stats(sc_old_clean[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev, max_lags=o20_nw_lags)
     ic_old_post = (
-        _compute_rank_ic_stats(sc_old_clean[eval_mask][post_slice], tgt_o20_clean[eval_mask][post_slice], pool_c_ev[post_slice])
+        _compute_rank_ic_stats(
+            sc_old_clean[eval_mask][post_slice],
+            tgt_o20_clean[eval_mask][post_slice],
+            pool_c_ev[post_slice],
+            max_lags=o20_nw_lags,
+        )
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
-    ic_legacy_full = _compute_rank_ic_stats(sc_legacy[eval_mask], tgt_o20_legacy[eval_mask], pool_l_ev)
+    ic_legacy_full = _compute_rank_ic_stats(sc_legacy[eval_mask], tgt_o20_legacy[eval_mask], pool_l_ev, max_lags=o20_nw_lags)
     ic_legacy_post = (
-        _compute_rank_ic_stats(sc_legacy[eval_mask][post_slice], tgt_o20_legacy[eval_mask][post_slice], pool_l_ev[post_slice])
+        _compute_rank_ic_stats(
+            sc_legacy[eval_mask][post_slice],
+            tgt_o20_legacy[eval_mask][post_slice],
+            pool_l_ev[post_slice],
+            max_lags=o20_nw_lags,
+        )
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
-    ic_null_full = _compute_rank_ic_stats(sc_null[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev)
+    sc_null_ev_list = [s[eval_mask] for s in sc_null_list]
+    ic_null_o1_full = _compute_multi_seed_rank_ic_stats(
+        sc_null_ev_list, tgt_o1_clean[eval_mask], pool_c_ev, max_lags=o1_nw_lags
+    )
+    ic_null_full = _compute_multi_seed_rank_ic_stats(
+        sc_null_ev_list, tgt_o20_clean[eval_mask], pool_c_ev, max_lags=o20_nw_lags
+    )
     ic_null_post = (
-        _compute_rank_ic_stats(sc_null[eval_mask][post_slice], tgt_o20_clean[eval_mask][post_slice], pool_c_ev[post_slice])
+        _compute_multi_seed_rank_ic_stats(
+            [s[post_slice] for s in sc_null_ev_list],
+            tgt_o20_clean[eval_mask][post_slice],
+            pool_c_ev[post_slice],
+            max_lags=o20_nw_lags,
+        )
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
@@ -951,10 +1044,13 @@ def run_credibility_audit_lab(
         sc_neutral, budget_all=budget_vol_target, legacy_sim=False, low_turnover_mode=True, shield_mode="all_weather_erc",
         slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02,
     )
-    sim_null_pure = _run_sim(
-        sc_null, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=True, shield_mode="zero",
-        slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
-    )
+    sim_null_pure_list = [
+        _run_sim(
+            s_null, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=True, shield_mode="zero",
+            slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
+        )
+        for s_null in sc_null_list
+    ]
 
     def _row_from_sim(name: str, sim: dict[str, Any], ic_f: float | None, ic_p: float | None, use_eq: bool = False) -> dict[str, Any]:
         r = sim["eq_ret"] if use_eq else sim["tot_ret"]
@@ -1150,24 +1246,31 @@ def run_credibility_audit_lab(
         )
         bootstrap_ci_audit.append({"curve": cname, **ci})
 
-    # Pillar 5: Null-Hypothesis Target-Permutation Sanity Check (on NEW style-neutralized pipeline)
-    null_eq_perf = compute_perf_summary(pd.Series(sim_null_pure["eq_ret"], index=eval_dates), cfg.trading_days_per_year)
-    null_excess = sim_null_pure["eq_ret"] - bench_sc_ew_ret
+    # Pillar 5: Null-Hypothesis Target-Permutation Sanity Check (dual-seed, O1 non-overlapping + O20 lag-42 HAC)
+    null_eq_ret = np.mean([s["eq_ret"] for s in sim_null_pure_list], axis=0)
+    null_eq_perf = compute_perf_summary(pd.Series(null_eq_ret, index=eval_dates), cfg.trading_days_per_year)
+    null_excess = null_eq_ret - bench_sc_ew_ret
     null_ex_perf = compute_perf_summary(pd.Series(null_excess, index=eval_dates), cfg.trading_days_per_year)
-    null_ic_tol = 0.030 if small_sample_mode else 0.015
+    null_o1_tol = 0.025 if small_sample_mode else 0.008
+    null_o20_tol = 0.035 if small_sample_mode else 0.015
     null_ex_sh = float(null_ex_perf.get("Sharpe", 0.0))
     null_sh_cap = 1.5 if small_sample_mode else 1.0
-    # Paying real A-share costs on random trades naturally yields negative net excess Sharpe vs zero-cost EW;
-    # a pipeline leak manifests as significant |RankIC| (two-sided) or positive net excess Sharpe.
+    # Strict zero-leak check across both non-overlapping O1 (lag=5) and overlapping O20 (lag=42) returns;
+    # averaging across independent permutation seeds shrinks single-seed 480d-window noise while preserving any leak.
     null_pass = (
-        (abs(float(ic_null_full["mean_ic"])) < null_ic_tol)
+        (abs(float(ic_null_o1_full["mean_ic"])) < null_o1_tol)
+        and (abs(float(ic_null_o1_full["ic_tstat_nw"])) < 2.5)
+        and (abs(float(ic_null_full["mean_ic"])) < null_o20_tol)
         and (abs(float(ic_null_full["ic_tstat_nw"])) < 2.5)
         and (null_ex_sh < null_sh_cap)
     )
     null_permutation_check: dict[str, Any] = {
+        "n_perm_seeds": len(null_perm_seeds),
+        "null_o1_rank_ic_full": ic_null_o1_full["mean_ic"],
+        "null_o1_tstat_nw_lag5": ic_null_o1_full["ic_tstat_nw"],
         "null_o20_rank_ic_full": ic_null_full["mean_ic"],
         "null_o20_rank_ic_post2022": ic_null_post["mean_ic"],
-        "null_ic_tstat_nw": ic_null_full["ic_tstat_nw"],
+        "null_o20_tstat_nw_lag42": ic_null_full["ic_tstat_nw"],
         "null_pure_eq_cagr_pct": null_eq_perf.get("CAGR%"),
         "null_pure_eq_sharpe": null_eq_perf.get("Sharpe"),
         "null_excess_vs_ew_cagr_pct": null_ex_perf.get("CAGR%"),
@@ -1175,7 +1278,7 @@ def run_credibility_audit_lab(
         "status": "PASS_ZERO_LEAK_DETECTED" if null_pass else "FAIL_INVESTIGATE_PIPELINE_LEAK",
     }
 
-    # Pillar 6: Realistic Opening Depth & Square-Root Market-Impact Stress Matrix (NEW All-Weather & Pure-Eq)
+    # Pillar 6: Realistic Opening Depth & Square-Root Market-Impact Stress Matrix (All-Weather, Static 60/40 & Pure-Eq)
     if verbose:
         print("[CredibilityAudit] Running Pillar 6 opening depth & market-impact stress matrix...", flush=True)
     cap_grid = (1_000_000.0, 20_000_000.0) if small_sample_mode else (1_000_000.0, 5_000_000.0, 20_000_000.0, 50_000_000.0)
@@ -1205,6 +1308,23 @@ def run_credibility_audit_lab(
             row_st["capital_cny"] = int(cap)
             row_st["friction_profile"] = f_name
             execution_stress_matrix.append(row_st)
+
+        sim_s60_st = _run_sim(
+            sc_neutral,
+            budget_all=budget_static_60,
+            legacy_sim=False,
+            low_turnover_mode=True,
+            shield_mode="all_weather_erc",
+            capital=cap,
+            slippage_bps=15.0,
+            impact_coeff=0.25,
+            open_win_frac=0.15,
+            max_adv_pct=0.02,
+        )
+        row_s60 = _row_from_sim(f"static60_erc_{cap_lbl}__real_15bps_2adv_imp025", sim_s60_st, None, None)
+        row_s60["capital_cny"] = int(cap)
+        row_s60["friction_profile"] = "real_15bps_2adv_imp025"
+        execution_stress_matrix.append(row_s60)
 
         sim_pe_st = _run_sim(
             sc_neutral,
@@ -1269,6 +1389,70 @@ def run_credibility_audit_lab(
         gain_log_neutral, clean_feature_names, cfg.is_end
     )
 
+    # Pillar 8: Portfolio Construction Parameter Plateau Stability (Zero-Retraining Perturbation Audit)
+    if verbose:
+        print("[CredibilityAudit] Running Pillar 8 portfolio-construction parameter plateau audit...", flush=True)
+    budget_vt_12 = compute_vol_target_equity_budget(
+        ret, traded, univ_clean.base_liquid, univ_clean.mv_rank,
+        smallcap_mv_pct=cfg_allweather.smallcap_mv_pct,
+        vol_target=0.12,
+        min_weight=cfg_allweather.min_equity_weight,
+        max_weight=cfg_allweather.max_equity_weight,
+        ema_span=cfg_allweather.vol_target_ema_span,
+        ann_days=cfg.trading_days_per_year,
+    )
+    budget_vt_16 = compute_vol_target_equity_budget(
+        ret, traded, univ_clean.base_liquid, univ_clean.mv_rank,
+        smallcap_mv_pct=cfg_allweather.smallcap_mv_pct,
+        vol_target=0.16,
+        min_weight=cfg_allweather.min_equity_weight,
+        max_weight=cfg_allweather.max_equity_weight,
+        ema_span=cfg_allweather.vol_target_ema_span,
+        ann_days=cfg.trading_days_per_year,
+    )
+    plateau_specs: list[tuple[str, np.ndarray, int | None, int | None, int | None]] = [
+        ("baseline_aw_k50_w5_h20_vt14", budget_vol_target, 50, 20, 5),
+        ("perturb_min_k_35", budget_vol_target, 35, 20, 5),
+        ("perturb_min_k_70", budget_vol_target, 70, 20, 5),
+        ("perturb_rebal_daily_1d", budget_vol_target, 50, 20, 1),
+        ("perturb_rebal_biweekly_10d", budget_vol_target, 50, 20, 10),
+        ("perturb_min_hold_10d", budget_vol_target, 50, 10, 5),
+        ("perturb_min_hold_30d", budget_vol_target, 50, 30, 5),
+        ("perturb_vol_target_12pct", budget_vt_12, 50, 20, 5),
+        ("perturb_vol_target_16pct", budget_vt_16, 50, 20, 5),
+        ("perturb_static_50_50_erc", np.full(n_t, 0.50, dtype=np.float64), 50, 20, 5),
+        ("perturb_static_60_40_erc", budget_static_60, 50, 20, 5),
+        ("perturb_static_70_30_erc", np.full(n_t, 0.70, dtype=np.float64), 50, 20, 5),
+    ]
+    if small_sample_mode:
+        plateau_specs = [plateau_specs[0], plateau_specs[4], plateau_specs[7], plateau_specs[10]]
+
+    parameter_plateau_audit: list[dict[str, Any]] = []
+    for p_name, p_budget, p_mk, p_mh, p_rb in plateau_specs:
+        sim_pl = _run_sim(
+            sc_neutral,
+            budget_all=p_budget,
+            legacy_sim=False,
+            low_turnover_mode=True,
+            shield_mode="all_weather_erc",
+            capital=1_000_000.0,
+            slippage_bps=15.0,
+            impact_coeff=0.25,
+            open_win_frac=0.15,
+            max_adv_pct=0.02,
+            min_k_override=p_mk,
+            min_hold_override=p_mh,
+            rebal_every_override=p_rb,
+        )
+        parameter_plateau_audit.append(_row_from_sim(p_name, sim_pl, None, None))
+
+    plateau_srs = [float(r["full_sharpe"]) for r in parameter_plateau_audit if r.get("full_sharpe") is not None]
+    plateau_mdds = [float(r["full_mdd_pct"]) for r in parameter_plateau_audit if r.get("full_mdd_pct") is not None]
+    plateau_min_sr = round(min(plateau_srs), 2) if plateau_srs else 0.0
+    plateau_med_sr = round(float(np.median(plateau_srs)), 2) if plateau_srs else 0.0
+    plateau_max_sr = round(max(plateau_srs), 2) if plateau_srs else 0.0
+    plateau_worst_mdd = round(min(plateau_mdds), 2) if plateau_mdds else -100.0
+
     # Synthesize Pre-Registered 5-Gate Executive Decision
     pure_ols = factor_exposure_details.get("new_neutral_lowto_pure_eq_realistic__full", {})
     pure_ols_post = factor_exposure_details.get("new_neutral_lowto_pure_eq_realistic__post2022", {})
@@ -1330,6 +1514,8 @@ def run_credibility_audit_lab(
         "all_weather_1m_realistic_mdd_pct": aw_1m_mdd,
         "all_weather_dsr_N50": dsr50_aw,
         "all_weather_ann_to": round(float(sim_neutral_allweather["ann_to"]), 2),
+        "plateau_sharpe_range": f"{plateau_min_sr}..{plateau_max_sr} (med {plateau_med_sr})",
+        "plateau_worst_mdd_pct": plateau_worst_mdd,
         "vol_target_vs_erc_perm_pvalue": vt_perm_p,
         "full_timing_vs_mm_perm_pvalue": full_timing_p,
         "feature_importance_early_late_spearman": imp_spearman,
@@ -1340,9 +1526,10 @@ def run_credibility_audit_lab(
     elapsed_sec = round(time.time() - t_start, 1)
     if verbose:
         print(
-            f"[CredibilityAudit] Completed 7-pillar audit in {elapsed_sec:.1f}s -> "
+            f"[CredibilityAudit] Completed 8-pillar audit in {elapsed_sec:.1f}s -> "
             f"verdict={recommendation} (neutral_alpha_t={alpha_t:.2f}, post2022_alpha={post_alpha_ann:+.2f}%, "
-            f"AW_SR={aw_1m_sr:.2f}, AW_DSR50={dsr50_aw:.3f}, null={null_permutation_check['status']})",
+            f"AW_SR={aw_1m_sr:.2f}, AW_DSR50={dsr50_aw:.3f}, plateau={plateau_min_sr}..{plateau_max_sr}, "
+            f"null={null_permutation_check['status']})",
             flush=True,
         )
 
@@ -1370,4 +1557,5 @@ def run_credibility_audit_lab(
         "yearly_alpha_stability": yearly_alpha_stability,
         "feature_cluster_stability": cluster_stability,
         "top_features_gain": top_features_gain,
+        "parameter_plateau_audit": parameter_plateau_audit,
     }

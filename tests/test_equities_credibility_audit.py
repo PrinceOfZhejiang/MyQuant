@@ -146,7 +146,12 @@ class TestCredibilityAuditAndLiveMonitor(unittest.TestCase):
                 self.assertTrue(str(t_row["timing_rule"]).endswith("__lag1"))
             self.assertGreaterEqual(len(lab["factor_attribution"]), 4)
             self.assertEqual(len(lab["multiple_testing_ledger"]), 5)
-            self.assertGreaterEqual(len(lab["execution_stress_matrix"]), 10)
+            self.assertGreaterEqual(len(lab["execution_stress_matrix"]), 12)
+            self.assertTrue(any("static60_erc_" in r["variant"] for r in lab["execution_stress_matrix"]))
+            self.assertIn("null_o1_rank_ic_full", lab["null_permutation_check"])
+            self.assertIn("null_o1_tstat_nw_lag5", lab["null_permutation_check"])
+            self.assertIn("null_o20_tstat_nw_lag42", lab["null_permutation_check"])
+            self.assertGreaterEqual(len(lab["parameter_plateau_audit"]), 4)
             self.assertGreaterEqual(len(lab["feature_cluster_stability"]), 5)
             self.assertGreater(sum(float(r["full_gain_pct"]) for r in lab["feature_cluster_stability"]), 95.0)
 
@@ -154,11 +159,13 @@ class TestCredibilityAuditAndLiveMonitor(unittest.TestCase):
             json_path = out_dir / "ai_handoff_report.json"
             self.assertTrue(md_path.exists())
             self.assertTrue(json_path.exists())
+            self.assertTrue((out_dir / "credibility_parameter_plateau.csv").exists())
             md_txt = md_path.read_text(encoding="utf-8")
             self.assertIn("Institutional Credibility Audit Verdict", md_txt)
             self.assertIn("First-Principles All-Weather", md_txt)
             self.assertIn("Strict T-1 Lagged Exposure", md_txt)
             self.assertIn("Pillar 5: Null-Hypothesis Target-Permutation Sanity Check", md_txt)
+            self.assertIn("Pillar 8: Portfolio Construction Parameter Plateau Stability", md_txt)
             parsed = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertIn("credibility_audit_lab", parsed)
 
@@ -375,6 +382,29 @@ class TestCredibilityAuditAndLiveMonitor(unittest.TestCase):
             self.assertGreaterEqual(len(rep["alerts"]), 3)
             md = format_live_monitor_markdown(rep)
             self.assertIn("ALARM_CUT_RISK", md)
+
+    def test_static_all_weather_preset_and_monitor_calibration(self) -> None:
+        from myquant.equities.macro_shield import compute_equity_risk_budget_for_config
+
+        cfg_static = SmallCapMLConfig.static_all_weather_production()
+        self.assertEqual(cfg_static.shield_pool, "all_weather_erc")
+        self.assertAlmostEqual(cfg_static.min_equity_weight, 0.60)
+        self.assertAlmostEqual(cfg_static.max_equity_weight, 0.60)
+
+        rng = np.random.default_rng(707)
+        n_t, n_s = 60, 20
+        dates = pd.bdate_range("2025-01-02", periods=n_t, tz="UTC")
+        ret = rng.normal(0.0, 0.02, size=(n_t, n_s))
+        close = 10.0 * np.cumprod(1.0 + ret, axis=0)
+        traded = np.ones((n_t, n_s), dtype=bool)
+        mv_rank = np.full((n_t, n_s), 0.20, dtype=np.float64)
+        ld = np.zeros((n_t, n_s), dtype=bool)
+        budget, _, _, _, _ = compute_equity_risk_budget_for_config(close, ret, traded, traded, mv_rank, ld, dates, cfg_static)
+        np.testing.assert_allclose(budget, 0.60, atol=1e-12)
+
+        th = LiveMonitorThresholds.all_weather_defaults()
+        self.assertAlmostEqual(float(th.expected_annual_vol or 0.0), 0.15)
+        self.assertAlmostEqual(th.drawdown_alarm_pct, -22.0)
 
 
 if __name__ == "__main__":
