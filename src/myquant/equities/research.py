@@ -3452,11 +3452,21 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
             f"censor_extra_embargo: `{cm.get('extra_censor_embargo_days')}d`"
         )
         lines.append(
-            f"- **Parsimonious Key Metrics**: Idio Alpha = `{vd.get('parsimonious_alpha_ann_pct')}%` "
-            f"(NW t=`{vd.get('parsimonious_alpha_tstat_nw')}`) | "
-            f"DSR(N=50) = `{vd.get('parsimonious_dsr_N50')}` | "
-            f"1M Realistic Sharpe = `{vd.get('parsimonious_1m_realistic_sharpe')}` | "
-            f"Full-Timing Perm p = `{vd.get('full_timing_vs_mm_perm_pvalue')}`"
+            f"- **First-Principles Pure-Equity Core**: Idio Alpha = `{vd.get('neutral_pure_alpha_ann_pct')}%` "
+            f"(NW t=`{vd.get('neutral_pure_alpha_tstat_nw')}`) | "
+            f"Post-2022 Idio Alpha = `{vd.get('neutral_pure_post2022_alpha_pct')}%` "
+            f"(NW t=`{vd.get('neutral_pure_post2022_alpha_tstat_nw')}`) | "
+            f"Pure-Eq DSR(N=50) = `{vd.get('neutral_pure_dsr_N50')}` | "
+            f"Ann Turnover = `{vd.get('neutral_pure_ann_to')}x`"
+        )
+        lines.append(
+            f"- **First-Principles All-Weather (Vol-Target + Bond/Gold ERC)**: "
+            f"1M Realistic CAGR = `{vd.get('all_weather_1m_realistic_cagr_pct')}%` | "
+            f"Sharpe = `{vd.get('all_weather_1m_realistic_sharpe')}` | "
+            f"MDD = `{vd.get('all_weather_1m_realistic_mdd_pct')}%` | "
+            f"DSR(N=50) = `{vd.get('all_weather_dsr_N50')}` | "
+            f"Lag-1 Vol-Target Perm p = `{vd.get('vol_target_vs_erc_perm_pvalue')}` | "
+            f"Lag-1 Full-Timing Perm p = `{vd.get('full_timing_vs_mm_perm_pvalue')}`"
         )
         lines.append(
             f"- **Gates**: "
@@ -3465,14 +3475,14 @@ def render_ai_handoff_markdown(report: dict[str, Any]) -> str:
         lines.append(f"- **Disclosure**: {vd.get('post2022_disclosure', '')}")
         lines.append("")
 
-        lines.append("## 1. Pillar 1: Look-Ahead, Target-Censoring & Timeline Hygiene Delta (IS <= 2022 | Post-2022 Observed)")
+        lines.append("## 1. Pillar 1: Legacy vs First-Principles Architecture & Hygiene Delta (IS <= 2022 | Post-2022 Observed)")
         lines.append(_df_to_markdown_table(cred.get("hygiene_delta_audit", [])))
         lines.append("")
 
-        lines.append("## 2. Pillar 2: Three-Layer Decoupled Attribution & Market-Timing Falsification")
+        lines.append("## 2. Pillar 2: Three-Layer Decoupled Attribution & Strictly Lagged (T-1) Timing Falsification")
         lines.append(_df_to_markdown_table(cred.get("decoupled_attribution", [])))
         lines.append("")
-        lines.append("### Formal Timing Significance (Henriksson-Merton & Block Permutation)")
+        lines.append("### Formal Timing Significance (Strict T-1 Lagged Exposure, Henriksson-Merton & Block Permutation)")
         lines.append(_df_to_markdown_table(cred.get("timing_falsification", [])))
         lines.append("")
 

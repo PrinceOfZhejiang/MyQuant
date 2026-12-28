@@ -154,6 +154,116 @@ def build_beta_ind_residual_target(
     return build_industry_residual_target(tgt_beta_adj, pool_mask, ind_codes, n_ind, min_pool_obs=min_pool_obs)
 
 
+def neutralize_cross_section_styles(
+    arr: np.ndarray,
+    mask: np.ndarray,
+    ind_codes: np.ndarray,
+    n_ind: int,
+    pv_mv: np.ndarray,
+    amt_20: np.ndarray,
+    vol_20: np.ndarray,
+    *,
+    min_pool_obs: int = 40,
+    min_ind_obs: int = 5,
+    ridge: float = 1e-4,
+) -> np.ndarray:
+    """Orthogonalize cross-sectional array against Shenwan L1 industries plus Size/Liquidity/Volatility.
+
+    Uses exact per-date Frisch-Waugh-Lovell projection: demean target and winsorized
+    `[log(pv_mv), log(amt_20), vol_20]` within Shenwan L1 industries, then subtract ridge-stabilized
+    OLS projection onto the 3 continuous risk covariates. Strictly causal and `qfq`-scale-invariant.
+    """
+    n_t, n_s = arr.shape
+    out = np.full((n_t, n_s), np.nan, dtype=np.float64)
+    ind_cols = [np.flatnonzero(ind_codes == g) for g in range(n_ind)]
+
+    log_mv = np.where(np.isfinite(pv_mv) & (pv_mv > 0.0), np.log(np.maximum(pv_mv, 1.0)), np.nan)
+    log_amt = np.where(np.isfinite(amt_20) & (amt_20 > 0.0), np.log(np.maximum(amt_20, 1.0)), np.nan)
+    vol_c = np.where(np.isfinite(vol_20) & (vol_20 > 0.0), np.clip(vol_20, 0.005, 0.15), np.nan)
+
+    eye3 = np.eye(3, dtype=np.float64)
+    for t in range(n_t):
+        m_t = mask[t] & np.isfinite(arr[t])
+        n_obs = int(np.sum(m_t))
+        if n_obs < min_pool_obs:
+            continue
+
+        row = arr[t]
+        pool_mean = float(np.mean(row[m_t]))
+
+        # Standardize the 3 causal continuous risk covariates within active pool (winsorized 1%-99%)
+        z_full = np.zeros((n_s, 3), dtype=np.float64)
+        for c_i, cov_mat in enumerate((log_mv, log_amt, vol_c)):
+            cv = cov_mat[t]
+            ok_c = m_t & np.isfinite(cv)
+            if int(np.sum(ok_c)) < 10:
+                continue
+            vals = cv[ok_c]
+            lo, hi = np.quantile(vals, (0.01, 0.99))
+            clipped = np.clip(vals, lo, hi)
+            mu = float(np.mean(clipped))
+            sd = float(np.std(clipped))
+            if sd > 1e-8:
+                z_full[ok_c, c_i] = (clipped - mu) / sd
+
+        # Frisch-Waugh-Lovell Step 1: demean y and Z strictly within Shenwan L1 industries
+        y_ind = np.zeros(n_s, dtype=np.float64)
+        z_ind = np.zeros((n_s, 3), dtype=np.float64)
+        z_pool_mean = np.mean(z_full[m_t], axis=0)
+        for cols in ind_cols:
+            sub_m = m_t[cols]
+            cnt = int(np.sum(sub_m))
+            if cnt == 0:
+                continue
+            active = cols[sub_m]
+            if cnt >= min_ind_obs:
+                y_ind[active] = row[active] - float(np.mean(row[active]))
+                z_ind[active] = z_full[active] - np.mean(z_full[active], axis=0, keepdims=True)
+            else:
+                y_ind[active] = row[active] - pool_mean
+                z_ind[active] = z_full[active] - z_pool_mean[None, :]
+
+        # Frisch-Waugh-Lovell Step 2: 3x3 ridge-stabilized OLS residualization
+        act_idx = np.flatnonzero(m_t)
+        Z = z_ind[act_idx]
+        y = y_ind[act_idx]
+        gram = Z.T @ Z + (float(ridge) * float(n_obs)) * eye3
+        rhs = Z.T @ y
+        try:
+            beta = np.linalg.solve(gram, rhs)
+            resid = y - Z @ beta
+        except np.linalg.LinAlgError:
+            resid = y
+        out[t, act_idx] = resid
+    return out
+
+
+def build_style_industry_residual_target(
+    tgt: np.ndarray,
+    pool_mask: np.ndarray,
+    ind_codes: np.ndarray,
+    n_ind: int,
+    pv_mv: np.ndarray,
+    amt_20: np.ndarray,
+    vol_20: np.ndarray,
+    *,
+    min_pool_obs: int = 40,
+    min_ind_obs: int = 5,
+) -> np.ndarray:
+    """Strip Shenwan L1 industry + causal Size/Liquidity/Volatility style returns from forward targets."""
+    return neutralize_cross_section_styles(
+        tgt,
+        pool_mask,
+        ind_codes,
+        n_ind,
+        pv_mv,
+        amt_20,
+        vol_20,
+        min_pool_obs=min_pool_obs,
+        min_ind_obs=min_ind_obs,
+    )
+
+
 def build_training_targets(
     open_p: np.ndarray,
     ret: np.ndarray,
@@ -165,6 +275,9 @@ def build_training_targets(
     cfg: SmallCapMLConfig,
     *,
     limit_down_open: np.ndarray | None = None,
+    pv_mv: np.ndarray | None = None,
+    amt_20: np.ndarray | None = None,
+    vol_20: np.ndarray | None = None,
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
     """Build causal open-to-open raw targets and neutralized training targets per `cfg.target_mode`."""
     handle_censor = bool(getattr(cfg, "handle_target_censoring", True))
@@ -190,6 +303,15 @@ def build_training_targets(
     elif cfg.target_mode == "beta_ind_residual":
         train_tgts = {
             h: build_beta_ind_residual_target(raw_tgts[h], ret, traded, pool_mask, ind_codes, n_ind)
+            for h in cfg.horizons
+        }
+    elif cfg.target_mode == "style_ind_residual":
+        if pv_mv is None or amt_20 is None or vol_20 is None:
+            raise ValueError("target_mode='style_ind_residual' requires pv_mv, amt_20, and vol_20")
+        train_tgts = {
+            h: build_style_industry_residual_target(
+                raw_tgts[h], pool_mask, ind_codes, n_ind, pv_mv, amt_20, vol_20
+            )
             for h in cfg.horizons
         }
     else:

@@ -330,6 +330,7 @@ def build_adaptive_equal_weight_weights(
     max_daily_k_step: int = 1,
     rebalance_buffer_mult: float = 0.40,
     enforce_star_200_lot: bool = True,
+    rebalance_every_days: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build strictly causal daily adaptive equal-weight targets over a history matrix."""
     n_t, n_s = score.shape
@@ -347,34 +348,55 @@ def build_adaptive_equal_weight_weights(
     else:
         cap_series = np.asarray(capital_cny, dtype=np.float64)
 
+    rebal_every = max(1, int(rebalance_every_days))
     state = AdaptiveEqualWeightState.create(min_k=min_k)
+    last_w = np.zeros(n_s, dtype=np.float64)
+    last_k = int(min_k)
+    last_rebal_budget = -1.0
     for t in range(n_t):
-        w_t, buf_t, k_t = step_adaptive_equal_weight(
-            state,
-            score[t],
-            entry_mask[t],
-            close[t],
-            adv20[t],
-            ind_codes,
-            star_arr,
-            capital_cny=float(cap_series[t]),
-            regime_scale=float(budgets[t]),
-            min_k=min_k,
-            max_k=max_k,
-            adv_cap_pct=adv_cap_pct,
-            stock_adv_gate_pct=stock_adv_gate_pct,
-            hold_adv_relax=hold_adv_relax,
-            sell_buffer_mult=sell_buffer_mult,
-            min_hold_days=min_hold_days,
-            max_ind_weight=max_ind_weight,
-            ema_span=ema_span,
-            max_daily_k_step=max_daily_k_step,
-            rebalance_buffer_mult=rebalance_buffer_mult,
-            enforce_star_200_lot=enforce_star_200_lot,
+        b_t = float(budgets[t])
+        is_rebal = (
+            (rebal_every <= 1)
+            or (t == 0)
+            or ((t % rebal_every) == 0)
+            or (abs(b_t - last_rebal_budget) > 0.08)
+            or (float(np.sum(last_w)) <= 1e-6 and b_t > 1e-6)
         )
-        w_out[t] = w_t
-        k_out[t] = k_t
-        buf_out[t] = buf_t
+        if is_rebal:
+            w_t, buf_t, k_t = step_adaptive_equal_weight(
+                state,
+                score[t],
+                entry_mask[t],
+                close[t],
+                adv20[t],
+                ind_codes,
+                star_arr,
+                capital_cny=float(cap_series[t]),
+                regime_scale=b_t,
+                min_k=min_k,
+                max_k=max_k,
+                adv_cap_pct=adv_cap_pct,
+                stock_adv_gate_pct=stock_adv_gate_pct,
+                hold_adv_relax=hold_adv_relax,
+                sell_buffer_mult=sell_buffer_mult,
+                min_hold_days=min_hold_days,
+                max_ind_weight=max_ind_weight,
+                ema_span=ema_span,
+                max_daily_k_step=max_daily_k_step,
+                rebalance_buffer_mult=rebalance_buffer_mult,
+                enforce_star_200_lot=enforce_star_200_lot,
+            )
+            last_w = w_t
+            last_k = k_t
+            last_rebal_budget = b_t
+            w_out[t] = w_t
+            k_out[t] = k_t
+            buf_out[t] = buf_t
+        else:
+            state.held_age = {i: age + 1 for i, age in state.held_age.items()}
+            w_out[t] = last_w
+            k_out[t] = last_k
+            buf_out[t] = 1.0
 
     return w_out, k_out, buf_out
 
@@ -646,6 +668,7 @@ def simulate_adaptive_equal_weight_backtest(
     sh_on_eval: np.ndarray | None = None,
     sh_intra_eval: np.ndarray | None = None,
     sync_held_age_to_executed: bool = True,
+    rebalance_every_days: int = 1,
     trading_days_per_year: int = 242,
 ) -> dict[str, Any]:
     """Run closed-loop daily next-open A-share simulation with live compounded NAV feedback."""
@@ -680,11 +703,14 @@ def simulate_adaptive_equal_weight_backtest(
     stamp_rate = float(stamp_duty_bps) * 1e-4
     sh_cost_rate = float(shield_cost_bps) * 1e-4
 
+    rebal_every = max(1, int(rebalance_every_days))
     state = AdaptiveEqualWeightState.create(min_k=min_k)
     actual_held_age: dict[int, int] = {}
     pending_w = np.zeros(n_s, dtype=np.float64)
     pending_buf = compute_dynamic_rebalance_buffer(min_k, buffer_mult=rebalance_buffer_mult, min_k=min_k)
     prev_pending_lev = 0.0
+    last_rebal_scale = -1.0
+    last_k = int(min_k)
     total_executed_orders = 0
     total_sig_orders = 0
     total_clipped_orders = 0
@@ -810,36 +836,54 @@ def simulate_adaptive_equal_weight_backtest(
         prev_close = safe_close_t
         price_for_lots = raw_px_t if raw_px_t is not None else safe_close_t
 
-        pending_w, dyn_buf, cur_k = step_adaptive_equal_weight(
-            state,
-            score_eval[t],
-            entry_eval[t],
-            price_for_lots,
-            adv20_eval[t],
-            ind_codes,
-            star_arr,
-            capital_cny=live_aum_for_signal,
-            regime_scale=float(regime_scale_eval[t]),
-            min_k=min_k,
-            max_k=max_k,
-            adv_cap_pct=adv_cap_pct,
-            stock_adv_gate_pct=stock_adv_gate_pct,
-            hold_adv_relax=hold_adv_relax,
-            sell_buffer_mult=sell_buffer_mult,
-            min_hold_days=min_hold_days,
-            max_ind_weight=max_ind_weight,
-            ema_span=ema_span,
-            max_daily_k_step=max_daily_k_step,
-            rebalance_buffer_mult=rebalance_buffer_mult,
-            enforce_star_200_lot=enforce_star_200_lot,
-            increment_hold_age=(not sync_held_age_to_executed),
+        cur_scale_t = float(regime_scale_eval[t])
+        is_rebal_day = (
+            (rebal_every <= 1)
+            or (t == 0)
+            or ((t % rebal_every) == 0)
+            or (abs(cur_scale_t - last_rebal_scale) > 0.08)
+            or (prev_pending_lev <= 1e-6 and cur_scale_t > 1e-6)
         )
-        equity_weights[t] = pending_w
-        target_k_arr[t] = cur_k
-        rebalance_buffer_arr[t] = dyn_buf
-        cur_pending_lev = float(np.sum(pending_w))
-        pending_buf = 0.0 if abs(cur_pending_lev - prev_pending_lev) > 0.05 else dyn_buf
-        prev_pending_lev = cur_pending_lev
+        if is_rebal_day:
+            pending_w, dyn_buf, cur_k = step_adaptive_equal_weight(
+                state,
+                score_eval[t],
+                entry_eval[t],
+                price_for_lots,
+                adv20_eval[t],
+                ind_codes,
+                star_arr,
+                capital_cny=live_aum_for_signal,
+                regime_scale=cur_scale_t,
+                min_k=min_k,
+                max_k=max_k,
+                adv_cap_pct=adv_cap_pct,
+                stock_adv_gate_pct=stock_adv_gate_pct,
+                hold_adv_relax=hold_adv_relax,
+                sell_buffer_mult=sell_buffer_mult,
+                min_hold_days=min_hold_days,
+                max_ind_weight=max_ind_weight,
+                ema_span=ema_span,
+                max_daily_k_step=max_daily_k_step,
+                rebalance_buffer_mult=rebalance_buffer_mult,
+                enforce_star_200_lot=enforce_star_200_lot,
+                increment_hold_age=(not sync_held_age_to_executed),
+            )
+            last_rebal_scale = cur_scale_t
+            last_k = cur_k
+            equity_weights[t] = pending_w
+            target_k_arr[t] = cur_k
+            rebalance_buffer_arr[t] = dyn_buf
+            cur_pending_lev = float(np.sum(pending_w))
+            pending_buf = 0.0 if abs(cur_pending_lev - prev_pending_lev) > 0.05 else dyn_buf
+            prev_pending_lev = cur_pending_lev
+        else:
+            if not sync_held_age_to_executed:
+                state.held_age = {i: age + 1 for i, age in state.held_age.items()}
+            equity_weights[t] = pending_w
+            target_k_arr[t] = last_k
+            rebalance_buffer_arr[t] = 1.0
+            pending_buf = 1.0
 
     if use_aligned_shield:
         tot_ret = tot_ret_aligned

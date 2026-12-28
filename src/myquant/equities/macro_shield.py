@@ -31,6 +31,7 @@ MACRO_SHIELD_POOLS: dict[str, list[str]] = {
         "159981.SZ",
     ],
     "money_market_only": ["511880.SH"],
+    "all_weather_erc": ["511260.SH", "518880.SH"],
 }
 
 
@@ -287,6 +288,54 @@ def compute_simple_ma60_bear_regime(
     return np.isfinite(sc_ew_ma) & (sc_ew_nav < sc_ew_ma)
 
 
+def compute_vol_target_equity_budget(
+    ret: np.ndarray,
+    traded: np.ndarray,
+    base_mask: np.ndarray,
+    mv_rank: np.ndarray,
+    *,
+    smallcap_mv_pct: float = 0.40,
+    vol_target: float = 0.14,
+    min_weight: float = 0.25,
+    max_weight: float = 0.80,
+    ema_span: int = 5,
+    ann_days: int = 242,
+) -> np.ndarray:
+    """Moreira-Muir (2017) continuous causal volatility-managed equity weight with zero binary cliff.
+
+    Scales equity allocation inversely to `max(vol20, vol60)` of the liquid small-cap equal-weight
+    market return, clipped to `[min_weight, max_weight]` and smoothed with a short causal EMA.
+    """
+    n_t = ret.shape[0]
+    if n_t == 0:
+        return np.zeros(0, dtype=np.float64)
+    lo_w = float(np.clip(min_weight, 0.0, 1.0))
+    hi_w = float(np.clip(max_weight, lo_w, 1.0))
+    mid_w = 0.5 * (lo_w + hi_w)
+
+    ret_a = np.where(traded, ret, np.nan)
+    sc_r = safe_row_mean(ret_a, base_mask & (mv_rank <= float(smallcap_mv_pct)))
+    s_r = pd.Series(sc_r)
+    sqrt_ann = float(np.sqrt(ann_days))
+    vol20 = (s_r.rolling(20, min_periods=10).std() * sqrt_ann).to_numpy(dtype=np.float64)
+    vol60 = (s_r.rolling(60, min_periods=20).std() * sqrt_ann).to_numpy(dtype=np.float64)
+
+    sigma_eff = np.where(
+        np.isfinite(vol20) & np.isfinite(vol60),
+        np.maximum(vol20, vol60),
+        np.where(np.isfinite(vol20), vol20, np.where(np.isfinite(vol60), vol60, np.nan)),
+    )
+    raw_w = np.where(
+        np.isfinite(sigma_eff) & (sigma_eff > 1e-4),
+        np.clip(float(vol_target) / np.where(sigma_eff > 1e-4, sigma_eff, 1.0), lo_w, hi_w),
+        mid_w,
+    )
+    if ema_span > 1:
+        smoothed = pd.Series(raw_w).ewm(span=int(ema_span), adjust=False).mean().to_numpy(dtype=np.float64)
+        return np.clip(smoothed, lo_w, hi_w)
+    return raw_w
+
+
 def compute_bear_regime_for_config(
     close_p: np.ndarray,
     ret: np.ndarray,
@@ -296,9 +345,9 @@ def compute_bear_regime_for_config(
     limit_down: np.ndarray,
     cfg: SmallCapMLConfig,
 ) -> np.ndarray:
-    """Dispatch bear-regime detection according to `cfg.bear_regime_mode`."""
+    """Dispatch binary bear-regime detection according to `cfg.bear_regime_mode`."""
     mode = getattr(cfg, "bear_regime_mode", "state_machine")
-    if mode == "off":
+    if mode in ("off", "vol_target"):
         return np.zeros(close_p.shape[0], dtype=bool)
     if mode == "simple_ma60":
         return compute_simple_ma60_bear_regime(ret, traded, base_mask, mv_rank, ma_window=60)
@@ -401,6 +450,73 @@ def compute_liquidity_regime_signals(
     else:
         frozen_liquidity = frozen_raw
     return bear_fast_exit, frozen_liquidity
+
+
+def compute_equity_risk_budget_for_config(
+    close_p: np.ndarray,
+    ret: np.ndarray,
+    traded: np.ndarray,
+    base_mask: np.ndarray,
+    mv_rank: np.ndarray,
+    limit_down: np.ndarray,
+    all_dates: pd.DatetimeIndex,
+    cfg: SmallCapMLConfig,
+    *,
+    margin_balance: np.ndarray | None = None,
+    margin_buy: np.ndarray | None = None,
+    amount: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute causal `(regime_budget, active_eq, in_bear, bear_fast_exit, frozen_liq)` for any mode."""
+    n_t = len(all_dates)
+    mode = getattr(cfg, "bear_regime_mode", "state_machine")
+    in_bear = compute_bear_regime_for_config(close_p, ret, traded, base_mask, mv_rank, limit_down, cfg)
+    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
+        n_t,
+        mode=cfg.liquidity_regime_mode,
+        margin_balance=margin_balance,
+        margin_buy=margin_buy,
+        amount=amount,
+        traded=traded,
+        z_window=cfg.liquidity_z_window,
+        ignite_z=cfg.liquidity_ignite_z,
+        market_amount_ignite_z=cfg.market_amount_ignite_z,
+        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
+        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
+        frozen_z=cfg.liquidity_frozen_z,
+        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
+    )
+    is_april = np.asarray(all_dates.month == 4, dtype=bool)
+    if mode == "vol_target":
+        regime_budget = compute_vol_target_equity_budget(
+            ret,
+            traded,
+            base_mask,
+            mv_rank,
+            smallcap_mv_pct=cfg.smallcap_mv_pct,
+            vol_target=float(getattr(cfg, "equity_vol_target", 0.14)),
+            min_weight=float(getattr(cfg, "min_equity_weight", 0.25)),
+            max_weight=float(getattr(cfg, "max_equity_weight", 0.80)),
+            ema_span=int(getattr(cfg, "vol_target_ema_span", 5)),
+            ann_days=int(cfg.trading_days_per_year),
+        )
+        if cfg.april_scale < 1.0:
+            regime_budget = np.where(is_april, regime_budget * float(cfg.april_scale), regime_budget)
+        if cfg.liquidity_regime_mode != "off":
+            regime_budget = np.where(frozen_liq, regime_budget * float(cfg.liquidity_frozen_scale), regime_budget)
+        active_eq = regime_budget > 1e-6
+        return regime_budget, active_eq, in_bear, bear_fast_exit, frozen_liq
+
+    effective_bear = in_bear & (~bear_fast_exit)
+    active_eq = (
+        (~effective_bear)
+        & ((~is_april) | (cfg.april_scale > 0.0))
+        & ((~frozen_liq) | (cfg.liquidity_frozen_scale > 0.0))
+    )
+    regime_budget = np.ones(n_t, dtype=np.float64)
+    regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
+    regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
+    regime_budget = np.where(effective_bear, 0.0, regime_budget)
+    return regime_budget, active_eq, in_bear, bear_fast_exit, frozen_liq
 
 
 def build_bond_gold_trend_shield(
@@ -640,6 +756,69 @@ def overlay_idle_cash_with_etf_aligned(
     return eq_ret + prev_cash_w * sh_on + cash_w * sh_intra - cost
 
 
+def build_all_weather_erc_weights(
+    ret_df: pd.DataFrame,
+    elig_df: pd.DataFrame,
+    *,
+    vol_window: int = 60,
+    rebal_weeks: int = 4,
+    week_phase: int = 0,
+    min_vol: float = 0.025,
+) -> pd.DataFrame:
+    """Trend-free permanent inverse-volatility defensive core (10Y Treasury + Gold, monthly rebalanced).
+
+    Zero momentum, zero moving-average timing, zero top-K winner chasing: allocates purely by
+    trailing causal inverse volatility across eligible sovereign bond (`511260.SH`) and gold
+    (`518880.SH`) ETFs, falling back to money market (`511880.SH`) if neither is eligible.
+    """
+    cols = list(DOMESTIC_MACRO_ETFS.keys())
+    col_idx = {c: i for i, c in enumerate(cols)}
+    dates = ret_df.index
+    n_t = len(dates)
+    w_out = np.zeros((n_t, len(cols)), dtype=np.float64)
+    if n_t == 0:
+        return pd.DataFrame(w_out, index=dates, columns=cols)
+
+    vol = ret_df.rolling(vol_window, min_periods=min(vol_window, max(20, vol_window // 2))).std() * np.sqrt(242.0)
+
+    dates_naive = dates.tz_localize(None) if dates.tz is not None else dates
+    anchor_monday = pd.Timestamp("2018-01-01")
+    abs_wk = ((dates_naive.normalize() - anchor_monday).days // 7).to_numpy(dtype=np.int64)
+    rw = max(1, int(rebal_weeks))
+    phase = int(week_phase) % rw
+    wk_ends = np.flatnonzero(abs_wk[:-1] != abs_wk[1:])
+    rebal_days = np.zeros(n_t, dtype=bool)
+    if len(wk_ends) > 0:
+        rebal_days[wk_ends[abs_wk[wk_ends] % rw == phase]] = True
+    if n_t > 0 and int(dates_naive[-1].weekday()) == 4 and (int(abs_wk[-1]) % rw == phase):
+        rebal_days[-1] = True
+
+    core_assets = ("511260.SH", "518880.SH")
+    cash_etf = "511880.SH"
+    curr_w = np.zeros(len(cols), dtype=np.float64)
+    curr_w[col_idx[cash_etf]] = 1.0
+
+    for t in range(n_t):
+        if t == 0 or rebal_days[t]:
+            w_t = np.zeros(len(cols), dtype=np.float64)
+            avail = [c for c in core_assets if c in elig_df.columns and bool(elig_df[c].iloc[t])]
+            if not avail:
+                w_t[col_idx[cash_etf]] = 1.0
+            else:
+                inv_v = []
+                for c in avail:
+                    v_c = float(vol[c].iloc[t]) if (c in vol.columns and np.isfinite(vol[c].iloc[t])) else 0.08
+                    inv_v.append(1.0 / max(v_c, float(min_vol)))
+                inv_arr = np.asarray(inv_v, dtype=np.float64)
+                inv_arr /= float(np.sum(inv_arr))
+                for wr, c in zip(inv_arr, avail):
+                    w_t[col_idx[c]] = float(wr)
+            curr_w = w_t
+        w_out[t] = curr_w
+
+    return pd.DataFrame(w_out, index=dates, columns=cols)
+
+
 def _build_shield_signal_weights(
     dates: pd.DatetimeIndex,
     cfg: SmallCapMLConfig,
@@ -656,6 +835,15 @@ def _build_shield_signal_weights(
         w_df = pd.DataFrame(0.0, index=dates, columns=cols)
         w_df["511880.SH"] = 1.0
         return w_df
+
+    if cfg.shield_pool == "all_weather_erc":
+        return build_all_weather_erc_weights(
+            ret_tr,
+            elig_df,
+            vol_window=60,
+            rebal_weeks=max(4, int(cfg.shield_rebal_weeks)),
+            week_phase=week_phase,
+        )
 
     if cfg.shield_pool == "bond_gold_trend":
         gold_nav = np.cumprod(1.0 + ret_tr["518880.SH"].to_numpy())

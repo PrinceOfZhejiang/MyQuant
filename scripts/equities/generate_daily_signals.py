@@ -35,14 +35,18 @@ from myquant.equities.config import (
     SmallCapMLConfig,
 )
 from myquant.equities.features import build_packed_smallcap_features, rolling_mean
+from dataclasses import replace
+
 from myquant.equities.macro_shield import (
     build_macro_shield,
     compute_bear_regime,
     compute_bear_regime_for_config,
+    compute_equity_risk_budget_for_config,
     compute_liquidity_regime_signals,
 )
 from myquant.equities.models import (
     build_training_targets,
+    neutralize_cross_section_styles,
     train_smallcap_ml_ensemble,
 )
 from myquant.equities.portfolio_optimizer import (
@@ -353,6 +357,9 @@ def generate_live_signals(
         n_ind,
         cfg,
         limit_down_open=univ.limit_down_open,
+        pv_mv=univ.pv_mv,
+        amt_20=univ.amt_20,
+        vol_20=univ.vol_20,
     )
 
     # With real account state we only need score smoothing (+ adaptive EMA seed under adaptive_equal_weight), else replay window
@@ -384,33 +391,35 @@ def generate_live_signals(
     del X_packed, train_tgts, ens_out
     gc.collect()
 
+    if bool(getattr(cfg, "neutralize_score_styles", False)):
+        score_ens = neutralize_cross_section_styles(
+            score_ens,
+            univ.smallcap_pool,
+            ind_codes,
+            n_ind,
+            univ.pv_mv,
+            univ.amt_20,
+            univ.vol_20,
+            min_pool_obs=20,
+        )
     score_smooth = rolling_mean(score_ens, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else score_ens
 
-    in_bear = compute_bear_regime_for_config(
+    cfg_eff_budget = replace(cfg, liquidity_regime_mode=effective_liq_mode)
+    regime_budget, _active_eq, in_bear, bear_fast_exit, frozen_liq = compute_equity_risk_budget_for_config(
         close_p,
         ret,
         traded,
         univ.base_liquid,
         univ.mv_rank,
         univ.limit_down,
-        cfg,
-    )
-    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
-        n_t,
-        mode=effective_liq_mode,
+        dates,
+        cfg_eff_budget,
         margin_balance=margin_bal,
         margin_buy=margin_buy,
         amount=amount_p,
-        traded=traded,
-        z_window=cfg.liquidity_z_window,
-        ignite_z=cfg.liquidity_ignite_z,
-        market_amount_ignite_z=cfg.market_amount_ignite_z,
-        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
-        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
-        frozen_z=cfg.liquidity_frozen_z,
-        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
     )
     is_april = np.asarray(dates.month == 4, dtype=bool)
+    effective_bear = in_bear & (~bear_fast_exit)
 
     # Apply live ST/delisting exclusion strictly on the latest signal day (zero historical look-ahead)
     live_st_excluded = 0
@@ -430,12 +439,6 @@ def generate_live_signals(
                 f"[LIVE ST GUARD] Excluded {live_st_excluded} live ST/delisting symbol(s) from {dates[-1].date()} candidates.",
                 flush=True,
             )
-
-    effective_bear = in_bear & (~bear_fast_exit)
-    regime_budget = np.ones(n_t, dtype=np.float64)
-    regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
-    regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
-    regime_budget = np.where(effective_bear, 0.0, regime_budget)
 
     effective_capital = (
         float(acct_state["portfolio_value"])

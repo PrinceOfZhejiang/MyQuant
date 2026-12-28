@@ -23,8 +23,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--parsimonious",
         action="store_true",
         help=(
-            "Use low-DOF parsimonious_production preset (no 2024 margin state machine, no April flat, "
-            "money-market 511880 idle parking, 15 bps slippage + 0.25 sqrt impact, 2% lagged ADV cap)."
+            "Use style-neutralized, low-turnover pure-equity parsimonious_production preset "
+            "(20/40d horizons, weekly rebalance, 15 bps + 0.25 sqrt impact, 2%% lagged ADV cap)."
+        ),
+    )
+    parser.add_argument(
+        "--all-weather",
+        action="store_true",
+        help=(
+            "Use institutional all_weather_production preset (style-neutral low-turnover equities + "
+            "Moreira-Muir continuous vol-target [25%%, 80%%] + permanent monthly inverse-vol 10Y Bond/Gold ERC)."
         ),
     )
     parser.add_argument(
@@ -35,21 +43,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bear-mode",
-        choices=("state_machine", "simple_ma60", "off"),
+        choices=("state_machine", "simple_ma60", "vol_target", "off"),
         default=None,
-        help="Bear-regime timing mode (default: off for --parsimonious, else state_machine).",
+        help="Equity risk-budget / bear-regime mode (default: vol_target for --all-weather, off for --parsimonious).",
     )
     parser.add_argument(
         "--liquidity-mode",
         choices=("margin_open", "margin_lag1", "market_amount", "off"),
         default=None,
-        help="Causal A-share liquidity regime mode (default: off for --parsimonious, else margin_open).",
+        help="Causal A-share liquidity regime mode (default: off for --parsimonious/--all-weather, else margin_open).",
     )
     parser.add_argument(
         "--shield",
-        choices=("domestic_plus_energy", "domestic_core", "bond_gold_trend", "money_market_only"),
+        choices=("domestic_plus_energy", "domestic_core", "bond_gold_trend", "money_market_only", "all_weather_erc"),
         default=None,
-        help="Macro ETF defensive shield pool (default: money_market_only for --parsimonious).",
+        help="Macro ETF defensive shield pool (default: all_weather_erc for --all-weather).",
     )
     parser.add_argument(
         "--shield-weighting",
@@ -125,7 +133,9 @@ def main() -> None:
     if args.impact_coeff is not None:
         base_kwargs["impact_coeff"] = args.impact_coeff
 
-    if args.parsimonious:
+    if args.all_weather:
+        cfg = SmallCapMLConfig.all_weather_production(**base_kwargs)
+    elif args.parsimonious:
         cfg = SmallCapMLConfig.parsimonious_production(**base_kwargs)
     elif args.arch == "legacy_lowvol_three_tree":
         base_kwargs.pop("portfolio_allocator", None)

@@ -30,6 +30,7 @@ from myquant.equities.macro_shield import (
     build_macro_shield_aligned,
     compute_bear_regime,
     compute_bear_regime_for_config,
+    compute_equity_risk_budget_for_config,
     compute_liquidity_regime_signals,
     overlay_idle_cash_with_etf,
     overlay_idle_cash_with_etf_aligned,
@@ -38,6 +39,7 @@ from myquant.equities.models import (
     build_industry_residual_target,
     build_open_to_open_target,
     build_training_targets,
+    neutralize_cross_section_styles,
     train_smallcap_ml_ensemble,
 )
 from myquant.equities.portfolio_optimizer import build_covariance_l1_weights
@@ -458,6 +460,9 @@ def run_smallcap_ml_backtest(
         n_ind,
         cfg,
         limit_down_open=univ.limit_down_open,
+        pv_mv=univ.pv_mv,
+        amt_20=univ.amt_20,
+        vol_20=univ.vol_20,
     )
     tgt_o10 = raw_tgts[10] if 10 in raw_tgts else build_open_to_open_target(open_p, traded, univ.limit_up_open, 10)
     ind_o10 = build_industry_residual_target(tgt_o10, univ.smallcap_pool, ind_codes, n_ind)
@@ -481,46 +486,36 @@ def run_smallcap_ml_backtest(
     oos_slice = np.asarray(eval_dates > is_cutoff, dtype=bool)
     model_ic_df = _summarize_model_ics(scores, univ.smallcap_pool, tgt_o10, ind_o10, eval_mask, is_slice, oos_slice)
 
-    # 5. Bear regime + April shield + causal liquidity state machine + portfolio construction
+    # 5. Optional causal score style-neutralization + equity risk budget (vol-target or regime filter)
     sc_ensemble = scores["probit_ensemble"]
+    if bool(getattr(cfg, "neutralize_score_styles", False)):
+        sc_ensemble = neutralize_cross_section_styles(
+            sc_ensemble,
+            univ.smallcap_pool,
+            ind_codes,
+            n_ind,
+            univ.pv_mv,
+            univ.amt_20,
+            univ.vol_20,
+            min_pool_obs=20,
+        )
     sc_smooth = rolling_mean(sc_ensemble, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else sc_ensemble
 
-    in_bear = compute_bear_regime_for_config(
+    regime_budget, active_eq, in_bear, bear_fast_exit, frozen_liq = compute_equity_risk_budget_for_config(
         close_p,
         ret,
         traded,
         univ.base_liquid,
         univ.mv_rank,
         univ.limit_down,
+        all_dates,
         cfg,
-    )
-    bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
-        len(all_dates),
-        mode=cfg.liquidity_regime_mode,
         margin_balance=panel_data.get("margin_balance"),
         margin_buy=panel_data.get("margin_buy"),
         amount=panel_data.get("amount"),
-        traded=traded,
-        z_window=cfg.liquidity_z_window,
-        ignite_z=cfg.liquidity_ignite_z,
-        market_amount_ignite_z=cfg.market_amount_ignite_z,
-        capitulation_margin_chg20=cfg.liquidity_capitulation_margin_chg20,
-        capitulation_rebound_z=cfg.liquidity_capitulation_rebound_z,
-        frozen_z=cfg.liquidity_frozen_z,
-        frozen_confirm_days=cfg.liquidity_frozen_confirm_days,
     )
     is_april = np.asarray(all_dates.month == 4, dtype=bool)
     effective_bear = in_bear & (~bear_fast_exit)
-    active_eq = (
-        (~effective_bear)
-        & ((~is_april) | (cfg.april_scale > 0.0))
-        & ((~frozen_liq) | (cfg.liquidity_frozen_scale > 0.0))
-    )
-
-    regime_budget = np.ones(len(all_dates), dtype=np.float64)
-    regime_budget = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), regime_budget)
-    regime_budget = np.where(is_april, float(cfg.april_scale), regime_budget)
-    regime_budget = np.where(effective_bear, 0.0, regime_budget)
 
     # 6. Realistic A-share equity simulation + pure-domestic macro ETF shield overlay
     bench_1000 = panel_data["bench_000852_SH"][eval_mask] if "bench_000852_SH" in panel_data else None
@@ -597,6 +592,7 @@ def run_smallcap_ml_backtest(
             sh_on_eval=sh_on_eval,
             sh_intra_eval=sh_intra_eval,
             sync_held_age_to_executed=True,
+            rebalance_every_days=int(getattr(cfg, "rebalance_every_days", 1)),
             trading_days_per_year=cfg.trading_days_per_year,
         )
         w_eval = sim_out["equity_weights"]

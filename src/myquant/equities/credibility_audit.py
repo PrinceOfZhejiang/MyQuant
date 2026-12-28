@@ -49,13 +49,16 @@ from myquant.equities.macro_shield import (
     build_macro_shield_aligned,
     compute_bear_regime_for_config,
     compute_liquidity_regime_signals,
+    compute_vol_target_equity_budget,
 )
 from myquant.equities.models import (
     build_industry_residual_target,
     build_open_to_open_target,
+    build_style_industry_residual_target,
     build_training_targets,
     combine_asymmetric_classifier_horizons,
     combine_gbdt_horizons,
+    neutralize_cross_section_styles,
     probit_rank_score,
     run_walkforward_right_tail_extratrees,
 )
@@ -203,6 +206,11 @@ def _train_right_tail_arm(
     predict_start_idx: int,
     small_sample_mode: bool,
     feature_importance_log: list[dict[str, object]] | None = None,
+    neutralize_styles: bool = False,
+    ind_codes: np.ndarray | None = None,
+    n_ind: int = 0,
+    pv_mv: np.ndarray | None = None,
+    amt_20: np.ndarray | None = None,
     tag: str,
     verbose: bool,
 ) -> np.ndarray:
@@ -260,6 +268,18 @@ def _train_right_tail_arm(
     ens = cfg.right_tail_reg_weight * probit_rank_score(sc_et, sc40_mask) + cfg.right_tail_cls_weight * probit_rank_score(
         sc_cls, sc40_mask
     )
+    if neutralize_styles:
+        assert ind_codes is not None and pv_mv is not None and amt_20 is not None
+        ens = neutralize_cross_section_styles(
+            ens,
+            sc40_mask,
+            ind_codes,
+            n_ind,
+            pv_mv,
+            amt_20,
+            vol_20,
+            min_pool_obs=20,
+        )
     return rolling_mean(ens, cfg.score_smooth_days, min_p=1) if cfg.score_smooth_days > 1 else ens
 
 
@@ -467,7 +487,57 @@ def run_credibility_audit_lab(
                 b_ret[1:] = np.where(ok_b, b_arr[1:] / np.where(ok_b, prev_b, 1.0) - 1.0, 0.0)
                 bench_extra_rets[b_label] = b_ret
 
-    # Build targets: clean censored vs legacy uncensored
+    # Build first-principles configs (pure-equity neutral low-turnover & All-Weather vol-target ERC)
+    neutral_horizons = cfg.horizons if small_sample_mode else (20, 40)
+    neutral_h_weights = cfg.horizon_weights if small_sample_mode else (0.50, 0.50)
+    cfg_neutral = SmallCapMLConfig.parsimonious_production(
+        equity_data_dir=cfg.equity_data_dir,
+        macro_etf_dir=cfg.macro_etf_dir,
+        panel_filename=cfg.panel_filename,
+        hetero_filename=cfg.hetero_filename,
+        hetero_extra_filename=cfg.hetero_extra_filename,
+        eval_start=cfg.eval_start,
+        eval_end=cfg.eval_end,
+        is_end=cfg.is_end,
+        feature_set=cfg.feature_set,
+        horizons=neutral_horizons,
+        horizon_weights=neutral_h_weights,
+        n_seeds=cfg.n_seeds,
+        num_threads=cfg.num_threads,
+        trading_days_per_year=cfg.trading_days_per_year,
+    )
+    cfg_allweather = SmallCapMLConfig.all_weather_production(
+        equity_data_dir=cfg.equity_data_dir,
+        macro_etf_dir=cfg.macro_etf_dir,
+        panel_filename=cfg.panel_filename,
+        hetero_filename=cfg.hetero_filename,
+        hetero_extra_filename=cfg.hetero_extra_filename,
+        eval_start=cfg.eval_start,
+        eval_end=cfg.eval_end,
+        is_end=cfg.is_end,
+        feature_set=cfg.feature_set,
+        horizons=neutral_horizons,
+        horizon_weights=neutral_h_weights,
+        n_seeds=cfg.n_seeds,
+        num_threads=cfg.num_threads,
+        trading_days_per_year=cfg.trading_days_per_year,
+    )
+
+    # Build targets: new style-neutralized censored vs old industry-residual clean vs legacy uncensored
+    raw_tgts_neutral, train_tgts_neutral = build_training_targets(
+        open_p,
+        ret,
+        traded,
+        univ_clean.limit_up_open,
+        univ_clean.smallcap_pool,
+        ind_codes,
+        n_ind,
+        cfg_neutral,
+        limit_down_open=univ_clean.limit_down_open,
+        pv_mv=univ_clean.pv_mv,
+        amt_20=univ_clean.amt_20,
+        vol_20=univ_clean.vol_20,
+    )
     raw_tgts_clean, train_tgts_clean = build_training_targets(
         open_p,
         ret,
@@ -490,30 +560,42 @@ def run_credibility_audit_lab(
         cfg_legacy,
         limit_down_open=None,
     )
-    tgt_o10_clean = (
-        raw_tgts_clean[10]
-        if 10 in raw_tgts_clean
+    tgt_o20_clean = (
+        raw_tgts_neutral[20]
+        if 20 in raw_tgts_neutral
         else build_open_to_open_target(
             open_p,
             traded,
             univ_clean.limit_up_open,
-            10,
+            20,
             limit_down_open=univ_clean.limit_down_open,
             handle_censoring=True,
-            max_exit_delay=cfg_clean.target_censor_delay_days,
-            censor_loss=cfg_clean.target_censor_loss,
+            max_exit_delay=cfg_neutral.target_censor_delay_days,
+            censor_loss=cfg_neutral.target_censor_loss,
         )
     )
-    tgt_o10_legacy = (
-        raw_tgts_legacy[10]
-        if 10 in raw_tgts_legacy
-        else build_open_to_open_target(open_p, traded, univ_legacy.limit_up_open, 10, handle_censoring=False)
+    tgt_o20_legacy = (
+        raw_tgts_legacy[20]
+        if 20 in raw_tgts_legacy
+        else build_open_to_open_target(open_p, traded, univ_legacy.limit_up_open, 20, handle_censoring=False)
     )
-    ind_o10_clean = build_industry_residual_target(tgt_o10_clean, univ_clean.smallcap_pool, ind_codes, n_ind)
-    del raw_tgts_clean, raw_tgts_legacy
+    style_o20_clean = (
+        train_tgts_neutral[20]
+        if 20 in train_tgts_neutral
+        else build_style_industry_residual_target(
+            tgt_o20_clean,
+            univ_clean.smallcap_pool,
+            ind_codes,
+            n_ind,
+            univ_clean.pv_mv,
+            univ_clean.amt_20,
+            univ_clean.vol_20,
+        )
+    )
+    del raw_tgts_neutral, raw_tgts_clean, raw_tgts_legacy
     gc.collect()
 
-    # Build clean 84-feature matrix and train Arms 1, 2, 4 serially
+    # Build clean 84-feature matrix and train Arms 1, 2, 3 serially
     if verbose:
         print("[CredibilityAudit] Building clean 84-feature qfq-invariant packed matrix...", flush=True)
     X_clean = build_packed_smallcap_features(
@@ -530,31 +612,43 @@ def run_credibility_audit_lab(
 
     primary_seeds = int(cfg.n_seeds)
     aux_seeds = min(primary_seeds, 2)
-    extra_emb = int(cfg_clean.target_censor_delay_days)
-    gain_log_clean: list[dict[str, object]] = []
+    extra_emb = int(cfg_neutral.target_censor_delay_days)
+    gain_log_neutral: list[dict[str, object]] = []
 
     if verbose:
-        print(f"[CredibilityAudit] [Arm 1/4] Clean 84f model (seeds={primary_seeds}, censored, extra_emb={extra_emb})...", flush=True)
-    sc_clean = _train_right_tail_arm(
+        print(
+            f"[CredibilityAudit] [Arm 1/4] NEW First-Principles Style-Neutral 84f "
+            f"(horizons={cfg_neutral.horizons}, seeds={primary_seeds}, uniq=True, extra_emb={extra_emb})...",
+            flush=True,
+        )
+    sc_neutral = _train_right_tail_arm(
         X_clean,
         univ_clean.smallcap_pool,
-        train_tgts_clean,
+        train_tgts_neutral,
         univ_clean.vol_20,
         all_dates,
-        cfg_clean,
+        cfg_neutral,
         n_seeds=primary_seeds,
-        use_uniqueness_weights=False,
+        use_uniqueness_weights=True,
         extra_embargo=extra_emb,
         predict_start_idx=predict_start_idx,
         small_sample_mode=small_sample_mode,
-        feature_importance_log=gain_log_clean,
-        tag="clean_84f",
+        feature_importance_log=gain_log_neutral,
+        neutralize_styles=True,
+        ind_codes=ind_codes,
+        n_ind=n_ind,
+        pv_mv=univ_clean.pv_mv,
+        amt_20=univ_clean.amt_20,
+        tag="style_neutral_lowto_84f",
         verbose=verbose,
     )
 
     if verbose:
-        print(f"[CredibilityAudit] [Arm 2/4] Clean 84f + Sample Uniqueness model (seeds={aux_seeds})...", flush=True)
-    sc_uniq = _train_right_tail_arm(
+        print(
+            f"[CredibilityAudit] [Arm 2/4] OLD Clean 84f Industry-Residual baseline (seeds={aux_seeds})...",
+            flush=True,
+        )
+    sc_old_clean = _train_right_tail_arm(
         X_clean,
         univ_clean.smallcap_pool,
         train_tgts_clean,
@@ -562,36 +656,44 @@ def run_credibility_audit_lab(
         all_dates,
         cfg_clean,
         n_seeds=aux_seeds,
-        use_uniqueness_weights=True,
+        use_uniqueness_weights=False,
         extra_embargo=extra_emb,
         predict_start_idx=predict_start_idx,
         small_sample_mode=small_sample_mode,
-        tag="parsimonious_uniq_84f",
+        tag="old_clean_84f",
         verbose=verbose,
     )
 
     if verbose:
-        print("[CredibilityAudit] [Arm 3/4] Null-hypothesis target-permutation sanity check (seeds=1)...", flush=True)
-    null_tgts = permute_targets_cross_sectionally(train_tgts_clean, univ_clean.smallcap_pool, seed=202604)
+        print(
+            "[CredibilityAudit] [Arm 3/4] Null-hypothesis target-permutation check on NEW style-neutral pipeline (seeds=1)...",
+            flush=True,
+        )
+    null_tgts = permute_targets_cross_sectionally(train_tgts_neutral, univ_clean.smallcap_pool, seed=202604)
     sc_null = _train_right_tail_arm(
         X_clean,
         univ_clean.smallcap_pool,
         null_tgts,
         univ_clean.vol_20,
         all_dates,
-        cfg_clean,
+        cfg_neutral,
         n_seeds=1,
-        use_uniqueness_weights=False,
+        use_uniqueness_weights=True,
         extra_embargo=extra_emb,
         predict_start_idx=predict_start_idx,
         small_sample_mode=small_sample_mode,
-        tag="null_permuted",
+        neutralize_styles=True,
+        ind_codes=ind_codes,
+        n_ind=n_ind,
+        pv_mv=univ_clean.pv_mv,
+        amt_20=univ_clean.amt_20,
+        tag="null_permuted_neutral",
         verbose=verbose,
     )
-    del X_clean, train_tgts_clean, null_tgts
+    del X_clean, train_tgts_neutral, train_tgts_clean, null_tgts
     gc.collect()
 
-    # Build legacy 85-feature matrix ONLY for Arm 4 (to quantify historical leakage impact) and free immediately
+    # Build legacy 85-feature matrix ONLY for Arm 4 (historical baseline continuity) and free immediately
     if verbose:
         print(f"[CredibilityAudit] [Arm 4/4] Legacy leaky 85f reference (seeds={aux_seeds})...", flush=True)
     X_legacy = build_packed_smallcap_features(
@@ -622,7 +724,7 @@ def run_credibility_audit_lab(
     del X_legacy, train_tgts_legacy, hetero_data, hetero_extra_data
     gc.collect()
 
-    # Build regime masks & ETF shields (money market vs full macro ETF, aligned vs legacy)
+    # Build equity risk budgets: always-on, static 60/40, Moreira-Muir vol-target, simple MA60, old state machine
     in_bear_full = compute_bear_regime_for_config(
         close_p, ret, traded, univ_clean.base_liquid, univ_clean.mv_rank, univ_clean.limit_down, replace(cfg_clean, bear_regime_mode="state_machine")
     )
@@ -648,20 +750,34 @@ def run_credibility_audit_lab(
     eff_bear_full = in_bear_full & (~bear_fast_exit)
 
     budget_always_on = np.ones(n_t, dtype=np.float64)
+    budget_static_60 = np.full(n_t, 0.60, dtype=np.float64)
+    budget_vol_target = compute_vol_target_equity_budget(
+        ret,
+        traded,
+        univ_clean.base_liquid,
+        univ_clean.mv_rank,
+        smallcap_mv_pct=cfg_allweather.smallcap_mv_pct,
+        vol_target=cfg_allweather.equity_vol_target,
+        min_weight=cfg_allweather.min_equity_weight,
+        max_weight=cfg_allweather.max_equity_weight,
+        ema_span=cfg_allweather.vol_target_ema_span,
+        ann_days=cfg_allweather.trading_days_per_year,
+    )
     budget_ma60 = np.where(in_bear_ma60, 0.0, 1.0)
     budget_full = np.ones(n_t, dtype=np.float64)
     budget_full = np.where(frozen_liq, float(cfg.liquidity_frozen_scale), budget_full)
     budget_full = np.where(is_april, float(cfg.april_scale), budget_full)
     budget_full = np.where(eff_bear_full, 0.0, budget_full)
 
-    # Load macro ETF shields (aligned & legacy) and money-market cash proxy
+    # Load ETF shields: permanent trend-free All-Weather ERC (10Y Bond + Gold), money-market, and legacy macro pool
     sh_full_legacy_all, _, _ = build_macro_shield(all_dates, cfg_legacy)
     sh_full_cc_all, sh_full_on_all, sh_full_intra_all, _, _ = build_macro_shield_aligned(all_dates, cfg_clean)
     cfg_mm = replace(cfg_clean, shield_pool="money_market_only")
     sh_mm_cc_all, sh_mm_on_all, sh_mm_intra_all, _, _ = build_macro_shield_aligned(all_dates, cfg_mm)
+    sh_erc_cc_all, sh_erc_on_all, sh_erc_intra_all, _, _ = build_macro_shield_aligned(all_dates, cfg_allweather)
     zero_vec = np.zeros(len(eval_dates), dtype=np.float64)
 
-    # Extract eval slices and free full panel_data to minimize RAM
+    # Extract eval slices
     open_ev = open_p[eval_mask]
     close_ev = close_p[eval_mask]
     traded_ev = traded[eval_mask]
@@ -678,13 +794,15 @@ def run_credibility_audit_lab(
     entry_legacy_ev = univ_legacy.tradable_universe[eval_mask]
     raw_px_ev = univ_clean.raw_price_est[eval_mask] if univ_clean.raw_price_est is not None else close_ev
 
-    min_k_eff = min(cfg.adaptive_min_k, max(5, n_s // 4)) if small_sample_mode else cfg.adaptive_min_k
+    min_k_old = min(cfg.adaptive_min_k, max(5, n_s // 4)) if small_sample_mode else cfg.adaptive_min_k
+    min_k_new = min(cfg_neutral.adaptive_min_k, max(8, n_s // 3)) if small_sample_mode else cfg_neutral.adaptive_min_k
 
     def _run_sim(
         score_all: np.ndarray,
         *,
         budget_all: np.ndarray,
         legacy_sim: bool = False,
+        low_turnover_mode: bool = False,
         shield_mode: str = "zero",
         capital: float = 1_000_000.0,
         slippage_bps: float = 8.0,
@@ -702,6 +820,11 @@ def run_credibility_audit_lab(
             sh_on_e = None
             sh_intra_e = None
             sh_bps = cfg_legacy.effective_shield_cost_bps
+        elif shield_mode == "all_weather_erc":
+            sh_ret_e = sh_erc_cc_all[eval_mask]
+            sh_on_e = sh_erc_on_all[eval_mask]
+            sh_intra_e = sh_erc_intra_all[eval_mask]
+            sh_bps = cfg_allweather.effective_shield_cost_bps
         elif shield_mode == "money_market":
             sh_ret_e = sh_mm_cc_all[eval_mask]
             sh_on_e = sh_mm_on_all[eval_mask]
@@ -712,6 +835,10 @@ def run_credibility_audit_lab(
             sh_on_e = zero_vec
             sh_intra_e = zero_vec
             sh_bps = 0.0
+
+        cfg_p = cfg_neutral if low_turnover_mode else cfg
+        mk = min_k_new if low_turnover_mode else min_k_old
+        rebal_every = int(cfg_p.rebalance_every_days) if low_turnover_mode else 1
 
         return simulate_adaptive_equal_weight_backtest(
             open_eval=open_ev,
@@ -729,22 +856,22 @@ def run_credibility_audit_lab(
             sw_l1=sw_l1,
             is_star=is_star,
             initial_capital=capital,
-            min_k=min_k_eff,
-            max_k=cfg.adaptive_max_k,
-            adv_cap_pct=cfg.adaptive_adv_cap_pct,
-            stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
-            hold_adv_relax=cfg.adaptive_hold_adv_relax,
-            sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
-            min_hold_days=cfg.min_hold_days,
-            max_ind_weight=cfg.max_ind_weight,
-            ema_span=cfg.adaptive_ema_span,
-            max_daily_k_step=cfg.adaptive_max_daily_k_step,
-            rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
-            enforce_star_200_lot=cfg.enforce_star_200_lot,
+            min_k=mk,
+            max_k=cfg_p.adaptive_max_k,
+            adv_cap_pct=cfg_p.adaptive_adv_cap_pct,
+            stock_adv_gate_pct=cfg_p.adaptive_stock_adv_gate_pct,
+            hold_adv_relax=cfg_p.adaptive_hold_adv_relax,
+            sell_buffer_mult=cfg_p.adaptive_sell_buffer_mult,
+            min_hold_days=cfg_p.min_hold_days,
+            max_ind_weight=cfg_p.max_ind_weight,
+            ema_span=cfg_p.adaptive_ema_span,
+            max_daily_k_step=cfg_p.adaptive_max_daily_k_step,
+            rebalance_buffer_mult=cfg_p.adaptive_rebalance_buffer_mult,
+            enforce_star_200_lot=cfg_p.enforce_star_200_lot,
             max_adv_pct=max_adv_pct,
-            commission_bps=cfg.commission_bps,
+            commission_bps=cfg_p.commission_bps,
             slippage_bps=slippage_bps,
-            stamp_duty_bps=cfg.stamp_duty_bps,
+            stamp_duty_bps=cfg_p.stamp_duty_bps,
             shield_cost_bps=sh_bps,
             impact_coeff=impact_coeff,
             open_window_adv_frac=open_win_frac,
@@ -753,72 +880,86 @@ def run_credibility_audit_lab(
             sh_on_eval=sh_on_e,
             sh_intra_eval=sh_intra_e,
             sync_held_age_to_executed=(not legacy_sim),
-            trading_days_per_year=cfg.trading_days_per_year,
+            rebalance_every_days=rebal_every,
+            trading_days_per_year=cfg_p.trading_days_per_year,
         )
 
-    # Compute RankIC diagnostics across arms
+    # Compute O20 RankIC diagnostics across arms (aligned with new low-turnover horizon)
     pool_c_ev = univ_clean.smallcap_pool[eval_mask]
     pool_l_ev = univ_legacy.smallcap_pool[eval_mask]
-    ic_clean_full = _compute_rank_ic_stats(sc_clean[eval_mask], tgt_o10_clean[eval_mask], pool_c_ev)
-    ic_clean_post = (
-        _compute_rank_ic_stats(sc_clean[eval_mask][post_slice], tgt_o10_clean[eval_mask][post_slice], pool_c_ev[post_slice])
+    ic_neutral_full = _compute_rank_ic_stats(sc_neutral[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev)
+    ic_neutral_post = (
+        _compute_rank_ic_stats(sc_neutral[eval_mask][post_slice], tgt_o20_clean[eval_mask][post_slice], pool_c_ev[post_slice])
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
-    ic_uniq_full = _compute_rank_ic_stats(sc_uniq[eval_mask], tgt_o10_clean[eval_mask], pool_c_ev)
-    ic_uniq_post = (
-        _compute_rank_ic_stats(sc_uniq[eval_mask][post_slice], tgt_o10_clean[eval_mask][post_slice], pool_c_ev[post_slice])
+    ic_old_full = _compute_rank_ic_stats(sc_old_clean[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev)
+    ic_old_post = (
+        _compute_rank_ic_stats(sc_old_clean[eval_mask][post_slice], tgt_o20_clean[eval_mask][post_slice], pool_c_ev[post_slice])
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
-    ic_legacy_full = _compute_rank_ic_stats(sc_legacy[eval_mask], tgt_o10_legacy[eval_mask], pool_l_ev)
+    ic_legacy_full = _compute_rank_ic_stats(sc_legacy[eval_mask], tgt_o20_legacy[eval_mask], pool_l_ev)
     ic_legacy_post = (
-        _compute_rank_ic_stats(sc_legacy[eval_mask][post_slice], tgt_o10_legacy[eval_mask][post_slice], pool_l_ev[post_slice])
+        _compute_rank_ic_stats(sc_legacy[eval_mask][post_slice], tgt_o20_legacy[eval_mask][post_slice], pool_l_ev[post_slice])
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
-    ic_null_full = _compute_rank_ic_stats(sc_null[eval_mask], tgt_o10_clean[eval_mask], pool_c_ev)
+    ic_null_full = _compute_rank_ic_stats(sc_null[eval_mask], tgt_o20_clean[eval_mask], pool_c_ev)
     ic_null_post = (
-        _compute_rank_ic_stats(sc_null[eval_mask][post_slice], tgt_o10_clean[eval_mask][post_slice], pool_c_ev[post_slice])
+        _compute_rank_ic_stats(sc_null[eval_mask][post_slice], tgt_o20_clean[eval_mask][post_slice], pool_c_ev[post_slice])
         if np.any(post_slice)
         else {"mean_ic": 0.0, "icir": 0.0, "ic_tstat_nw": 0.0, "n_days": 0}
     )
 
-    # Pillar 1 & 2 simulations
+    # Pillar 1 & 2 simulations (Old vs New First-Principles Architecture)
     if verbose:
-        print("[CredibilityAudit] Running Pillar 1 & 2 simulations (hygiene delta & 3-layer attribution)...", flush=True)
+        print("[CredibilityAudit] Running Pillar 1 & 2 simulations (Old vs First-Principles All-Weather)...", flush=True)
     sim_legacy_full = _run_sim(
-        sc_legacy, budget_all=budget_full, legacy_sim=True, shield_mode="full_legacy", slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05
+        sc_legacy, budget_all=budget_full, legacy_sim=True, low_turnover_mode=False, shield_mode="full_legacy",
+        slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
     )
-    sim_clean_full = _run_sim(
-        sc_clean, budget_all=budget_full, legacy_sim=False, shield_mode="full_aligned", slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05
+    sim_old_full = _run_sim(
+        sc_old_clean, budget_all=budget_full, legacy_sim=False, low_turnover_mode=False, shield_mode="full_aligned",
+        slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
     )
-    sim_clean_full_mm = _run_sim(
-        sc_clean, budget_all=budget_full, legacy_sim=False, shield_mode="money_market", slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05
+    sim_old_pure_8 = _run_sim(
+        sc_old_clean, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=False, shield_mode="zero",
+        slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
     )
-    sim_clean_ma60_mm = _run_sim(
-        sc_clean, budget_all=budget_ma60, legacy_sim=False, shield_mode="money_market", slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05
+    sim_old_pure_real = _run_sim(
+        sc_old_clean, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=False, shield_mode="zero",
+        slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02,
     )
-    sim_clean_pure_8 = _run_sim(
-        sc_clean, budget_all=budget_always_on, legacy_sim=False, shield_mode="zero", slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05
+    sim_neutral_pure_8 = _run_sim(
+        sc_neutral, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=True, shield_mode="zero",
+        slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
     )
-    sim_clean_pure_real = _run_sim(
-        sc_clean, budget_all=budget_always_on, legacy_sim=False, shield_mode="zero", slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02
+    sim_neutral_pure_real = _run_sim(
+        sc_neutral, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=True, shield_mode="money_market",
+        slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02,
     )
-    sim_pars_pure = _run_sim(
-        sc_uniq, budget_all=budget_always_on, legacy_sim=False, shield_mode="money_market", slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02
+    sim_neutral_static60 = _run_sim(
+        sc_neutral, budget_all=budget_static_60, legacy_sim=False, low_turnover_mode=True, shield_mode="all_weather_erc",
+        slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02,
     )
-    sim_pars_ma60 = _run_sim(
-        sc_uniq, budget_all=budget_ma60, legacy_sim=False, shield_mode="money_market", slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02
+    sim_neutral_vt_mm = _run_sim(
+        sc_neutral, budget_all=budget_vol_target, legacy_sim=False, low_turnover_mode=True, shield_mode="money_market",
+        slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02,
+    )
+    sim_neutral_allweather = _run_sim(
+        sc_neutral, budget_all=budget_vol_target, legacy_sim=False, low_turnover_mode=True, shield_mode="all_weather_erc",
+        slippage_bps=15.0, impact_coeff=0.25, open_win_frac=0.15, max_adv_pct=0.02,
     )
     sim_null_pure = _run_sim(
-        sc_null, budget_all=budget_always_on, legacy_sim=False, shield_mode="zero", slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05
+        sc_null, budget_all=budget_always_on, legacy_sim=False, low_turnover_mode=True, shield_mode="zero",
+        slippage_bps=8.0, impact_coeff=0.0, max_adv_pct=0.05,
     )
 
     def _row_from_sim(name: str, sim: dict[str, Any], ic_f: float | None, ic_p: float | None, use_eq: bool = False) -> dict[str, Any]:
         r = sim["eq_ret"] if use_eq else sim["tot_ret"]
         lev = sim["eq_open_lev"]
-        act_pct = float(np.mean(lev > 0.05) * 100.0)
+        act_pct = float(np.mean(np.clip(lev, 0.0, 1.0)) * 100.0)
         avg_k = float(np.mean(sim["target_k"][lev > 0.05])) if np.any(lev > 0.05) else 0.0
         return _summarize_curve_row(
             name,
@@ -837,11 +978,11 @@ def run_credibility_audit_lab(
 
     hygiene_delta_audit: list[dict[str, Any]] = [
         _row_from_sim("1_legacy_85f_full_leaks", sim_legacy_full, ic_legacy_full["mean_ic"], ic_legacy_post["mean_ic"]),
-        _row_from_sim("2_clean_84f_full_shield_8bps", sim_clean_full, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"]),
-        _row_from_sim("3_clean_84f_pure_eq_8bps", sim_clean_pure_8, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"], use_eq=True),
-        _row_from_sim("4_clean_84f_pure_eq_realistic", sim_clean_pure_real, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"], use_eq=True),
-        _row_from_sim("5_parsimonious_uniq_pure_eq", sim_pars_pure, ic_uniq_full["mean_ic"], ic_uniq_post["mean_ic"]),
-        _row_from_sim("6_parsimonious_uniq_ma60_mm", sim_pars_ma60, ic_uniq_full["mean_ic"], ic_uniq_post["mean_ic"]),
+        _row_from_sim("2_old_clean_84f_pure_eq_realistic", sim_old_pure_real, ic_old_full["mean_ic"], ic_old_post["mean_ic"], use_eq=True),
+        _row_from_sim("3_new_neutral_lowto_pure_eq_8bps", sim_neutral_pure_8, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"], use_eq=True),
+        _row_from_sim("4_new_neutral_lowto_pure_eq_realistic", sim_neutral_pure_real, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
+        _row_from_sim("5_new_neutral_static_60_40_erc", sim_neutral_static60, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
+        _row_from_sim("6_new_neutral_all_weather_voltarget", sim_neutral_allweather, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
         _summarize_curve_row("7_benchmark_smallcap_ew", bench_sc_ew_ret, eval_dates, is_slice, post_slice, active_eq_pct=100.0, trading_days_per_year=cfg.trading_days_per_year),
     ]
     for b_nm, b_r in bench_extra_rets.items():
@@ -849,27 +990,32 @@ def run_credibility_audit_lab(
             _summarize_curve_row(b_nm, b_r, eval_dates, is_slice, post_slice, active_eq_pct=100.0, trading_days_per_year=cfg.trading_days_per_year)
         )
 
-    # Pillar 2: 3-Layer Decoupled Attribution & Formal Timing Tests
-    pure_excess_ret_8 = sim_clean_pure_8["eq_ret"] - bench_sc_ew_ret
-    pure_excess_ret_real = sim_clean_pure_real["eq_ret"] - bench_sc_ew_ret
-    pars_excess_ret = sim_pars_pure["tot_ret"] - bench_sc_ew_ret
+    # Pillar 2: 3-Layer Decoupled Attribution & STRICTLY LAGGED (T-1) Market-Timing Falsification
+    neutral_excess_real = sim_neutral_pure_real["eq_ret"] - bench_sc_ew_ret
+    old_excess_real = sim_old_pure_real["eq_ret"] - bench_sc_ew_ret
 
     decoupled_attribution: list[dict[str, Any]] = [
-        _row_from_sim("layerA_always_on_pure_eq_8bps", sim_clean_pure_8, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"], use_eq=True),
-        _summarize_curve_row("layerA_excess_vs_smallcap_ew_8bps", pure_excess_ret_8, eval_dates, is_slice, post_slice, active_eq_pct=100.0, trading_days_per_year=cfg.trading_days_per_year),
-        _summarize_curve_row("layerA_excess_vs_smallcap_ew_realistic", pure_excess_ret_real, eval_dates, is_slice, post_slice, active_eq_pct=100.0, trading_days_per_year=cfg.trading_days_per_year),
-        _row_from_sim("layerB_simple_ma60_plus_mm_8bps", sim_clean_ma60_mm, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"]),
-        _row_from_sim("layerC1_full_timing_plus_mm_8bps", sim_clean_full_mm, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"]),
-        _row_from_sim("layerC2_full_timing_plus_macro_etf_8bps", sim_clean_full, ic_clean_full["mean_ic"], ic_clean_post["mean_ic"]),
+        _row_from_sim("layerA_new_pure_eq_realistic", sim_neutral_pure_real, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
+        _summarize_curve_row("layerA_new_excess_vs_smallcap_ew_realistic", neutral_excess_real, eval_dates, is_slice, post_slice, active_eq_pct=100.0, trading_days_per_year=cfg.trading_days_per_year),
+        _summarize_curve_row("layerA_old_excess_vs_smallcap_ew_realistic", old_excess_real, eval_dates, is_slice, post_slice, active_eq_pct=100.0, trading_days_per_year=cfg.trading_days_per_year),
+        _row_from_sim("layerB_new_static_60_40_erc_realistic", sim_neutral_static60, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
+        _row_from_sim("layerC1_new_voltarget_plus_mm_realistic", sim_neutral_vt_mm, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
+        _row_from_sim("layerC2_new_voltarget_plus_erc_realistic", sim_neutral_allweather, ic_neutral_full["mean_ic"], ic_neutral_post["mean_ic"]),
+        _row_from_sim("layerD_old_hindsight_timing_plus_etf_8bps", sim_old_full, ic_old_full["mean_ic"], ic_old_post["mean_ic"]),
     ]
+
+    def _lag1_eval(b_all: np.ndarray) -> np.ndarray:
+        """Strictly lag close(t) signal by 1 trading day so budget[t-1] governs day-t return."""
+        lagged = np.concatenate([[b_all[0]], b_all[:-1]]) if len(b_all) > 0 else b_all
+        return lagged[eval_mask]
 
     timing_n_perm = 200 if small_sample_mode else 500
     timing_falsification: list[dict[str, Any]] = [
         {
-            "timing_rule": "simple_ma60_vs_money_market",
+            "timing_rule": "simple_ma60_vs_money_market__lag1",
             **evaluate_market_timing(
-                budget_ma60[eval_mask],
-                sim_clean_pure_8["eq_ret"],
+                _lag1_eval(budget_ma60),
+                sim_old_pure_8["eq_ret"],
                 sh_mm_cc_all[eval_mask],
                 switch_cost_bps=15.0,
                 n_perm=timing_n_perm,
@@ -878,10 +1024,10 @@ def run_credibility_audit_lab(
             ),
         },
         {
-            "timing_rule": "full_state_machine_vs_money_market",
+            "timing_rule": "vol_target_vs_money_market__lag1",
             **evaluate_market_timing(
-                budget_full[eval_mask],
-                sim_clean_pure_8["eq_ret"],
+                _lag1_eval(budget_vol_target),
+                sim_neutral_pure_real["eq_ret"],
                 sh_mm_cc_all[eval_mask],
                 switch_cost_bps=15.0,
                 n_perm=timing_n_perm,
@@ -890,35 +1036,49 @@ def run_credibility_audit_lab(
             ),
         },
         {
-            "timing_rule": "full_state_machine_vs_macro_etf_pool",
+            "timing_rule": "vol_target_vs_allweather_erc__lag1",
             **evaluate_market_timing(
-                budget_full[eval_mask],
-                sim_clean_pure_8["eq_ret"],
-                sh_full_cc_all[eval_mask],
+                _lag1_eval(budget_vol_target),
+                sim_neutral_pure_real["eq_ret"],
+                sh_erc_cc_all[eval_mask],
                 switch_cost_bps=15.0,
                 n_perm=timing_n_perm,
                 seed=44,
                 trading_days_per_year=cfg.trading_days_per_year,
             ),
         },
+        {
+            "timing_rule": "full_state_machine_vs_money_market__lag1",
+            **evaluate_market_timing(
+                _lag1_eval(budget_full),
+                sim_old_pure_8["eq_ret"],
+                sh_mm_cc_all[eval_mask],
+                switch_cost_bps=15.0,
+                n_perm=timing_n_perm,
+                seed=45,
+                trading_days_per_year=cfg.trading_days_per_year,
+            ),
+        },
     ]
 
-    # Pillar 3: Multi-Factor Idiosyncratic Alpha Attribution
+    # Pillar 3: Multi-Factor Idiosyncratic Alpha Attribution (Full & Post-2022)
     if verbose:
         print("[CredibilityAudit] Running Pillar 3 multi-factor OLS attribution (Newey-West HAC)...", flush=True)
     factor_attribution_rows: list[dict[str, Any]] = []
     factor_exposure_details: dict[str, Any] = {}
     attr_targets = [
-        ("clean_84f_pure_eq_8bps__full", sim_clean_pure_8["eq_ret"], np.ones(len(eval_dates), dtype=bool)),
-        ("clean_84f_pure_eq_realistic__full", sim_clean_pure_real["eq_ret"], np.ones(len(eval_dates), dtype=bool)),
-        ("parsimonious_uniq_pure_eq__full", sim_pars_pure["tot_ret"], np.ones(len(eval_dates), dtype=bool)),
-        ("clean_84f_full_shield_8bps__full", sim_clean_full["tot_ret"], np.ones(len(eval_dates), dtype=bool)),
+        ("old_clean_84f_pure_eq_realistic__full", sim_old_pure_real["eq_ret"], np.ones(len(eval_dates), dtype=bool)),
+        ("new_neutral_lowto_pure_eq_realistic__full", sim_neutral_pure_real["tot_ret"], np.ones(len(eval_dates), dtype=bool)),
+        ("new_neutral_static_60_40_erc__full", sim_neutral_static60["tot_ret"], np.ones(len(eval_dates), dtype=bool)),
+        ("new_neutral_all_weather_voltarget__full", sim_neutral_allweather["tot_ret"], np.ones(len(eval_dates), dtype=bool)),
     ]
     if int(np.sum(post_slice)) >= 60:
         attr_targets.extend(
             [
-                ("clean_84f_pure_eq_realistic__post2022", sim_clean_pure_real["eq_ret"], post_slice),
-                ("parsimonious_uniq_pure_eq__post2022", sim_pars_pure["tot_ret"], post_slice),
+                ("old_clean_84f_pure_eq_realistic__post2022", sim_old_pure_real["eq_ret"], post_slice),
+                ("new_neutral_lowto_pure_eq_realistic__post2022", sim_neutral_pure_real["tot_ret"], post_slice),
+                ("new_neutral_static_60_40_erc__post2022", sim_neutral_static60["tot_ret"], post_slice),
+                ("new_neutral_all_weather_voltarget__post2022", sim_neutral_allweather["tot_ret"], post_slice),
             ]
         )
     for label, r_vec, sl in attr_targets:
@@ -952,11 +1112,11 @@ def run_credibility_audit_lab(
         print("[CredibilityAudit] Running Pillar 4 DSR/Haircut SR & stationary block bootstrap...", flush=True)
     trial_grid = (1, 15, 50, 150, 500)
     curves_for_mt = [
-        ("clean_84f_pure_eq_realistic", sim_clean_pure_real["eq_ret"]),
-        ("clean_84f_pure_eq_excess_realistic", pure_excess_ret_real),
-        ("parsimonious_uniq_pure_eq", sim_pars_pure["tot_ret"]),
-        ("parsimonious_uniq_ma60_mm", sim_pars_ma60["tot_ret"]),
-        ("clean_84f_full_shield_8bps", sim_clean_full["tot_ret"]),
+        ("old_clean_84f_pure_eq_realistic", sim_old_pure_real["eq_ret"]),
+        ("new_neutral_lowto_pure_eq_realistic", sim_neutral_pure_real["tot_ret"]),
+        ("new_neutral_pure_eq_excess_realistic", neutral_excess_real),
+        ("new_neutral_static_60_40_erc", sim_neutral_static60["tot_ret"]),
+        ("new_neutral_all_weather_voltarget", sim_neutral_allweather["tot_ret"]),
     ]
     mat_mt = np.column_stack([r for _, r in curves_for_mt])
     emp_n_eff = effective_trial_count(mat_mt)
@@ -980,7 +1140,9 @@ def run_credibility_audit_lab(
         row_mt["hc_bhy_N50"] = hc50["sr_bhy"]
         row_mt["hc_bonf_N50"] = hc50["sr_bonferroni"]
         row_mt["hc_bonf_N150"] = hc150["sr_bonferroni"]
-        row_mt["min_btl_N50_yr"] = deflated_sharpe_ratio(r_vec, n_trials=50, trading_days_per_year=cfg.trading_days_per_year)["min_btl_exact_years"]
+        row_mt["min_btl_N50_yr"] = deflated_sharpe_ratio(
+            r_vec, n_trials=50, trading_days_per_year=cfg.trading_days_per_year
+        )["min_btl_exact_years"]
         multiple_testing_ledger.append(row_mt)
 
         ci = stationary_block_bootstrap_ci(
@@ -988,7 +1150,7 @@ def run_credibility_audit_lab(
         )
         bootstrap_ci_audit.append({"curve": cname, **ci})
 
-    # Pillar 5: Null-Hypothesis Target-Permutation Sanity Check
+    # Pillar 5: Null-Hypothesis Target-Permutation Sanity Check (on NEW style-neutralized pipeline)
     null_eq_perf = compute_perf_summary(pd.Series(sim_null_pure["eq_ret"], index=eval_dates), cfg.trading_days_per_year)
     null_excess = sim_null_pure["eq_ret"] - bench_sc_ew_ret
     null_ex_perf = compute_perf_summary(pd.Series(null_excess, index=eval_dates), cfg.trading_days_per_year)
@@ -1003,8 +1165,8 @@ def run_credibility_audit_lab(
         and (null_ex_sh < null_sh_cap)
     )
     null_permutation_check: dict[str, Any] = {
-        "null_o10_rank_ic_full": ic_null_full["mean_ic"],
-        "null_o10_rank_ic_post2022": ic_null_post["mean_ic"],
+        "null_o20_rank_ic_full": ic_null_full["mean_ic"],
+        "null_o20_rank_ic_post2022": ic_null_post["mean_ic"],
         "null_ic_tstat_nw": ic_null_full["ic_tstat_nw"],
         "null_pure_eq_cagr_pct": null_eq_perf.get("CAGR%"),
         "null_pure_eq_sharpe": null_eq_perf.get("Sharpe"),
@@ -1013,7 +1175,7 @@ def run_credibility_audit_lab(
         "status": "PASS_ZERO_LEAK_DETECTED" if null_pass else "FAIL_INVESTIGATE_PIPELINE_LEAK",
     }
 
-    # Pillar 6: Realistic Opening Depth & Square-Root Market-Impact Stress Matrix
+    # Pillar 6: Realistic Opening Depth & Square-Root Market-Impact Stress Matrix (NEW All-Weather & Pure-Eq)
     if verbose:
         print("[CredibilityAudit] Running Pillar 6 opening depth & market-impact stress matrix...", flush=True)
     cap_grid = (1_000_000.0, 20_000_000.0) if small_sample_mode else (1_000_000.0, 5_000_000.0, 20_000_000.0, 50_000_000.0)
@@ -1028,101 +1190,128 @@ def run_credibility_audit_lab(
         cap_lbl = f"{int(cap / 1_000_000)}M"
         for f_name, slp, adv_lim, imp_c, win_f in friction_grid:
             sim_st = _run_sim(
-                sc_uniq,
-                budget_all=budget_always_on,
+                sc_neutral,
+                budget_all=budget_vol_target,
                 legacy_sim=False,
-                shield_mode="money_market",
+                low_turnover_mode=True,
+                shield_mode="all_weather_erc",
                 capital=cap,
                 slippage_bps=slp,
                 impact_coeff=imp_c,
                 open_win_frac=win_f,
                 max_adv_pct=adv_lim,
             )
-            row_st = _row_from_sim(f"pars_{cap_lbl}__{f_name}", sim_st, None, None)
+            row_st = _row_from_sim(f"allweather_{cap_lbl}__{f_name}", sim_st, None, None)
             row_st["capital_cny"] = int(cap)
             row_st["friction_profile"] = f_name
             execution_stress_matrix.append(row_st)
 
-    # Pillar 7: Cross-Year Signal & Alpha Decay + Economic Feature-Cluster Stability
+        sim_pe_st = _run_sim(
+            sc_neutral,
+            budget_all=budget_always_on,
+            legacy_sim=False,
+            low_turnover_mode=True,
+            shield_mode="money_market",
+            capital=cap,
+            slippage_bps=15.0,
+            impact_coeff=0.25,
+            open_win_frac=0.15,
+            max_adv_pct=0.02,
+        )
+        row_pe = _row_from_sim(f"neutral_pure_{cap_lbl}__real_15bps_2adv_imp025", sim_pe_st, None, None)
+        row_pe["capital_cny"] = int(cap)
+        row_pe["friction_profile"] = "real_15bps_2adv_imp025"
+        execution_stress_matrix.append(row_pe)
+
+    # Pillar 7: Cross-Year Signal & Alpha Decay + Economic Feature-Cluster Stability (NEW Style-Neutral Model)
     if verbose:
         print("[CredibilityAudit] Running Pillar 7 yearly stability & feature-cluster drift...", flush=True)
-    ic_daily_clean = fast_rowwise_corr(
-        fast_cs_rank(sc_clean[eval_mask], mask=pool_c_ev, pct=True),
-        fast_cs_rank(tgt_o10_clean[eval_mask], mask=pool_c_ev, pct=True),
+    ic_daily_raw = fast_rowwise_corr(
+        fast_cs_rank(sc_neutral[eval_mask], mask=pool_c_ev, pct=True),
+        fast_cs_rank(tgt_o20_clean[eval_mask], mask=pool_c_ev, pct=True),
         min_obs=10,
     )
-    ic_daily_ind = fast_rowwise_corr(
-        fast_cs_rank(sc_clean[eval_mask], mask=pool_c_ev, pct=True),
-        fast_cs_rank(ind_o10_clean[eval_mask], mask=pool_c_ev, pct=True),
+    ic_daily_style = fast_rowwise_corr(
+        fast_cs_rank(sc_neutral[eval_mask], mask=pool_c_ev, pct=True),
+        fast_cs_rank(style_o20_clean[eval_mask], mask=pool_c_ev, pct=True),
         min_obs=10,
     )
-    yr_pure_real = compute_yearly_returns(pd.Series(sim_clean_pure_real["eq_ret"], index=eval_dates))
-    yr_pars = compute_yearly_returns(pd.Series(sim_pars_pure["tot_ret"], index=eval_dates))
-    yr_full_sh = compute_yearly_returns(pd.Series(sim_clean_full["tot_ret"], index=eval_dates))
+    yr_old_pure = compute_yearly_returns(pd.Series(sim_old_pure_real["eq_ret"], index=eval_dates))
+    yr_new_pure = compute_yearly_returns(pd.Series(sim_neutral_pure_real["tot_ret"], index=eval_dates))
+    yr_static60 = compute_yearly_returns(pd.Series(sim_neutral_static60["tot_ret"], index=eval_dates))
+    yr_allweather = compute_yearly_returns(pd.Series(sim_neutral_allweather["tot_ret"], index=eval_dates))
     yr_ew = compute_yearly_returns(pd.Series(bench_sc_ew_ret, index=eval_dates))
-    ic_ser = pd.Series(ic_daily_clean, index=eval_dates)
-    ic_ind_ser = pd.Series(ic_daily_ind, index=eval_dates)
+    ic_ser = pd.Series(ic_daily_raw, index=eval_dates)
+    ics_ser = pd.Series(ic_daily_style, index=eval_dates)
 
     yearly_alpha_stability: list[dict[str, Any]] = []
     for yr in sorted(yr_ew.index):
         m_yr = eval_dates.year == int(yr)
         ic_y = ic_ser.iloc[m_yr].dropna()
-        ici_y = ic_ind_ser.iloc[m_yr].dropna()
-        r_pure = float(yr_pure_real.get(yr, 0.0))
+        ics_y = ics_ser.iloc[m_yr].dropna()
+        r_new = float(yr_new_pure.get(yr, 0.0))
         r_ew = float(yr_ew.get(yr, 0.0))
         yearly_alpha_stability.append(
             {
                 "year": int(yr),
-                "o10_raw_ic": round(float(ic_y.mean()), 5) if len(ic_y) > 0 else None,
-                "o10_ind_ic": round(float(ici_y.mean()), 5) if len(ici_y) > 0 else None,
-                "clean_pure_eq_real_pct": round(r_pure, 2),
+                "o20_raw_ic": round(float(ic_y.mean()), 5) if len(ic_y) > 0 else None,
+                "o20_style_resid_ic": round(float(ics_y.mean()), 5) if len(ics_y) > 0 else None,
+                "old_pure_eq_real_pct": round(float(yr_old_pure.get(yr, 0.0)), 2),
+                "new_neutral_pure_pct": round(r_new, 2),
                 "smallcap_ew_pct": round(r_ew, 2),
-                "excess_vs_ew_pct": round(r_pure - r_ew, 2),
-                "parsimonious_pct": round(float(yr_pars.get(yr, 0.0)), 2),
-                "full_shielded_pct": round(float(yr_full_sh.get(yr, 0.0)), 2),
+                "new_excess_vs_ew_pct": round(r_new - r_ew, 2),
+                "new_static_60_40_pct": round(float(yr_static60.get(yr, 0.0)), 2),
+                "new_all_weather_pct": round(float(yr_allweather.get(yr, 0.0)), 2),
             }
         )
 
     cluster_stability, top_features_gain, imp_spearman = _summarize_feature_clusters(
-        gain_log_clean, clean_feature_names, cfg.is_end
+        gain_log_neutral, clean_feature_names, cfg.is_end
     )
 
-    # Synthesize Executive Decision Gate
-    pure_ols = factor_exposure_details.get("parsimonious_uniq_pure_eq__full", {})
-    pure_mt = next((r for r in multiple_testing_ledger if r["curve"] == "parsimonious_uniq_pure_eq"), {})
-    timing_full_mm = next((r for r in timing_falsification if r["timing_rule"] == "full_state_machine_vs_money_market"), {})
-    stress_1m_real = next((r for r in execution_stress_matrix if r["variant"] == "pars_1M__real_15bps_2adv_imp025"), {})
+    # Synthesize Pre-Registered 5-Gate Executive Decision
+    pure_ols = factor_exposure_details.get("new_neutral_lowto_pure_eq_realistic__full", {})
+    pure_ols_post = factor_exposure_details.get("new_neutral_lowto_pure_eq_realistic__post2022", {})
+    pure_mt = next((r for r in multiple_testing_ledger if r["curve"] == "new_neutral_lowto_pure_eq_realistic"), {})
+    aw_mt = next((r for r in multiple_testing_ledger if r["curve"] == "new_neutral_all_weather_voltarget"), {})
+    vt_erc_timing = next((r for r in timing_falsification if r["timing_rule"] == "vol_target_vs_allweather_erc__lag1"), {})
+    full_timing = next((r for r in timing_falsification if r["timing_rule"] == "full_state_machine_vs_money_market__lag1"), {})
+    stress_aw_1m = next((r for r in execution_stress_matrix if r["variant"] == "allweather_1M__real_15bps_2adv_imp025"), {})
 
     alpha_t = float(pure_ols.get("alpha_tstat_nw", 0.0))
-    dsr50_pars = float(pure_mt.get("dsr_N50", 0.0))
-    timing_p = float(timing_full_mm.get("timing_sharpe_pvalue", 1.0))
-    stress_sr = float(stress_1m_real.get("full_sharpe", 0.0))
+    post_alpha_ann = float(pure_ols_post.get("ann_alpha_pct", pure_ols.get("ann_alpha_pct", 0.0)))
+    post_alpha_t = float(pure_ols_post.get("alpha_tstat_nw", alpha_t))
+    dsr50_pure = float(pure_mt.get("dsr_N50", 0.0))
+    dsr50_aw = float(aw_mt.get("dsr_N50", 0.0))
+    aw_1m_cagr = float(stress_aw_1m.get("full_cagr_pct") or 0.0)
+    aw_1m_sr = float(stress_aw_1m.get("full_sharpe") or 0.0)
+    aw_1m_mdd = float(stress_aw_1m.get("full_mdd_pct") or -100.0)
+    vt_perm_p = float(vt_erc_timing.get("timing_sharpe_pvalue", 1.0))
+    full_timing_p = float(full_timing.get("timing_sharpe_pvalue", 1.0))
 
     gates = {
         "gate1_null_permutation_zero_leak": bool(null_pass),
-        "gate2_idiosyncratic_alpha_tstat_gt_2": bool(alpha_t > 2.0),
-        "gate3_parsimonious_dsr50_gt_080": bool(dsr50_pars >= 0.80),
-        "gate4_realistic_1m_sharpe_gt_1": bool(stress_sr >= 1.0),
-        "gate5_complex_timing_beats_permutation_p10": bool(timing_p < 0.10),
+        "gate2_neutral_alpha_tstat_gt_2": bool(alpha_t > 2.0),
+        "gate3_all_weather_dsr50_gt_080": bool(dsr50_aw >= 0.80),
+        "gate4_all_weather_1m_sharpe_and_mdd": bool(aw_1m_sr >= 1.0 and aw_1m_mdd >= -25.0),
+        "gate5_post2022_alpha_non_negative": bool(post_alpha_ann >= 0.0),
     }
     core_passed = all(
         gates[k]
         for k in (
             "gate1_null_permutation_zero_leak",
-            "gate2_idiosyncratic_alpha_tstat_gt_2",
-            "gate3_parsimonious_dsr50_gt_080",
-            "gate4_realistic_1m_sharpe_gt_1",
+            "gate2_neutral_alpha_tstat_gt_2",
+            "gate3_all_weather_dsr50_gt_080",
+            "gate4_all_weather_1m_sharpe_and_mdd",
         )
     )
     if not gates["gate1_null_permutation_zero_leak"]:
         recommendation = "NO_GO_INVESTIGATE_LEAK"
+    elif core_passed and gates["gate5_post2022_alpha_non_negative"]:
+        recommendation = "GO_ALL_WEATHER_SMALL_LIVE_PILOT"
     elif core_passed:
-        recommendation = (
-            "GO_PARSIMONIOUS_LIVE_SMALL_PILOT"
-            if not gates["gate5_complex_timing_beats_permutation_p10"]
-            else "GO_LIVE_SMALL_PILOT_TIMING_SUPPORTED"
-        )
-    elif gates["gate2_idiosyncratic_alpha_tstat_gt_2"] and stress_sr >= 0.6:
+        recommendation = "CONDITIONAL_PAPER_TRADING_MONITOR_POST2022"
+    elif gates["gate2_neutral_alpha_tstat_gt_2"] and aw_1m_sr >= 0.75:
         recommendation = "CONDITIONAL_PAPER_TRADING_ONLY"
     else:
         recommendation = "NO_GO_EDGE_NOT_ESTABLISHED"
@@ -1130,11 +1319,19 @@ def run_credibility_audit_lab(
     verdict_summary: dict[str, Any] = {
         "recommendation": recommendation,
         "gates": gates,
-        "parsimonious_alpha_ann_pct": pure_ols.get("ann_alpha_pct", 0.0),
-        "parsimonious_alpha_tstat_nw": alpha_t,
-        "parsimonious_dsr_N50": dsr50_pars,
-        "parsimonious_1m_realistic_sharpe": stress_sr,
-        "full_timing_vs_mm_perm_pvalue": timing_p,
+        "neutral_pure_alpha_ann_pct": pure_ols.get("ann_alpha_pct", 0.0),
+        "neutral_pure_alpha_tstat_nw": alpha_t,
+        "neutral_pure_post2022_alpha_pct": round(post_alpha_ann, 2),
+        "neutral_pure_post2022_alpha_tstat_nw": round(post_alpha_t, 3),
+        "neutral_pure_dsr_N50": dsr50_pure,
+        "neutral_pure_ann_to": round(float(sim_neutral_pure_real["ann_to"]), 2),
+        "all_weather_1m_realistic_cagr_pct": aw_1m_cagr,
+        "all_weather_1m_realistic_sharpe": aw_1m_sr,
+        "all_weather_1m_realistic_mdd_pct": aw_1m_mdd,
+        "all_weather_dsr_N50": dsr50_aw,
+        "all_weather_ann_to": round(float(sim_neutral_allweather["ann_to"]), 2),
+        "vol_target_vs_erc_perm_pvalue": vt_perm_p,
+        "full_timing_vs_mm_perm_pvalue": full_timing_p,
         "feature_importance_early_late_spearman": imp_spearman,
         "empirical_effective_trials_5curves": round(emp_n_eff, 2),
         "post2022_disclosure": "Post-2022 window (> 2022-12-31) has been previously observed across iterative research; treat as validation, not true blind OOS.",
@@ -1144,8 +1341,8 @@ def run_credibility_audit_lab(
     if verbose:
         print(
             f"[CredibilityAudit] Completed 7-pillar audit in {elapsed_sec:.1f}s -> "
-            f"verdict={recommendation} (alpha_t={alpha_t:.2f}, DSR50={dsr50_pars:.3f}, "
-            f"null={null_permutation_check['status']})",
+            f"verdict={recommendation} (neutral_alpha_t={alpha_t:.2f}, post2022_alpha={post_alpha_ann:+.2f}%, "
+            f"AW_SR={aw_1m_sr:.2f}, AW_DSR50={dsr50_aw:.3f}, null={null_permutation_check['status']})",
             flush=True,
         )
 

@@ -10,11 +10,13 @@ from myquant.core.utils import PROJECT_ROOT
 
 FeatureSet = Literal["core", "extended"]
 ModelArchitecture = Literal["right_tail_extratrees", "legacy_lowvol_three_tree"]
-TargetMode = Literal["industry_residual", "beta_ind_residual"]
+TargetMode = Literal["industry_residual", "beta_ind_residual", "style_ind_residual"]
 PortfolioAllocator = Literal["adaptive_equal_weight", "cov_l1_convex", "buffered_topk"]
-BearRegimeMode = Literal["state_machine", "simple_ma60", "off"]
+BearRegimeMode = Literal["state_machine", "simple_ma60", "vol_target", "off"]
 LiquidityRegimeMode = Literal["margin_open", "margin_lag1", "market_amount", "off"]
-ShieldPool = Literal["domestic_core", "domestic_plus_energy", "bond_gold_trend", "money_market_only"]
+ShieldPool = Literal[
+    "domestic_core", "domestic_plus_energy", "bond_gold_trend", "money_market_only", "all_weather_erc"
+]
 ShieldExecution = Literal["market_open", "tr_nav"]
 ShieldWeighting = Literal["ew", "inv_vol"]
 
@@ -57,6 +59,7 @@ class SmallCapMLConfig:
     # on industry-residual 10/20/40d targets (preserving market beta and right-tail upside).
     model_architecture: ModelArchitecture = "right_tail_extratrees"
     target_mode: TargetMode = "industry_residual"
+    neutralize_score_styles: bool = False
     target_clip_low: float = -0.25
     target_clip_high: float = 0.60
     handle_target_censoring: bool = True
@@ -99,6 +102,7 @@ class SmallCapMLConfig:
     adaptive_ema_span: int = 20
     adaptive_max_daily_k_step: int = 1
     adaptive_rebalance_buffer_mult: float = 0.40
+    rebalance_every_days: int = 1
     enforce_star_200_lot: bool = True
 
     # Alternative covariance-aware L1 convex QP parameters (used when portfolio_allocator == "cov_l1_convex")
@@ -118,8 +122,12 @@ class SmallCapMLConfig:
     max_ind_weight: float = 0.25
     check_every: int = 1
 
-    # Market bear-regime filter, April earnings shield, and causal liquidity state machine
+    # Market bear-regime filter, continuous volatility targeting, April shield, and liquidity signals
     bear_regime_mode: BearRegimeMode = "state_machine"
+    equity_vol_target: float = 0.14
+    min_equity_weight: float = 0.25
+    max_equity_weight: float = 0.80
+    vol_target_ema_span: int = 5
     bear_min_dwell: int = 3
     bear_exit_ma20_mult: float = 1.010
     bear_exit_breadth_min: float = 0.50
@@ -172,7 +180,7 @@ class SmallCapMLConfig:
             raise ValueError(f"Unsupported feature_set: {self.feature_set}")
         if self.model_architecture not in ("right_tail_extratrees", "legacy_lowvol_three_tree"):
             raise ValueError(f"Unsupported model_architecture: {self.model_architecture}")
-        if self.target_mode not in ("industry_residual", "beta_ind_residual"):
+        if self.target_mode not in ("industry_residual", "beta_ind_residual", "style_ind_residual"):
             raise ValueError(f"Unsupported target_mode: {self.target_mode}")
         if self.target_censor_delay_days < 0:
             raise ValueError("target_censor_delay_days must be non-negative")
@@ -190,8 +198,8 @@ class SmallCapMLConfig:
             raise ValueError("adaptive_hold_adv_relax must lie in (0, 1]")
         if self.adaptive_sell_buffer_mult < 1 or self.adaptive_ema_span < 2 or self.adaptive_max_daily_k_step < 1:
             raise ValueError("adaptive_sell_buffer_mult >= 1, adaptive_ema_span >= 2, adaptive_max_daily_k_step >= 1")
-        if self.adaptive_rebalance_buffer_mult < 0.0:
-            raise ValueError("adaptive_rebalance_buffer_mult must be non-negative")
+        if self.adaptive_rebalance_buffer_mult < 0.0 or self.rebalance_every_days < 1:
+            raise ValueError("adaptive_rebalance_buffer_mult must be >= 0 and rebalance_every_days >= 1")
         if not (0.0 < self.max_stock_weight <= 1.0):
             raise ValueError("max_stock_weight must lie in (0, 1]")
         if not (0.0 <= self.cov_vol_damping_beta <= 1.0):
@@ -230,8 +238,12 @@ class SmallCapMLConfig:
             raise ValueError("refit_months must be >= 1 and train_window >= 160")
         if self.n_seeds < 1 or self.num_threads < 1:
             raise ValueError("n_seeds and num_threads must be >= 1")
-        if self.bear_regime_mode not in ("state_machine", "simple_ma60", "off"):
+        if self.bear_regime_mode not in ("state_machine", "simple_ma60", "vol_target", "off"):
             raise ValueError(f"Unsupported bear_regime_mode: {self.bear_regime_mode}")
+        if self.equity_vol_target <= 0.0 or not (0.0 <= self.min_equity_weight <= self.max_equity_weight <= 1.0):
+            raise ValueError("equity_vol_target > 0 and 0 <= min_equity_weight <= max_equity_weight <= 1 required")
+        if self.vol_target_ema_span < 1:
+            raise ValueError("vol_target_ema_span must be >= 1")
         if self.bear_min_dwell < 1 or self.bear_exit_confirm_days < 1:
             raise ValueError("bear_min_dwell and bear_exit_confirm_days must be >= 1")
         if self.bear_exit_ma20_mult <= 0.0 or not (0.0 <= self.bear_exit_breadth_min <= 1.0):
@@ -244,7 +256,13 @@ class SmallCapMLConfig:
             raise ValueError("liquidity_frozen_scale must lie in [0, 1]")
         if self.liquidity_frozen_confirm_days < 1:
             raise ValueError("liquidity_frozen_confirm_days must be >= 1")
-        if self.shield_pool not in ("domestic_core", "domestic_plus_energy", "bond_gold_trend", "money_market_only"):
+        if self.shield_pool not in (
+            "domestic_core",
+            "domestic_plus_energy",
+            "bond_gold_trend",
+            "money_market_only",
+            "all_weather_erc",
+        ):
             raise ValueError(f"Unsupported shield_pool: {self.shield_pool}")
         if self.shield_exec not in ("market_open", "tr_nav"):
             raise ValueError(f"Unsupported shield_exec: {self.shield_exec}")
@@ -257,14 +275,24 @@ class SmallCapMLConfig:
 
     @classmethod
     def parsimonious_production(cls, **overrides: object) -> SmallCapMLConfig:
-        """Low-DOF, prior-driven production preset stripping hindsight timing and bull-ETF overlays.
+        """First-principles pure-equity preset: style-neutralized, low-turnover, zero hindsight timing.
 
-        Removes the 25+ threshold margin/April state machine and hindsight macro ETF pool, applies
-        sample uniqueness weighting and target censoring, caps opening orders at 2% lagged ADV,
-        enforces 15 bps base slippage plus square-root opening impact, and parks idle cash in
-        money market ETF `511880.SH`.
+        Neutralizes both training targets and inference scores against Shenwan L1 industries plus
+        Size/Liquidity/Volatility risk factors, removes noisy 10d churn in favor of 20d/40d horizons
+        with weekly rebalancing, 20d min-hold, 50-stock minimum breadth, sample uniqueness weighting,
+        and realistic opening-impact friction.
         """
         defaults: dict[str, object] = {
+            "target_mode": "style_ind_residual",
+            "neutralize_score_styles": True,
+            "horizons": (20, 40),
+            "horizon_weights": (0.50, 0.50),
+            "score_smooth_days": 5,
+            "rebalance_every_days": 5,
+            "min_hold_days": 20,
+            "adaptive_min_k": 50,
+            "adaptive_sell_buffer_mult": 10,
+            "adaptive_rebalance_buffer_mult": 0.60,
             "bear_regime_mode": "off",
             "april_scale": 1.0,
             "liquidity_regime_mode": "off",
@@ -281,6 +309,26 @@ class SmallCapMLConfig:
         }
         defaults.update(overrides)
         return cls(**defaults)  # type: ignore[arg-type]
+
+    @classmethod
+    def all_weather_production(cls, **overrides: object) -> SmallCapMLConfig:
+        """Institutional All-Weather preset: style-neutral low-turnover equities + continuous vol-target + ERC bonds/gold.
+
+        Replaces all binary market-timing and April/margin rules with Moreira-Muir continuous
+        volatility-targeted equity allocation (`[25%, 80%]`, target 14% equity vol) paired with
+        a permanent, trend-free, monthly inverse-volatility defensive sleeve (`511260.SH` + `518880.SH`).
+        """
+        defaults: dict[str, object] = {
+            "bear_regime_mode": "vol_target",
+            "equity_vol_target": 0.14,
+            "min_equity_weight": 0.25,
+            "max_equity_weight": 0.80,
+            "vol_target_ema_span": 5,
+            "shield_pool": "all_weather_erc",
+            "shield_rebal_weeks": 4,
+        }
+        defaults.update(overrides)
+        return cls.parsimonious_production(**defaults)
 
     @classmethod
     def cov_l1_convex_baseline(cls, **overrides: object) -> SmallCapMLConfig:
@@ -328,7 +376,7 @@ class SmallCapMLConfig:
             return float(self.shield_cost_bps)
         if self.shield_pool == "money_market_only":
             return 1.0
-        if self.shield_pool == "bond_gold_trend":
+        if self.shield_pool in ("bond_gold_trend", "all_weather_erc"):
             return 2.0
         return 5.0 if self.shield_exec == "market_open" else 3.0
 
