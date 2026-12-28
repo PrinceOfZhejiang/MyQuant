@@ -822,6 +822,7 @@ def _eval_adaptive_survivorship(
         sh_on_eval=sh_on_eval,
         sh_intra_eval=sh_intra_eval,
         sync_held_age_to_executed=True,
+        rebalance_every_days=int(getattr(cfg, "rebalance_every_days", 1)),
         trading_days_per_year=cfg.trading_days_per_year,
     )
 
@@ -930,7 +931,7 @@ def main() -> None:
         build_macro_shield,
         build_macro_shield_aligned,
         compute_bear_regime,
-        compute_bear_regime_for_config,
+        compute_equity_risk_budget_for_config,
         compute_liquidity_regime_signals,
     )
     from myquant.equities.models import (
@@ -939,6 +940,7 @@ def main() -> None:
         build_training_targets,
         combine_asymmetric_classifier_horizons,
         combine_gbdt_horizons,
+        neutralize_cross_section_styles,
         probit_rank_score,
         run_walkforward_asym_binary_gbdt,
         run_walkforward_gbdt,
@@ -958,7 +960,12 @@ def main() -> None:
     parser.add_argument(
         "--parsimonious",
         action="store_true",
-        help="Use low-DOF parsimonious_production config for `full_right_tail` audit.",
+        help="Use style-neutralized low-turnover parsimonious_production config for `full_right_tail` audit.",
+    )
+    parser.add_argument(
+        "--all-weather",
+        action="store_true",
+        help="Use institutional all_weather_production config for `full_right_tail` audit.",
     )
     parser.add_argument(
         "--step",
@@ -976,8 +983,8 @@ def main() -> None:
     print("=" * 95)
     print(
         f"MYQUANT ZERO-COST SURVIVORSHIP-BIAS AUDIT "
-        f"(step={args.step}, parsimonious={args.parsimonious}, num_threads={n_threads}, "
-        f"n_seeds={args.n_seeds}, refit_months={args.refit_months})"
+        f"(step={args.step}, all_weather={args.all_weather}, parsimonious={args.parsimonious}, "
+        f"num_threads={n_threads}, n_seeds={args.n_seeds}, refit_months={args.refit_months})"
     )
     print("=" * 95)
 
@@ -1045,11 +1052,12 @@ def main() -> None:
             n_seeds=args.n_seeds,
             refit_months=args.refit_months,
         )
-        cfg_rt = (
-            SmallCapMLConfig.parsimonious_production(**cfg_kw)
-            if args.parsimonious
-            else SmallCapMLConfig(**cfg_kw)  # type: ignore[arg-type]
-        )
+        if args.all_weather:
+            cfg_rt = SmallCapMLConfig.all_weather_production(**cfg_kw)
+        elif args.parsimonious:
+            cfg_rt = SmallCapMLConfig.parsimonious_production(**cfg_kw)
+        else:
+            cfg_rt = SmallCapMLConfig(**cfg_kw)  # type: ignore[arg-type]
 
         panel_data, hetero_data, hetero_extra_data, all_dates = load_equity_research_data(cfg_rt)
         eval_mask = np.asarray(all_dates >= pd.Timestamp(ensure_utc(cfg_rt.eval_start)), dtype=bool)
@@ -1102,6 +1110,9 @@ def main() -> None:
             n_ind,
             cfg_rt,
             limit_down_open=univ.limit_down_open,
+            pv_mv=univ.pv_mv,
+            amt_20=univ.amt_20,
+            vol_20=univ.vol_20,
         )
         scores = train_smallcap_ml_ensemble(
             X_packed,
@@ -1114,34 +1125,34 @@ def main() -> None:
             verbose=True,
         )
         sc_ens = scores["probit_ensemble"]
+        if bool(getattr(cfg_rt, "neutralize_score_styles", False)):
+            sc_ens = neutralize_cross_section_styles(
+                sc_ens,
+                univ.smallcap_pool,
+                ind_codes,
+                n_ind,
+                univ.pv_mv,
+                univ.amt_20,
+                univ.vol_20,
+                min_pool_obs=20,
+            )
         sc_smooth = rolling_mean(sc_ens, cfg_rt.score_smooth_days, min_p=1) if cfg_rt.score_smooth_days > 1 else sc_ens
         del X_packed, train_tgts, scores, sc_ens
         gc.collect()
 
-        in_bear = compute_bear_regime_for_config(
-            close_p, ret, traded, univ.base_liquid, univ.mv_rank, univ.limit_down, cfg_rt
-        )
-        bear_fast_exit, frozen_liq = compute_liquidity_regime_signals(
-            len(all_dates),
-            mode=cfg_rt.liquidity_regime_mode,
+        regime_budget, _active_eq, _in_bear, _bear_fast, _frozen_liq = compute_equity_risk_budget_for_config(
+            close_p,
+            ret,
+            traded,
+            univ.base_liquid,
+            univ.mv_rank,
+            univ.limit_down,
+            all_dates,
+            cfg_rt,
             margin_balance=panel_data.get("margin_balance"),
             margin_buy=panel_data.get("margin_buy"),
             amount=panel_data.get("amount"),
-            traded=traded,
-            z_window=cfg_rt.liquidity_z_window,
-            ignite_z=cfg_rt.liquidity_ignite_z,
-            market_amount_ignite_z=cfg_rt.market_amount_ignite_z,
-            capitulation_margin_chg20=cfg_rt.liquidity_capitulation_margin_chg20,
-            capitulation_rebound_z=cfg_rt.liquidity_capitulation_rebound_z,
-            frozen_z=cfg_rt.liquidity_frozen_z,
-            frozen_confirm_days=cfg_rt.liquidity_frozen_confirm_days,
         )
-        is_april = np.asarray(all_dates.month == 4, dtype=bool)
-        eff_bear = in_bear & (~bear_fast_exit)
-        regime_budget = np.ones(len(all_dates), dtype=np.float64)
-        regime_budget = np.where(frozen_liq, float(cfg_rt.liquidity_frozen_scale), regime_budget)
-        regime_budget = np.where(is_april, float(cfg_rt.april_scale), regime_budget)
-        regime_budget = np.where(eff_bear, 0.0, regime_budget)
 
         sh_cc, sh_on, sh_intra, _, _ = build_macro_shield_aligned(all_dates, cfg_rt)
         univ_limits = (univ.limit_up, univ.limit_down, univ.limit_up_open, univ.limit_down_open)
@@ -1184,14 +1195,25 @@ def main() -> None:
             delisted_start_col=None,
         )
 
-        full_delta = round(res_aug["metrics_full"]["CAGR(%)"] - res_active_cf["metrics_full"]["CAGR(%)"], 2)
+        full_delta = round(
+            float(res_aug["metrics_full"].get("CAGR%", 0.0)) - float(res_active_cf["metrics_full"].get("CAGR%", 0.0)), 2
+        )
         post_delta = (
-            round(res_aug["metrics_post2022"]["CAGR(%)"] - res_active_cf["metrics_post2022"]["CAGR(%)"], 2)
+            round(
+                float(res_aug["metrics_post2022"].get("CAGR%", 0.0))
+                - float(res_active_cf["metrics_post2022"].get("CAGR%", 0.0)),
+                2,
+            )
             if (res_aug["metrics_post2022"] and res_active_cf["metrics_post2022"])
             else 0.0
         )
+        mode_lbl = (
+            "all_weather_production"
+            if args.all_weather
+            else ("parsimonious_production" if args.parsimonious else "right_tail_extratrees_adaptive_ew")
+        )
         report_rt = {
-            "mode": "parsimonious_production" if args.parsimonious else "right_tail_extratrees_adaptive_ew",
+            "mode": mode_lbl,
             "active_symbols": n_orig,
             "delisted_discovered": manifest["delisted_discovered"],
             "delisted_with_valid_history": manifest["delisted_with_valid_history"],
@@ -1476,8 +1498,14 @@ def main() -> None:
         )
 
         filter_audit = json.loads((work_dir / "delisted_filter_audit.json").read_text(encoding="utf-8"))
-        full_delta_cf = round(res_aug["metrics_full"]["CAGR(%)"] - res_active_cf["metrics_full"]["CAGR(%)"], 2)
-        oos_delta_cf = round(res_aug["metrics_oos"]["CAGR(%)"] - res_active_cf["metrics_oos"]["CAGR(%)"], 2)
+        full_delta_cf = round(
+            float(res_aug["metrics_full"].get("CAGR%", 0.0)) - float(res_active_cf["metrics_full"].get("CAGR%", 0.0)),
+            2,
+        )
+        oos_delta_cf = round(
+            float(res_aug["metrics_oos"].get("CAGR%", 0.0)) - float(res_active_cf["metrics_oos"].get("CAGR%", 0.0)),
+            2,
+        )
         report = {
             "mode": "legacy_lowvol_three_tree_buffered_topk",
             "active_symbols": n_orig,
