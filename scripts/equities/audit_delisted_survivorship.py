@@ -297,8 +297,9 @@ def build_augmented_panels(
     delist_ohlcv: dict[str, pd.DataFrame],
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], list[str]]:
     """Horizontally append delisted stocks onto in-memory panel/hetero arrays with strict causality."""
-    date_to_t = {pd.Timestamp(d).tz_convert("UTC").normalize(): i for i, d in enumerate(dates)}
-    n_t = len(dates)
+    dates_utc_norm = (dates.tz_localize("UTC") if dates.tz is None else dates.tz_convert("UTC")).normalize()
+    date_to_t = {pd.Timestamp(d).date(): i for i, d in enumerate(dates_utc_norm)}
+    n_t = len(dates_utc_norm)
 
     # Keep genuine delisted stocks: >=20 sessions inside window AND stopped trading before last 10 sessions
     valid_syms: list[str] = []
@@ -307,8 +308,8 @@ def build_augmented_panels(
         if df is None or df.empty:
             continue
         idx_norm = pd.DatetimeIndex(df.index)
-        idx_norm = idx_norm.tz_localize("UTC") if idx_norm.tz is None else idx_norm.tz_convert("UTC")
-        hit_ts = [date_to_t[d] for d in idx_norm.normalize() if d in date_to_t]
+        idx_norm = (idx_norm.tz_localize("UTC") if idx_norm.tz is None else idx_norm.tz_convert("UTC")).normalize()
+        hit_ts = [date_to_t[pd.Timestamp(d).date()] for d in idx_norm if pd.Timestamp(d).date() in date_to_t]
         if len(hit_ts) >= 20 and max(hit_ts) < (n_t - 10):
             valid_syms.append(sym)
 
@@ -337,11 +338,10 @@ def build_augmented_panels(
     for j, sym in enumerate(valid_syms):
         df = delist_ohlcv[sym]
         idx_norm = pd.DatetimeIndex(df.index)
-        idx_norm = idx_norm.tz_localize("UTC") if idx_norm.tz is None else idx_norm.tz_convert("UTC")
-        idx_norm = idx_norm.normalize()
+        idx_norm = (idx_norm.tz_localize("UTC") if idx_norm.tz is None else idx_norm.tz_convert("UTC")).normalize()
         first_t = n_t
         for d, row in zip(idx_norm, df.itertuples(index=False)):
-            t = date_to_t.get(d)
+            t = date_to_t.get(pd.Timestamp(d).date())
             if t is None:
                 continue
             c = float(row.close)
@@ -387,11 +387,11 @@ def build_augmented_panels(
         ld_ts = pd.to_datetime(ld_str, errors="coerce") if ld_str else pd.NaT
         if pd.notna(ld_ts):
             ld_ts = ld_ts.tz_localize("UTC").normalize() if ld_ts.tzinfo is None else ld_ts.tz_convert("UTC").normalize()
-            delta = (dates - ld_ts).days.to_numpy(dtype=np.float32)
+            delta = (dates_utc_norm - ld_ts).days.to_numpy(dtype=np.float32)
             ipo_d[:, j] = np.where(delta >= 0, delta, np.nan)
         elif first_t < n_t:
             base_age = 500.0 if first_t <= 20 else 0.0
-            delta = (dates - dates[first_t]).days.to_numpy(dtype=np.float32) + base_age
+            delta = (dates_utc_norm - dates_utc_norm[first_t]).days.to_numpy(dtype=np.float32) + base_age
             ipo_d[:, j] = np.where(delta >= 0, delta, np.nan)
 
     traded_d = np.isfinite(close_d) & (close_d > 0.0) & np.isfinite(vol_d) & (vol_d > 0.0)
@@ -431,7 +431,7 @@ def build_augmented_panels(
         e_del["pit_distress_flag"][:] = 0.0
 
     sym_to_j = {s: j for j, s in enumerate(valid_syms)}
-    dates_arr = dates.to_numpy()
+    dates_ns = np.array([int(pd.Timestamp(d).as_unit("ns").value) for d in dates_utc_norm], dtype=np.int64)
     if not pit_df.empty:
         ann_col = next((c for c in pit_df.columns if "最新公告日期" in c or "公告日期" in c), None)
         np_col = next((c for c in pit_df.columns if "净利润-净利润" in c), None)
@@ -460,8 +460,9 @@ def build_augmented_panels(
                 if pd.isna(ann):
                     ann = pd.Timestamp(f"{int(r['report_year']) + 1}-04-30", tz="UTC")
                 else:
+                    ann = pd.Timestamp(ann)
                     ann = ann.tz_localize("UTC").normalize() if ann.tzinfo is None else ann.tz_convert("UTC").normalize()
-                t0 = int(np.searchsorted(dates_arr, ann.to_datetime64(), side="left"))
+                t0 = int(np.searchsorted(dates_ns, int(ann.as_unit("ns").value), side="left"))
                 if t0 >= n_t:
                     continue
                 v_np = pd.to_numeric(r.get(np_col), errors="coerce") if np_col else np.nan
