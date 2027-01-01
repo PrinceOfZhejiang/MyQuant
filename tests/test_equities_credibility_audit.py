@@ -406,6 +406,90 @@ class TestCredibilityAuditAndLiveMonitor(unittest.TestCase):
         self.assertAlmostEqual(float(th.expected_annual_vol or 0.0), 0.15)
         self.assertAlmostEqual(th.drawdown_alarm_pct, -22.0)
 
+    def test_all_weather_live_execution_chain_compatibility(self) -> None:
+        import importlib.util
+
+        root = Path(__file__).resolve().parents[1]
+
+        def _load(name: str, rel: str):
+            sp = importlib.util.spec_from_file_location(name, root / rel)
+            assert sp is not None and sp.loader is not None
+            mod = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(mod)
+            return mod
+
+        sig_mod = _load("gen_sig_aw_chk", "scripts/equities/generate_daily_signals.py")
+        args_default = sig_mod.parse_args([])
+        cfg_default = sig_mod.build_signal_config(args_default)
+        self.assertEqual(args_default.preset, "all_weather")
+        self.assertEqual(cfg_default.bear_regime_mode, "vol_target")
+        self.assertEqual(cfg_default.shield_pool, "all_weather_erc")
+        self.assertEqual(cfg_default.target_mode, "style_ind_residual")
+        self.assertEqual(cfg_default.rebalance_every_days, 5)
+        self.assertEqual(cfg_default.adaptive_min_k, 50)
+        self.assertTrue(cfg_default.neutralize_score_styles)
+
+        # Feishu card must display both Bond/Gold ETFs ahead of a 55-stock equity sleeve without truncation
+        fs_mod = _load("feishu_aw_chk", "scripts/equities/feishu_notifier.py")
+        rows = [
+            {"symbol": f"000{i:03d}.SZ", "asset_class": "equity", "target_weight": 0.01, "est_shares": 1000}
+            for i in range(1, 56)
+        ] + [
+            {"symbol": "511260.SH", "asset_class": "macro_etf", "target_weight": 0.35, "est_shares": 2500},
+            {"symbol": "518880.SH", "asset_class": "macro_etf", "target_weight": 0.10, "est_shares": 18000},
+        ]
+        card = fs_mod.build_daily_signal_card(
+            {
+                "signal_date": "2026-12-28",
+                "regime": "ALL_WEATHER_VOL_TARGET",
+                "effective_liquidity_mode": "off",
+                "latest_margin_fresh": True,
+                "selection_mode": "real_account_state",
+                "effective_capital": 1_000_000.0,
+                "equity_weight_sum": 0.55,
+                "shield_weight_sum": 0.45,
+                "is_rebalance_day": True,
+                "rebalance_every_days": 5,
+                "equity_risk_budget": 0.55,
+            },
+            pd.DataFrame(rows),
+        )
+        card_txt = json.dumps(card, ensure_ascii=False)
+        self.assertEqual(card["card"]["header"]["template"], "green")
+        self.assertIn("511260.SH", card_txt)
+        self.assertIn("518880.SH", card_txt)
+        self.assertLess(card_txt.index("511260.SH"), card_txt.index("000001.SZ"))
+
+        # gmtrade_executor must support simultaneous equities + Bond/Gold ETFs and zero churn on hold days (drift_buffer=1.0)
+        gm_mod = _load("gm_aw_chk", "scripts/equities/gmtrade_executor.py")
+        tgt_w = {"000001.SZ": 0.25, "000002.SZ": 0.25, "511260.SH": 0.38, "518880.SH": 0.12}
+        cur_pos = {
+            "000001.SZ": {"volume": 24000, "sellable": 24000, "price": 10.0, "market_value": 240_000.0},
+            "000002.SZ": {"volume": 26000, "sellable": 26000, "price": 10.0, "market_value": 260_000.0},
+            "511260.SH": {"volume": 2900, "sellable": 2900, "price": 130.0, "market_value": 377_000.0},
+            "518880.SH": {"volume": 20000, "sellable": 20000, "price": 6.0, "market_value": 120_000.0},
+        }
+        quotes = {
+            "000001.SZ": {"name": "平安测试", "last": 10.0, "prev_close": 10.0, "bid1": 10.0, "ask1": 10.0, "high_limit": 11.0, "low_limit": 9.0},
+            "000002.SZ": {"name": "万科测试", "last": 10.0, "prev_close": 10.0, "bid1": 10.0, "ask1": 10.0, "high_limit": 11.0, "low_limit": 9.0},
+            "511260.SH": {"name": "十年国债ETF", "last": 130.0, "prev_close": 130.0, "bid1": 130.0, "ask1": 130.0, "high_limit": 143.0, "low_limit": 117.0},
+            "518880.SH": {"name": "黄金ETF", "last": 6.0, "prev_close": 6.0, "bid1": 6.0, "ask1": 6.0, "high_limit": 6.6, "low_limit": 5.4},
+        }
+        sells_hold, buys_hold, _ = gm_mod.plan_rebalance_orders(
+            tgt_w, cur_pos, nav=1_000_000.0, available_cash=3_000.0, live_quotes=quotes, drift_buffer=1.0
+        )
+        self.assertEqual(len(sells_hold), 0)
+        self.assertEqual(len(buys_hold), 0)
+
+        # When equity rotates 000002.SZ -> 000003.SZ and ETF trims 38% -> 30%, sells fund buys cleanly
+        tgt_rot = {"000001.SZ": 0.28, "000003.SZ": 0.30, "511260.SH": 0.30, "518880.SH": 0.12}
+        quotes["000003.SZ"] = {"name": "新进标的", "last": 10.0, "prev_close": 10.0, "bid1": 10.0, "ask1": 10.0, "high_limit": 11.0, "low_limit": 9.0}
+        sells_rot, buys_rot, _ = gm_mod.plan_rebalance_orders(
+            tgt_rot, cur_pos, nav=1_000_000.0, available_cash=3_000.0, live_quotes=quotes, drift_buffer=0.012
+        )
+        self.assertEqual({o["symbol"] for o in sells_rot}, {"000002.SZ", "511260.SH"})
+        self.assertEqual({o["symbol"] for o in buys_rot}, {"000001.SZ", "000003.SZ"})
+
 
 if __name__ == "__main__":
     unittest.main()

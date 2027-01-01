@@ -249,9 +249,10 @@ def generate_live_signals(
     tail_days: int = 760,
     score_days: int = 65,
     auto_margin_fallback: bool = True,
+    force_rebalance: bool = False,
     verbose: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Run fast tail-only 3-tree ensemble inference and export `latest_target_weights.csv`."""
+    """Run fast tail-only ensemble inference and export `latest_target_weights.csv`."""
     t0 = time.perf_counter()
     acct_state: dict[str, Any] | None = None
     if account_state_csv is not None:
@@ -449,51 +450,85 @@ def generate_live_signals(
     adv_20d_mat = rolling_mean(amt_all, 20, min_p=5)
     adv_20d = adv_20d_mat[-1]
 
+    rebal_every = max(1, int(getattr(cfg, "rebalance_every_days", 1)))
+    is_rebalance_day = True
+    override_drift_buffer: float | None = None
     target_k_last: int = 0
     if acct_state is not None:
         selection_mode = "real_account_state"
         if cfg.portfolio_allocator == "adaptive_equal_weight":
-            sym_set = set(symbols)
-            held_eq_syms = [s for s in acct_state["held_symbols"] if s in sym_set]
-            prev_k_live: int | None = len(held_eq_syms) if held_eq_syms else None
-            prior_smoothed_adv: float | None = None
-            if (n_t - 1) > pred_start:
-                cand_adv_ema = compute_causal_adv_p25_ema(
-                    score_smooth[pred_start:-1],
-                    univ.tradable_universe[pred_start:-1],
-                    adv_20d_mat[pred_start:-1],
-                    min_k=cfg.adaptive_min_k,
-                    ema_span=cfg.adaptive_ema_span,
-                )
-                if np.isfinite(cand_adv_ema) and cand_adv_ema > 0.0:
-                    prior_smoothed_adv = float(cand_adv_ema)
-            last_eq, _, target_k_last = select_single_step_adaptive_equal_weight(
-                score_smooth[-1],
-                tradable_last,
-                close_p[-1],
-                adv_20d,
-                symbols,
-                sw_l1,
-                acct_state["hold_days"],
-                capital_cny=effective_capital,
-                regime_scale=float(regime_budget[-1]),
-                is_star=is_star,
-                prev_k=prev_k_live,
-                smoothed_adv_p25=prior_smoothed_adv,
-                smoothed_k=None,
-                min_k=cfg.adaptive_min_k,
-                max_k=cfg.adaptive_max_k,
-                adv_cap_pct=cfg.adaptive_adv_cap_pct,
-                stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
-                hold_adv_relax=cfg.adaptive_hold_adv_relax,
-                sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
-                min_hold_days=cfg.min_hold_days,
-                max_ind_weight=cfg.max_ind_weight,
-                ema_span=cfg.adaptive_ema_span,
-                max_daily_k_step=cfg.adaptive_max_daily_k_step,
-                rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
-                enforce_star_200_lot=cfg.enforce_star_200_lot,
+            sym_to_idx = {s: i for i, s in enumerate(symbols)}
+            held_eq_syms = [s for s in acct_state["held_symbols"] if s in sym_to_idx]
+            cur_w_map = acct_state.get("current_weights") or {}
+            held_eq_w_sum = sum(float(cur_w_map.get(s, 0.0)) for s in held_eq_syms)
+            live_st_mask_arr = (
+                np.asarray(live_st_arr, dtype=bool)
+                if (live_st_arr is not None and len(live_st_arr) == len(symbols))
+                else np.zeros(len(symbols), dtype=bool)
             )
+            has_held_live_st = any(bool(live_st_mask_arr[sym_to_idx[s]]) for s in held_eq_syms)
+            target_eq_budget = float(regime_budget[-1])
+            is_rebalance_day = bool(
+                force_rebalance
+                or (rebal_every <= 1)
+                or (((full_n_days - 1) % rebal_every) == 0)
+                or (len(held_eq_syms) == 0 and target_eq_budget > 1e-4)
+                or (abs(target_eq_budget - held_eq_w_sum) > 0.08)
+                or has_held_live_st
+            )
+            if (not is_rebalance_day) and held_eq_syms:
+                last_eq = np.zeros(len(symbols), dtype=np.float64)
+                if held_eq_w_sum > 1e-6:
+                    for s in held_eq_syms:
+                        w_cur = max(0.0, float(cur_w_map.get(s, 0.0)))
+                        if w_cur > 1e-6:
+                            last_eq[sym_to_idx[s]] = w_cur
+                else:
+                    slot_w = target_eq_budget / float(len(held_eq_syms))
+                    for s in held_eq_syms:
+                        last_eq[sym_to_idx[s]] = slot_w
+                target_k_last = len(held_eq_syms)
+                override_drift_buffer = 1.0
+            else:
+                prev_k_live: int | None = len(held_eq_syms) if held_eq_syms else None
+                prior_smoothed_adv: float | None = None
+                if (n_t - 1) > pred_start:
+                    cand_adv_ema = compute_causal_adv_p25_ema(
+                        score_smooth[pred_start:-1],
+                        univ.tradable_universe[pred_start:-1],
+                        adv_20d_mat[pred_start:-1],
+                        min_k=cfg.adaptive_min_k,
+                        ema_span=cfg.adaptive_ema_span,
+                    )
+                    if np.isfinite(cand_adv_ema) and cand_adv_ema > 0.0:
+                        prior_smoothed_adv = float(cand_adv_ema)
+                last_eq, _, target_k_last = select_single_step_adaptive_equal_weight(
+                    score_smooth[-1],
+                    tradable_last,
+                    close_p[-1],
+                    adv_20d,
+                    symbols,
+                    sw_l1,
+                    acct_state["hold_days"],
+                    capital_cny=effective_capital,
+                    regime_scale=target_eq_budget,
+                    is_star=is_star,
+                    prev_k=prev_k_live,
+                    smoothed_adv_p25=prior_smoothed_adv,
+                    smoothed_k=None,
+                    min_k=cfg.adaptive_min_k,
+                    max_k=cfg.adaptive_max_k,
+                    adv_cap_pct=cfg.adaptive_adv_cap_pct,
+                    stock_adv_gate_pct=cfg.adaptive_stock_adv_gate_pct,
+                    hold_adv_relax=cfg.adaptive_hold_adv_relax,
+                    sell_buffer_mult=cfg.adaptive_sell_buffer_mult,
+                    min_hold_days=cfg.min_hold_days,
+                    max_ind_weight=cfg.max_ind_weight,
+                    ema_span=cfg.adaptive_ema_span,
+                    max_daily_k_step=cfg.adaptive_max_daily_k_step,
+                    rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
+                    enforce_star_200_lot=cfg.enforce_star_200_lot,
+                )
         elif cfg.portfolio_allocator == "cov_l1_convex":
             last_eq = solve_covariance_l1_from_real_holdings(
                 score_smooth[-1],
@@ -543,7 +578,7 @@ def generate_live_signals(
         tradable_tail = univ.tradable_universe[pred_start:].copy()
         tradable_tail[-1] = tradable_last
         if cfg.portfolio_allocator == "adaptive_equal_weight":
-            w_tail, k_tail, _ = build_adaptive_equal_weight_weights(
+            w_tail, k_tail, buf_tail = build_adaptive_equal_weight_weights(
                 score_smooth[pred_start:],
                 tradable_tail,
                 close_p[pred_start:],
@@ -564,9 +599,12 @@ def generate_live_signals(
                 max_daily_k_step=cfg.adaptive_max_daily_k_step,
                 rebalance_buffer_mult=cfg.adaptive_rebalance_buffer_mult,
                 enforce_star_200_lot=cfg.enforce_star_200_lot,
+                rebalance_every_days=1 if force_rebalance else rebal_every,
             )
             last_eq = w_tail[-1]
             target_k_last = int(k_tail[-1])
+            override_drift_buffer = float(buf_tail[-1])
+            is_rebalance_day = bool(override_drift_buffer < 0.999)
         elif cfg.portfolio_allocator == "cov_l1_convex":
             hold_tail = hold_mask_all[pred_start:].copy()
             hold_tail[-1] = hold_last
@@ -622,7 +660,9 @@ def generate_live_signals(
             last_eq = w_tail[-1]
             target_k_last = int(np.sum(last_eq > 1e-4))
 
-    if cfg.portfolio_allocator == "adaptive_equal_weight":
+    if override_drift_buffer is not None:
+        recommended_drift_buffer = float(override_drift_buffer)
+    elif cfg.portfolio_allocator == "adaptive_equal_weight":
         recommended_drift_buffer = compute_dynamic_rebalance_buffer(
             target_k_last,
             buffer_mult=cfg.adaptive_rebalance_buffer_mult,
@@ -635,7 +675,16 @@ def generate_live_signals(
     last_sh = sh_weights_all.iloc[-1]
     sig_date_str = str(dates[-1].date())
 
-    if bool(is_april[-1]) and cfg.april_scale <= 0.0:
+    if cfg.bear_regime_mode == "vol_target" and cfg.shield_pool == "all_weather_erc":
+        if not is_rebalance_day:
+            regime_label = "ALL_WEATHER_HOLD"
+        elif abs(float(cfg.max_equity_weight) - float(cfg.min_equity_weight)) <= 1e-6:
+            regime_label = "STATIC_ALL_WEATHER"
+        else:
+            regime_label = "ALL_WEATHER_VOL_TARGET"
+    elif cfg.bear_regime_mode == "off" and bool(getattr(cfg, "neutralize_score_styles", False)):
+        regime_label = "PARSIMONIOUS_EQUITY"
+    elif bool(is_april[-1]) and cfg.april_scale <= 0.0:
         regime_label = "APRIL_SHIELD"
     elif bool(in_bear[-1]) and not bool(bear_fast_exit[-1]):
         regime_label = "BEAR_SHIELD"
@@ -746,6 +795,10 @@ def generate_live_signals(
         "effective_capital": round(effective_capital, 2),
         "target_k": int(target_k_last),
         "recommended_drift_buffer": round(recommended_drift_buffer, 6),
+        "equity_risk_budget": round(float(regime_budget[-1]), 4),
+        "rebalance_every_days": int(rebal_every),
+        "is_rebalance_day": bool(is_rebalance_day),
+        "shield_pool": str(cfg.shield_pool),
         "requested_liquidity_mode": cfg.liquidity_regime_mode,
         "effective_liquidity_mode": effective_liq_mode,
         "latest_margin_fresh": latest_margin_fresh,
@@ -768,8 +821,9 @@ def generate_live_signals(
         print(
             f"LIVE TARGET WEIGHTS | signal_date={sig_date_str} | regime={regime_label} | "
             f"allocator={cfg.portfolio_allocator} | target_k={target_k_last} | "
+            f"eq_budget={float(regime_budget[-1]) * 100:.1f}% | rebal_day={is_rebalance_day} (every {rebal_every}d) | "
             f"drift_buf={recommended_drift_buffer:.4f} | mode={selection_mode} | "
-            f"capital={effective_capital:,.0f} | liq={effective_liq_mode} (margin_fresh={latest_margin_fresh}) | "
+            f"capital={effective_capital:,.0f} | shield={cfg.shield_pool} | "
             f"{summary['elapsed_sec']}s"
         )
         print("=" * 96)
@@ -778,7 +832,7 @@ def generate_live_signals(
             print(f"\n[LIQUIDITY WARN] Exceeds 5% of 20d ADV: {', '.join(liq_warnings)}")
         if diff_vs_account is not None:
             print(
-                f"\nOrders vs REAL SuperMind Account -> SELL: {diff_vs_account['sell']} | "
+                f"\nOrders vs REAL Account -> SELL: {diff_vs_account['sell']} | "
                 f"BUY: {diff_vs_account['buy']} | HOLD: {len(diff_vs_account['hold'])}"
             )
         elif diff_info["buy"] or diff_info["sell"]:
@@ -792,7 +846,17 @@ def generate_live_signals(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Fast daily live signal generator for the 85f right-tail small-cap ML strategy."
+        description="Fast daily live signal generator for the 84f style-neutralized All-Weather A-share small-cap ML strategy."
+    )
+    p.add_argument(
+        "--preset",
+        choices=("all_weather", "static_all_weather", "parsimonious", "legacy"),
+        default="all_weather",
+        help=(
+            "Production strategy preset: all_weather (default signed-off style-neutral equities + "
+            "Moreira-Muir vol-target [25%%, 80%%] + Bond/Gold ERC), static_all_weather (constant 60/40 ERC), "
+            "parsimonious (style-neutral pure equities), or legacy (historical state-machine baseline)."
+        ),
     )
     p.add_argument("--panel-path", type=Path, default=DEFAULT_PANEL_PATH)
     p.add_argument("--hetero-path", type=Path, default=DEFAULT_HETERO_PATH)
@@ -802,7 +866,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--account-state-csv",
         type=Path,
         default=None,
-        help="Optional `current_account_state.csv` exported by SuperMind `after_trading` for zero-drift sizing.",
+        help="Optional `current_account_state.csv` exported by gmtrade/SuperMind for zero-drift sizing.",
     )
     p.add_argument(
         "--allocator",
@@ -814,34 +878,68 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     p.add_argument("--features", choices=("extended", "core"), default="extended")
-    p.add_argument("--liquidity-mode", choices=("margin_open", "margin_lag1", "market_amount", "off"), default="margin_open")
-    p.add_argument("--shield", choices=("domestic_plus_energy", "domestic_core", "bond_gold_trend"), default="domestic_plus_energy")
+    p.add_argument(
+        "--bear-mode",
+        choices=("vol_target", "off", "state_machine", "simple_ma60"),
+        default=None,
+        help="Optional equity risk-budget override (defaults to preset setting).",
+    )
+    p.add_argument(
+        "--liquidity-mode",
+        choices=("margin_open", "margin_lag1", "market_amount", "off"),
+        default=None,
+        help="Optional liquidity regime override (defaults to preset setting).",
+    )
+    p.add_argument(
+        "--shield",
+        choices=("all_weather_erc", "money_market_only", "domestic_plus_energy", "domestic_core", "bond_gold_trend"),
+        default=None,
+        help="Optional macro ETF defensive sleeve override (defaults to preset setting).",
+    )
     p.add_argument("--shield-weighting", choices=("inv_vol", "ew"), default="inv_vol")
     p.add_argument("--tail-days", type=int, default=760, help="Recent trading days to load (default 760 ~ 3 yrs).")
     p.add_argument("--score-days", type=int, default=65, help="Tail days to score for replay continuity.")
     p.add_argument("--n-seeds", type=int, default=4)
     p.add_argument("--num-threads", type=int, default=4)
+    p.add_argument("--force-rebalance", action="store_true", help="Force an immediate equity-sleeve rebalance even on off-cadence days.")
     p.add_argument("--no-margin-fallback", action="store_true", help="Disable automatic fallback from margin_open to margin_lag1.")
     p.add_argument("--output-dir", type=Path, default=DEFAULT_EQUITY_OUTPUT_DIR)
     return p.parse_args(argv)
 
 
+def build_signal_config(args: argparse.Namespace) -> SmallCapMLConfig:
+    """Resolve `SmallCapMLConfig` from CLI preset and optional explicit overrides."""
+    base_kw: dict[str, object] = {
+        "equity_data_dir": args.panel_path.parent,
+        "panel_filename": args.panel_path.name,
+        "hetero_filename": args.hetero_path.name,
+        "hetero_extra_filename": args.extra_path.name,
+        "macro_etf_dir": args.etf_dir,
+        "portfolio_allocator": args.allocator,
+        "feature_set": args.features,
+        "shield_weighting": args.shield_weighting,
+        "n_seeds": args.n_seeds,
+        "num_threads": args.num_threads,
+    }
+    if args.bear_mode is not None:
+        base_kw["bear_regime_mode"] = args.bear_mode
+    if args.liquidity_mode is not None:
+        base_kw["liquidity_regime_mode"] = args.liquidity_mode
+    if args.shield is not None:
+        base_kw["shield_pool"] = args.shield
+
+    if args.preset == "all_weather":
+        return SmallCapMLConfig.all_weather_production(**base_kw)
+    if args.preset == "static_all_weather":
+        return SmallCapMLConfig.static_all_weather_production(**base_kw)
+    if args.preset == "parsimonious":
+        return SmallCapMLConfig.parsimonious_production(**base_kw)
+    return SmallCapMLConfig(**base_kw)  # type: ignore[arg-type]
+
+
 def main() -> None:
     args = parse_args()
-    cfg = SmallCapMLConfig(
-        equity_data_dir=args.panel_path.parent,
-        panel_filename=args.panel_path.name,
-        hetero_filename=args.hetero_path.name,
-        hetero_extra_filename=args.extra_path.name,
-        macro_etf_dir=args.etf_dir,
-        portfolio_allocator=args.allocator,
-        feature_set=args.features,
-        liquidity_regime_mode=args.liquidity_mode,
-        shield_pool=args.shield,
-        shield_weighting=args.shield_weighting,
-        n_seeds=args.n_seeds,
-        num_threads=args.num_threads,
-    )
+    cfg = build_signal_config(args)
     generate_live_signals(
         cfg,
         output_dir=args.output_dir,
@@ -849,6 +947,7 @@ def main() -> None:
         tail_days=args.tail_days,
         score_days=args.score_days,
         auto_margin_fallback=not args.no_margin_fallback,
+        force_rebalance=bool(args.force_rebalance),
         verbose=True,
     )
 

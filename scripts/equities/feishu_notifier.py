@@ -23,6 +23,10 @@ import requests
 BJT = timezone(timedelta(hours=8))
 
 REGIME_CARD_COLORS: dict[str, str] = {
+    "ALL_WEATHER_VOL_TARGET": "green",
+    "ALL_WEATHER_HOLD": "blue",
+    "STATIC_ALL_WEATHER": "green",
+    "PARSIMONIOUS_EQUITY": "green",
     "NORMAL_EQUITY": "green",
     "BEAR_LIQ_FAST_EXIT": "blue",
     "FROZEN_LIQ_SHIELD": "orange",
@@ -66,6 +70,14 @@ def build_daily_signal_card(
         f"**Margin Mode**: `{liq_mode}` (fresh=`{margin_fresh}`)  |  **Selector**: `{sel_mode}`",
         f"**Capital**: `{capital:,.2f}` RMB  |  **Allocation**: Equity `{eq_w * 100:.1f}%` / Shield `{sh_w * 100:.1f}%`",
     ]
+    if "is_rebalance_day" in signal_summary:
+        rb_day = bool(signal_summary.get("is_rebalance_day"))
+        rb_ev = int(signal_summary.get("rebalance_every_days", 1))
+        eq_bud = float(signal_summary.get("equity_risk_budget", eq_w))
+        md_lines.append(
+            f"**Rebalance**: `{'ACTIVE' if rb_day else 'HOLD'}` (every `{rb_ev}d`)  |  "
+            f"**Vol-Target Budget**: `{eq_bud * 100:.1f}%`"
+        )
 
     if execution_report:
         dry_tag = "DRY-RUN" if execution_report.get("dry_run") else "LIVE-SIM"
@@ -108,13 +120,23 @@ def build_daily_signal_card(
     ]
 
     if target_df is not None and not target_df.empty:
-        rows_txt: list[str] = ["**Target Portfolio**:"]
-        for _, r in target_df.head(50).iterrows():
+        # Always list defensive macro ETFs first so a 50-stock equity sleeve never truncates Bond/Gold ETFs
+        if "asset_class" in target_df.columns:
+            etf_df = target_df[target_df["asset_class"].astype(str) == "macro_etf"]
+            eq_df = target_df[target_df["asset_class"].astype(str) != "macro_etf"]
+            ordered_df = pd.concat([etf_df, eq_df], ignore_index=True)
+        else:
+            ordered_df = target_df
+        rows_txt: list[str] = [f"**Target Portfolio ({len(ordered_df)} positions)**:"]
+        max_show = 60
+        for _, r in ordered_df.head(max_show).iterrows():
             sym = str(r.get("symbol", ""))
             cls = str(r.get("asset_class", ""))
             w = float(r.get("target_weight", 0.0)) * 100.0
             sh = int(r["est_shares"]) if ("est_shares" in r and pd.notna(r["est_shares"])) else 0
             rows_txt.append(f"- `{sym}` ({cls}): **{w:.2f}%** (~{sh} sh)")
+        if len(ordered_df) > max_show:
+            rows_txt.append(f"- ... (+{len(ordered_df) - max_show} more positions in CSV)")
         elements.append({"tag": "hr"})
         elements.append({"tag": "markdown", "content": "\n".join(rows_txt)})
 

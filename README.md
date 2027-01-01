@@ -1,64 +1,66 @@
-# MyQuant 中国 A 股量化研究与回测框架
+# MyQuant 中国 A 股量化研究与实盘框架
 
-面向 **中国 A 股** 的模块化量化研究与向量化回测框架，核心引擎与 A 股策略彻底解耦。
+面向 **中国 A 股** 的模块化量化研究、机构级防过拟合审计与向量化回测框架，核心引擎与 A 股策略彻底解耦。
 
 ## 目录结构
 
 ```text
-D:\MyQuant
+MyQuant/
 ├── src/myquant/
-│   ├── core/          # 通用核心：向量化回测引擎、MarketPanel、绩效指标、因子评估、通用数据加载
-│   └── equities/      # 中国 A 股策略包：因果股票池、85 维特征、多模型滚动训练、日频缓冲持仓与宏观 ETF 护盾
+│   ├── core/          # 通用核心：向量化回测引擎、MarketPanel、绩效指标、因子评估、机构级统计检验 (DSR/HAC/Bootstrap/CUSUM)
+│   └── equities/      # 中国 A 股策略包：因果洁净池、84 维无量纲特征、FWL 风格中性化建模、自适应低换手组合、全天候 ERC 护盾与实盘监控
 ├── scripts/
-│   └── equities/      # A 股数据抓取、每日信号生成、gmtrade 模拟盘执行与回测入口
-├── tests/             # 自动化单元测试 (共享引擎 + A 股因果防泄露与策略组件)
-├── data/
-│   ├── raw/           # 原始行情/估值/指数/宏观 ETF 数据 (本地忽略，不入 Git)
-│   └── processed/     # 清洗对齐后的股票 (`equities/`) 研究面板
-└── outputs/           # 回测导出的净值、年度收益与持仓权重 (`equities/`)
+│   └── equities/      # 数据抓取与增量更新、每日实盘信号生成、gmtrade 模拟盘执行、盘后账本、退市幸存者审计与 8 支柱研究实验室
+├── notebooks/         # 零参数 Kaggle 瘦包装笔记本 (研究审计、每日实盘流水线、盘后账本与年度维护)
+├── tests/             # 自动化单元测试 (引擎、统计检验、因果防泄露、风格中性化、实盘执行与监控)
+├── data/              # 本地行情/估值/财报/宏观 ETF 数据 (已由 .gitignore 排除，不入 Git)
+└── outputs/           # 回测报告、审计表格与实盘目标权重导出
 ```
 
-## 当前主力 A 股策略：因果小盘右尾 ExtraTrees 机器学习策略
+## 当前封板生产架构 (`v1.0-all-weather-signoff`)：全天候风格中性小盘策略
 
-- **100% 因果洁净池 (零未来函数)**：彻底移除历史静态 `is_st` 快照，改用过去 60 日主板 ±5% 涨跌幅监测 + 财务公告次日生效 (+1 交易日) 的 PIT 财务风险剔除 + 业绩预告地雷剔除；流动性下限为 20 日均成交额 >= 2000 万、收盘价 >= 2.5 元、剔除北交所与上市未满 1 年次新，取流通市值后 40%。
-- **85 维扩展因果特征 + 行业残差右尾目标**：涵盖基础量价与趋势、PIT 财报/业绩预告/股东筹码、量价微观结构、财报/筹码加速以及行业内相对排序特征；预测目标为申万一级行业中性化 (保留市场高弹性 Beta)、不除以波动率、右尾截断放宽至 `[-25%, +60%]` 的次日开盘到开盘 (open-to-open) 多周期超额收益 (`10 / 20 / 40` 日，权重 `25% / 45% / 30%`)。
-- **4 种子强正则随机分裂 ExtraTrees 右尾双头集成 (每 2 个月绝对月历对齐重训，480 日窗口 / 240 日半衰期)**：
-  1. `extratrees_regression` (强正则随机分裂 ExtraTrees 纯 L2 回归：`max_depth=3`, `num_leaves=10`, `min_data_in_leaf=350`, `lambda_l2=300`, `n_rounds=110`, 4 种子)
-  2. `extratrees_asymmetric_classifier` (同规格强正则非对称双头二分类：Top-15% 原始大涨赢家 vs Bottom-20% 暴雷股，`w_bot=0.35`, 4 种子)
-  - 采用 Probit 正态分位融合 (权重 `55% / 45%`)，保留顶部高置信度与右尾大牛股捕获能力；同时通过 `SmallCapMLConfig.legacy_lowvol_baseline()` 完整保留旧版 2 种子低波三模型配置以便对照与回退。
-- **全生命周期流动性自适应等权持仓 (`adaptive_equal_weight`)**：以 `min_k = 30` 为底盘、`max_k = 180` 为上限，结合策略资金与候选头部 `ADV20` 的 `25` 分位流动性 (`0.8%` 资金上限) 自动平滑扩缩容，默认采用无额外单票硬门禁模式 (`adaptive_stock_adv_gate_pct = 0.0` / `nogate`，依托基础池 `2000` 万日成交底线与执行层单日 `5% ADV` 限速实现 `100` 万至 `2` 亿+ 平滑容量；亦支持按需开启单票 `ADV20` 准入门槛与 `70%` 持有迟滞)、`6 * K_t` 卖出缓冲、单行业权重上限 `25%`、最短持有 `10` 个交易日、动态无交易阈值 (`0.40 / K_t`) 与科创板 `688/689` 最少 `200` 股交易规则；同时通过 `SmallCapMLConfig.cov_l1_convex_baseline()` 与 `SmallCapMLConfig.buffered_topk_baseline()` 完整保留协方差 L1 优化器与固定 Top-20 方案以便对照与回退。
-- **风控与空窗期纯国内宏观 ETF 护盾 (每周五调仓 + 逆波动率加权)**：大盘/小盘双均线 + 小盘急跌熔断状态机 (熊市退出需连续 2 个交易日满足小盘 > 1.01 × MA20 且市场宽度 >= 50%，或站上 MA60)、因果融资流动性快退 + 连续 2 日融资冰点全切护盾 (0% / 100% 极简二元切换) 与 4 月财报季强制空仓，空仓现金自动切入纯国内宏观 ETF 护盾：
-  - `domestic_plus_energy` (默认，6 只资产)：十年国债 `511260`、三十年国债 `511090`、黄金 `518880`、豆粕 `159985`、有色 `159980`、能源化工 `159981` + 货币基金 `511880` 兜底，每周调仓消除双周奇偶周相位偏差。
-  - `domestic_core` (5 只核心资产)：不含能源化工 `159981`。
-  - `bond_gold_trend` (2 只防御对比)：十年国债 `511260` + 黄金 `518880` 趋势切换。
+通过机构级 **8 大支柱防过拟合可信度审计 + 248 只真实退市 A 股幸存者偏差审计** (`GO_ALL_WEATHER_SMALL_LIVE_PILOT`，预注册 5 项门槛全部 `PASS`)：
+
+- **100% 因果洁净池 (零未来函数)**：不使用历史静态 `is_st` 快照，改用过去 60 日主板 ±5% 涨跌幅因果监测 + 财报公告次日生效 (`+1` 交易日) 的 PIT 财务困境过滤 + 业绩预告地雷剔除；流动性下限为 20 日均成交额 >= 2000 万、复权还原真实价代理 >= 2.5 元、剔除北交所与上市未满 1 年次新，取流通市值后 40%。
+- **84 维 `qfq` 缩放不变因果特征 + FWL 风格中性化目标**：移除不具缩放不变性的旧特征；在申万一级行业去均值基础上，使用 Frisch-Waugh-Lovell (FWL) 逐日正交化剥离市值 (`log_mv`)、流动性 (`log_amt_20`) 与波动率 (`vol_20`) 风格收益，并引入停牌/跌停删失处理 (`target_censor_delay_days = 10` 天额外隔离期)，聚焦低换手 `20 / 40` 日开盘到开盘 (open-to-open) 目标。
+- **4 种子强正则 ExtraTrees 双头集成 + 样本唯一性加权**：每 2 个月绝对月历对齐滚动重训 (480 日窗口 / 240 日半衰期)，引入 Lopez de Prado 样本唯一性权重 (`use_sample_uniqueness = True`) 消除重叠标签权重膨胀，并对推断分数做逐日风格中性化与 5 日平滑。
+- **低换手自适应等权股票底仓 (`adaptive_equal_weight`)**：`min_k = 50`、`max_k = 180`、周频 (`rebalance_every_days = 5`) 调仓、最短持有 20 个交易日、行业上限 25%、科创板 `688/689` 最小 200 股规则，搭配滞后 1 日 `ADV` 与开盘深度平方根市场冲击模型 (`15 bps + 0.25 sqrt impact + 2% lagged ADV`)，年化换手压降至约 `5.9x`。
+- **零事后择时的全天候风险预算与债金 ERC 底仓 (`all_weather_production`)**：彻底弃用高自由度二元择时状态机，采用 Moreira-Muir 连续目标波动率控制 (`equity_vol_target = 14%`，权益仓位连续落在 `[25%, 80%]`)，其余仓位永久配置无趋势判断的月频逆波动率风险平价防御池 (`all_weather_erc`：十年国债 ETF `511260.SH` + 黄金 ETF `518880.SH`)；同时保留零波动调仓的静态 60/40 备选预设 `static_all_weather_production()` 与纯股预设 `parsimonious_production()`。
+
+### 8 大支柱审计与退市幸存者偏差核心结果 (2018-01-02 .. 2026-12-25)
+
+| 审计维度 | 核心指标 (100 万真实摩擦：`15 bps` + `0.25` 冲击 + 滞后 `2% ADV`) |
+| --- | --- |
+| **全天候 (`all_weather_production`) 全周期 / Post-2022** | `CAGR = 17.08%` / `Sharpe = 1.15` / `MDD = -22.89%` / 换手 `5.87x`；Post-2022 `16.18%` / `Sharpe = 1.05` / `MDD = -22.89%` |
+| **6 因子特质 Alpha (Newey-West HAC)** | 纯股 `12.08%` (`t = 4.33`)；全天候 `12.50%` (`t = 5.66`, `IR = 2.18`)，Post-2022 `+7.80%` (`t = 2.34`) |
+| **多重检验惩罚 (DSR / Haircut SR)** | `DSR(N=50) = 0.872`、`BHY 折后夏普(N=50) = 0.725`、`MinBTL(N=50) = 3.94 年` |
+| **双随机种子零泄露验证 (Pillar 5)** | 非重叠 `O1 RankIC = -0.00099` (`t = -0.99`)，`O20 RankIC = +0.00384` (lag-42 `t = +1.10`) -> `PASS_ZERO_LEAK_DETECTED` |
+| **12 点参数高原稳定性 (Pillar 8)** | 跨 `min_k (35~70)` / 调仓 (`1d~10d`) / 持仓 (`10d~30d`) / 目标波动 (`12%~16%`) / 静态比例 (`50/50~70/30`) 全周期夏普稳居 `1.06 .. 1.25` (中位 `1.12`) |
+| **极端摩擦与资金容量 (Pillar 6)** | `1M` 极端 40 bps + 0.50 冲击 `Sharpe = 1.03`；`20M` 真实摩擦 `14.90% / SR 1.03`；`50M` 真实摩擦 `13.50% / SR 0.96` (Post-2022 `1.01`) |
+| **248 只退市股幸存者偏差审计** | 退市股合并后全天候 `17.05% / SR 1.14` vs 反事实 `17.01% / SR 1.13` (差值 `+0.04%`，Post-2022 `+0.19%`) |
+
+> 科研披露：2023-2026 窗口在多轮研究迭代中已被观察，视为验证集而非盲测样本外 (True Blind OOS)；实盘阶段需通过 `live_monitor.py` 的开盘滑点审计与 `Page-CUSUM` 衰减监控做前瞻验证。
 
 ## 常用命令 (严格使用 `uv`)
 
-```powershell
-# 运行全部单元测试
+```bash
+# 运行全部自动化单元测试
 uv run python -m unittest discover -s tests -v
 
-# 运行 A 股小盘机器学习策略完整历史回测 (2018-2026，默认 domestic_plus_energy 每周护盾 + market_open 真实开盘价)
-uv run python scripts/equities/run_smallcap_ml_backtest.py
+# 运行 8 大支柱机构级可信度审计实验室
+uv run python scripts/equities/run_strategy_research.py --suite full --print-handoff
 
-# 切换为不含能源化工的护盾池，或自定义初始资金
-uv run python scripts/equities/run_smallcap_ml_backtest.py --shield domestic_core --exec market_open --capital 1000000
+# 运行全天候生产策略历史回测 (2018-2026)
+uv run python scripts/equities/run_smallcap_ml_backtest.py --all-weather
 
-# 快速验证指定近期区间 (自动跳过早期无关滚动窗口)
-uv run python scripts/equities/run_smallcap_ml_backtest.py --start 2025-01-01 --n-seeds 1 --no-save
+# 每日盘后生成最新目标权重 (默认即 all_weather 生产预设，支持接入真实持仓 CSV)
+uv run python scripts/equities/generate_daily_signals.py --account-state-csv outputs/equities/current_account_state.csv
+
+# 运行退市股幸存者偏差双架构审计
+uv run python scripts/equities/audit_delisted_survivorship.py --step full_right_tail --all-weather
 ```
 
-## 云端工作区同步与全量数据还原
+## 敏感凭据与数据安全说明
 
-`data/` 目录已被 `.gitignore` 排除，避免大体积数据进入 Git 仓库。迁移至云端 Antigravity 工作区时，可使用 [sync_data_archive.py](scripts/sync_data_archive.py) 一键打包与还原全量数据：
-
-```powershell
-# 1. 本地将 data/raw 与 data/processed 压缩打包至 outputs/data_archives/
-uv run python scripts/sync_data_archive.py pack
-
-# 2. 云端方式一：从上传到云盘/本地的压缩包还原至 data/
-uv run python scripts/sync_data_archive.py unpack myquant_raw_data.zip myquant_processed_data.zip
-
-# 3. 云端方式二：从 GitHub 私有 Release 直接拉取并自动解压 (需先设置环境变量 GITHUB_TOKEN)
-uv run python scripts/sync_data_archive.py download-release --repo PrinceOfZhejiang/MyQuant --tag data-snapshot
-```
+- 本仓库严禁硬编码任何券商、模拟盘、通知或云端 Token，所有凭据均通过本地 `.env` (已被 `.gitignore` 忽略) 或 Kaggle Secrets 环境变量注入。
+- `data/` 与 `outputs/` 已由 `.gitignore` 排除，可通过 [sync_data_archive.py](scripts/sync_data_archive.py) 进行本地或云端数据包的离线打包与还原。
